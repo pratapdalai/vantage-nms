@@ -1,0 +1,47 @@
+# Cisco NX-OS — Nexus 3000/5000/7000/9000.
+key: cisco_nxos
+vendor: Cisco
+display_name: Cisco NX-OS
+
+match:
+  sysobjectid_prefixes:
+    - 1.3.6.1.4.1.9.12.3
+    - 1.3.6.1.4.1.9.1
+  sysdescr_patterns:
+    - "(?i)nx-?os"
+    - "(?i)nexus"
+  priority: 95
+
+identity:
+  prefer_entity_chassis: true
+  os_version:
+    - pattern: "(?i)Version\\s+([0-9][0-9A-Za-z().\\-]*)"
+  model:
+    - pattern: "(?i)nx-?os\\(tm\\)\\s+([a-z0-9]+)"
+    - pattern: "(?i)(Nexus\\s*[0-9]+)"
+
+metrics:
+  # CISCO-SYSTEM-EXT-MIB is the most reliable source on NX-OS; the PROCESS-MIB table
+  # is present but inconsistently populated across releases.
+  - name: cpu.util_pct
+    kind: scalar
+    oid: 1.3.6.1.4.1.9.9.305.1.1.1
+    fallback_oids:
+      - 1.3.6.1.4.1.9.9.109.1.1.1.1.8
+    max: 100
+
+  - name: mem.util_pct
+    kind: scalar
+    oid: 1.3.6.1.4.1.9.9.305.1.1.2
+    max: 100
+
+discovery:
+  # NX-OS runs CDP by default but LLDP is increasingly the standard in Nexus fabrics.
+  neighbor_protocols: [lldp, cdp]
+  route_table: true
+  if_name_prefixes:
+    Eth: Ethernet
+    Po: port-channel
+    Vlan: Vlan
+    Lo: loopback
+    mgmt: mgmt

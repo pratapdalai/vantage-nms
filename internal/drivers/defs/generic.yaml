@@ -1,0 +1,29 @@
+# Generic SNMP fallback.
+#
+# An unrecognised but SNMP-reachable device is still monitored: interfaces, ICMP and
+# uptime all come from standard MIBs. Silently discarding unknown hardware is how
+# monitoring gaps are created, and an unmonitored device is the one that takes the
+# network down.
+key: generic
+vendor: Unknown
+display_name: Generic SNMP
+
+match:
+  priority: 0
+
+identity:
+  prefer_entity_chassis: true
+  os_version:
+    - pattern: "(?i)version\\s+([0-9][0-9A-Za-z().\\-]*)"
+
+metrics:
+  # HOST-RESOURCES-MIB is the only portable source and is absent on plenty of network
+  # gear, so failing to read it is expected and not an error.
+  - name: cpu.util_pct
+    kind: table_avg
+    oid: 1.3.6.1.2.1.25.3.3.1.2
+    max: 100
+
+discovery:
+  neighbor_protocols: [lldp]
+  route_table: false

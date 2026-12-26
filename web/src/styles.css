@@ -1,0 +1,871 @@
+/* Vantage UI tokens.
+ *
+ * Colour values come from the validated data-viz reference palette. A NOC tool is
+ * read on a wall display in a dim room for hours, so dark is the default surface and
+ * light is a selected alternative — both sets of chart steps are chosen for their own
+ * surface rather than flipped.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --page: #0b0b0b;
+  --surface-1: #141414;
+  --surface-2: #1c1c1c;
+  --surface-3: #242424;
+
+  /* Ink */
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --text-tertiary: #6f6f6f;
+
+  /* Lines */
+  --border: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --grid: #303030;
+  --axis: #474747;
+
+  /* Categorical series — validated slot order, never cycled */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+
+  /* Status — fixed, never themed, always paired with an icon and a label */
+  --good: #0aac23;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+
+  /* Text-grade variants of the status colours.
+     The fill colours above are chosen to read as marks -- a dot, a bar, a badge on
+     its own tinted wash. As plain sentence text on a surface they are a different
+     problem: #fbb315 on white is 1.65:1, which is not readable, and #dc3c3d on a
+     dark surface is 3.86:1, which is not either. These are the same hues stepped
+     until they clear 4.5:1 against both surfaces of their own theme, and they are
+     used only for text. Measured, not judged. */
+  --good-ink: #2ecc55;      /* 8.0:1 on --surface-2 */
+  --warning-ink: #fbb315;   /* 9.4:1 */
+  --serious-ink: #f18a59;   /* 6.9:1 */
+  --critical-ink: #f05a5b;  /* 5.1:1 */
+  --unknown: #6f6f6f;
+
+  --accent: #338ced;
+  --accent-wash: rgba(51, 140, 237, 0.12);
+
+  --radius: 8px;
+  --radius-sm: 5px;
+  --font: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --page: #f9f9f9;
+  --surface-1: #ffffff;
+  --surface-2: #f4f4f4;
+  --surface-3: #ececec;
+
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --text-tertiary: #8a8a8a;
+
+  --border: rgba(11, 11, 11, 0.10);
+  --border-strong: rgba(11, 11, 11, 0.18);
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+
+  --good-ink: #097a19;      /* 5.0:1 on --surface-2 */
+  --warning-ink: #8a5a00;   /* 5.4:1 */
+  --serious-ink: #a85325;   /* 4.9:1 */
+  --critical-ink: #c2282a;  /* 5.3:1 */
+
+  --accent: #257de0;
+  --accent-wash: rgba(37, 125, 224, 0.10);
+
+  --shadow: 0 1px 2px rgba(11, 11, 11, 0.06), 0 4px 16px rgba(11, 11, 11, 0.06);
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root { height: 100%; }
+
+body {
+  margin: 0;
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.5;
+  background: var(--page);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+h1 { font-size: 22px; }
+h2 { font-size: 17px; }
+h3 { font-size: 14px; }
+
+code, .mono { font-family: var(--mono); font-size: 0.92em; }
+
+/* --- App shell --------------------------------------------------------- */
+
+.shell { display: flex; min-height: 100vh; }
+
+.sidebar {
+  width: 216px;
+  flex-shrink: 0;
+  background: var(--surface-1);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+
+.brand {
+  padding: 18px 18px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.brand-mark {
+  width: 26px; height: 26px; border-radius: 6px;
+  background: linear-gradient(135deg, var(--series-1), var(--series-3));
+  display: grid; place-items: center;
+  color: #fff; font-weight: 700; font-size: 13px;
+  flex-shrink: 0;
+}
+.brand-name { font-weight: 650; font-size: 15px; letter-spacing: -0.02em; }
+.brand-sub { font-size: 11px; color: var(--text-tertiary); }
+
+.nav { padding: 10px 8px; flex: 1; overflow-y: auto; }
+.nav-group-label {
+  font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.07em;
+  color: var(--text-tertiary); padding: 12px 10px 5px; font-weight: 600;
+}
+.nav-item {
+  display: flex; align-items: center; gap: 9px;
+  padding: 7px 10px; border-radius: var(--radius-sm);
+  color: var(--text-secondary); font-weight: 500; font-size: 13.5px;
+  cursor: pointer; border: none; background: none; width: 100%;
+  text-align: left; font-family: inherit;
+}
+.nav-item:hover { background: var(--surface-2); color: var(--text-primary); text-decoration: none; }
+.nav-item.active { background: var(--accent-wash); color: var(--accent); }
+.nav-item .count {
+  margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums;
+  background: var(--surface-3); color: var(--text-secondary);
+  padding: 1px 6px; border-radius: 10px; font-weight: 600;
+}
+.nav-item.active .count { background: var(--accent); color: #fff; }
+.nav-item .count.critical { background: var(--critical); color: #fff; }
+
+.sidebar-footer {
+  padding: 12px; border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--text-tertiary);
+}
+
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+
+.topbar {
+  height: 56px; flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  display: flex; align-items: center; gap: 14px;
+  padding: 0 22px;
+  position: sticky; top: 0; z-index: 20;
+}
+.topbar h1 { font-size: 16px; font-weight: 600; }
+.topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+
+.content { padding: 22px; flex: 1; }
+.content-narrow { max-width: 820px; }
+
+/* --- Primitives --------------------------------------------------------- */
+
+.card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.card-head {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 10px;
+}
+.card-head h2, .card-head h3 { flex: 1; min-width: 0; }
+.card-body { padding: 16px; }
+.card-note {
+  font-size: 12px; color: var(--text-secondary); margin-top: 4px; line-height: 1.45;
+}
+
+.grid { display: grid; gap: 14px; }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.grid-3 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.grid-4 { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+
+.row { display: flex; align-items: center; gap: 8px; }
+.row-wrap { flex-wrap: wrap; }
+.spacer { flex: 1; }
+.stack { display: flex; flex-direction: column; gap: 14px; }
+.stack-sm { display: flex; flex-direction: column; gap: 7px; }
+
+.btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2); color: var(--text-primary);
+  font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--surface-3); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-primary {
+  background: var(--accent); border-color: var(--accent); color: #fff;
+}
+.btn-primary:hover:not(:disabled) { filter: brightness(1.1); background: var(--accent); }
+.btn-danger { color: var(--critical); border-color: var(--critical); background: transparent; }
+.btn-sm { padding: 3px 8px; font-size: 12px; }
+
+/* input:not([type]) matters more than it looks: an <input> written without a type is a
+   text input, and leaving it out of this list meant every bare one in the app rendered
+   as an unstyled native box at its default width. Checkboxes and radios declare a type,
+   so :not([type]) cannot reach them. */
+input:not([type]), input[type="text"], input[type="password"], input[type="email"],
+input[type="number"], input[type="search"], input[type="datetime-local"],
+select, textarea {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-family: inherit; font-size: 13.5px;
+}
+input:focus, select:focus, textarea:focus {
+  outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent;
+}
+textarea { resize: vertical; min-height: 72px; font-family: var(--mono); font-size: 13px; }
+label { display: block; font-size: 12.5px; font-weight: 600; margin-bottom: 4px; color: var(--text-secondary); }
+.field { margin-bottom: 13px; }
+.field-hint { font-size: 11.5px; color: var(--text-tertiary); margin-top: 4px; line-height: 1.45; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th {
+  text-align: left; font-weight: 600; font-size: 11px;
+  text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--text-tertiary); padding: 9px 12px;
+  border-bottom: 1px solid var(--border); white-space: nowrap;
+  background: var(--surface-1); position: sticky; top: 0;
+}
+td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr.clickable { cursor: pointer; }
+tbody tr.clickable:hover { background: var(--surface-2); }
+.num { font-variant-numeric: tabular-nums; text-align: right; }
+
+.table-scroll { overflow-x: auto; }
+
+/* --- Status --------------------------------------------------------------
+ * Status is never colour alone: every badge and dot carries a glyph and a text
+ * label, which is what keeps it legible to a colour-blind reader and in print.
+ */
+
+.badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1.5px 7px; border-radius: 10px;
+  font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  border: 1px solid transparent;
+}
+.badge .glyph { font-size: 10px; line-height: 1; }
+
+.badge-good { color: var(--good); background: rgba(10, 172, 35, 0.12); border-color: rgba(10, 172, 35, 0.3); }
+.badge-warning { color: var(--warning); background: rgba(251, 179, 21, 0.12); border-color: rgba(251, 179, 21, 0.3); }
+.badge-serious { color: var(--serious); background: rgba(241, 138, 89, 0.12); border-color: rgba(241, 138, 89, 0.3); }
+.badge-critical { color: var(--critical); background: rgba(220, 60, 61, 0.14); border-color: rgba(220, 60, 61, 0.34); }
+.badge-neutral { color: var(--text-secondary); background: var(--surface-3); border-color: var(--border); }
+.badge-info { color: var(--series-1); background: var(--accent-wash); border-color: rgba(51, 140, 237, 0.3); }
+
+.dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+.dot-good { background: var(--good); }
+.dot-warning { background: var(--warning); }
+.dot-serious { background: var(--serious); }
+.dot-critical { background: var(--critical); }
+.dot-neutral { background: var(--unknown); }
+
+/* --- Stat tiles ---------------------------------------------------------- */
+
+.stat {
+  background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 14px 16px;
+}
+.stat-label {
+  font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--text-tertiary); font-weight: 600; margin-bottom: 6px;
+  display: flex; align-items: center; gap: 6px;
+}
+.stat-value { font-size: 28px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.1; }
+.stat-sub { font-size: 12px; color: var(--text-secondary); margin-top: 3px; }
+
+.hero { padding: 20px 22px; }
+.hero-value { font-size: 44px; font-weight: 680; letter-spacing: -0.03em; line-height: 1; }
+.hero-label { font-size: 13px; color: var(--text-secondary); margin-top: 7px; }
+
+/* --- Charts --------------------------------------------------------------
+ * Grid and axes are recessive hairlines; the data is the only prominent mark.
+ */
+
+.chart-wrap { position: relative; width: 100%; }
+.chart-svg { display: block; width: 100%; overflow: visible; }
+.chart-grid line { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
+.chart-axis line, .chart-axis path { stroke: var(--axis); stroke-width: 1; }
+.chart-axis text { fill: var(--text-secondary); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.chart-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart-crosshair { stroke: var(--text-tertiary); stroke-width: 1; stroke-dasharray: 3 3; }
+.chart-empty {
+  display: grid; place-items: center; min-height: 140px;
+  color: var(--text-tertiary); font-size: 13px; text-align: center; padding: 16px;
+}
+
+.tooltip {
+  position: absolute; pointer-events: none; z-index: 50;
+  background: var(--surface-3); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); padding: 7px 10px;
+  box-shadow: var(--shadow); font-size: 12px; min-width: 120px;
+}
+.tooltip-time { color: var(--text-tertiary); font-size: 11px; margin-bottom: 3px; }
+.tooltip-row { display: flex; align-items: center; gap: 7px; }
+.tooltip-swatch { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+.tooltip-value { margin-left: auto; font-variant-numeric: tabular-nums; font-weight: 600; }
+
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
+.legend-item { display: flex; align-items: center; gap: 6px; }
+.legend-swatch { width: 10px; height: 2.5px; border-radius: 2px; }
+
+/* A table view of every chart, so the data is never only a picture. */
+.table-view-toggle {
+  font-size: 11.5px; color: var(--text-secondary); background: none;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 2px 7px; cursor: pointer; font-family: inherit;
+}
+.table-view-toggle:hover { background: var(--surface-2); color: var(--text-primary); }
+
+/* --- Topology ------------------------------------------------------------ */
+
+.topo-canvas {
+  width: 100%; height: 100%; display: block;
+  background: var(--surface-1); cursor: grab; touch-action: none;
+}
+.topo-canvas:active { cursor: grabbing; }
+.topo-link { stroke: var(--axis); stroke-width: 1.5; }
+.topo-link.degraded { stroke: var(--critical); stroke-dasharray: 4 3; stroke-width: 2; }
+.topo-link.low-confidence { stroke-dasharray: 2 3; opacity: 0.65; }
+.topo-node { cursor: pointer; }
+.topo-node-box {
+  stroke-width: 1.5;
+  fill: var(--surface-2);
+  stroke: var(--border-strong);
+}
+.topo-node.selected .topo-node-box { stroke: var(--accent); stroke-width: 2.5; }
+.topo-label { fill: var(--text-primary); font-size: 11px; font-weight: 600; pointer-events: none; }
+.topo-sublabel { fill: var(--text-tertiary); font-size: 9.5px; pointer-events: none; }
+
+/* --- Misc ---------------------------------------------------------------- */
+
+.empty {
+  text-align: center; padding: 44px 22px; color: var(--text-secondary);
+}
+.empty h3 { margin-bottom: 6px; color: var(--text-primary); }
+.empty p { margin: 0 auto 14px; max-width: 420px; font-size: 13px; line-height: 1.55; }
+
+.banner {
+  padding: 11px 14px; border-radius: var(--radius);
+  border: 1px solid; font-size: 13px; display: flex; gap: 9px; align-items: flex-start;
+}
+.banner-info { background: var(--accent-wash); border-color: rgba(51, 140, 237, 0.3); color: var(--text-primary); }
+.banner-warn { background: rgba(251, 179, 21, 0.1); border-color: rgba(251, 179, 21, 0.3); }
+.banner-error { background: rgba(220, 60, 61, 0.1); border-color: rgba(220, 60, 61, 0.32); }
+.banner-good { background: rgba(10, 172, 35, 0.1); border-color: rgba(10, 172, 35, 0.3); }
+.banner .glyph { flex-shrink: 0; margin-top: 1px; }
+
+.spinner {
+  width: 15px; height: 15px; border-radius: 50%;
+  border: 2px solid var(--border-strong); border-top-color: var(--accent);
+  animation: spin 0.7s linear infinite; display: inline-block;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+
+.login-page {
+  min-height: 100vh; display: grid; place-items: center; padding: 22px;
+  background:
+    radial-gradient(900px 500px at 50% -10%, rgba(51, 140, 237, 0.10), transparent 70%),
+    var(--page);
+}
+.login-card { width: 100%; max-width: 372px; }
+
+.progress-track {
+  height: 5px; background: var(--surface-3); border-radius: 3px; overflow: hidden;
+}
+.progress-fill { height: 100%; background: var(--accent); border-radius: 3px; transition: width 0.3s; }
+
+.kv { display: grid; grid-template-columns: minmax(130px, auto) 1fr; gap: 6px 16px; font-size: 13px; }
+.kv dt { color: var(--text-secondary); }
+.kv dd { margin: 0; color: var(--text-primary); }
+
+.suppressed-row { opacity: 0.62; }
+
+.path-hop {
+  display: flex; gap: 12px; padding: 12px 14px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface-1);
+}
+.path-hop.broken { border-color: var(--critical); background: rgba(220, 60, 61, 0.06); }
+.path-index {
+  width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
+  background: var(--surface-3); color: var(--text-secondary);
+  display: grid; place-items: center; font-size: 11.5px; font-weight: 700;
+}
+.path-connector {
+  width: 1px; height: 14px; background: var(--axis); margin-left: 26px;
+}
+
+/* --- Utilities added for the page layer ---------------------------------- */
+
+.mono { font-family: var(--mono); font-size: 12.5px; }
+
+tbody tr.clickable { cursor: pointer; }
+tbody tr.clickable:hover { background: var(--surface-2); }
+
+.topo-frame {
+  position: relative;
+  height: 560px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
+}
+.topo-legend {
+  position: absolute; left: 12px; bottom: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 9px 11px;
+  font-size: 11.5px; color: var(--text-secondary);
+  display: grid; gap: 5px; pointer-events: none;
+}
+.topo-inspector {
+  position: absolute; right: 12px; top: 12px; width: 268px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 13px 14px;
+  box-shadow: var(--shadow); font-size: 12.5px;
+}
+.topo-inspector h3 { margin: 0 0 2px; font-size: 14px; }
+
+.tag {
+  display: inline-block; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--border-strong); background: var(--surface-3);
+  font-size: 11px; color: var(--text-secondary);
+}
+
+/* align-self matters here: inline-flex sizes to its buttons, but every .seg is a direct
+   child of .stack, which is a flex column and so stretches its children to full width.
+   The result was a tab strip with a border running the width of the page and the tabs
+   bunched at the left end, reading as a container rather than a control. */
+.seg {
+  display: inline-flex; align-self: flex-start;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden;
+}
+.seg button {
+  border: 0; border-radius: 0; background: transparent; padding: 5px 11px;
+  font-size: 12.5px; color: var(--text-secondary); cursor: pointer;
+}
+.seg button + button { border-left: 1px solid var(--border-strong); }
+.seg button.active { background: var(--accent); color: #fff; }
+
+.rule-form { display: grid; gap: 13px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.rule-form .field-wide { grid-column: 1 / -1; }
+
+.hop-arrow { text-align: center; color: var(--text-tertiary); font-size: 15px; line-height: 1; }
+
+.bar-track { height: 7px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 4px; }
+
+/* Shown when the topology map is capped: the drawing is partial, and saying so beats
+   letting a map that simply stops read as the whole network. */
+.topo-truncated {
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--warning);
+  border-left-width: 3px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Estate-wide incident. Louder than a banner on purpose: the alerts it stands in for
+   are not in the default list, so if this reads as decoration the view is silent. */
+.incident-banner {
+  padding: 13px 15px 12px; border-radius: var(--radius);
+  border: 1px solid rgba(220, 60, 61, 0.38); border-left: 3px solid var(--critical);
+  background: rgba(220, 60, 61, 0.09);
+  display: flex; flex-direction: column; gap: 7px;
+}
+.incident-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; font-size: 14px; }
+.incident-since { color: var(--text-secondary); font-size: 12px; font-weight: 400; }
+.incident-body {
+  margin: 0; max-width: 78ch;
+  font-size: 12.5px; line-height: 1.6; color: var(--text-secondary);
+}
+.incident-foot {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  font-size: 12.5px; color: var(--text-secondary); padding-top: 2px;
+}
+.incident-foot strong { color: var(--text-primary); }
+.incident-note { color: var(--text-tertiary); font-size: 11.5px; }
+
+/* Incident view. */
+.incident-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.incident-title h1 { font-size: 20px; }
+
+/* One proportion bar, not a chart: there is a single quantity worth seeing and its
+   honest shape is a share of the estate.
+   Colour choices here were measured, not eyeballed. Green against red is the pair every
+   status UI reaches for and it separates by only ΔE 4 under deuteranopia -- effectively
+   one colour to a red-green reader -- so the two never touch: the middle segment is a
+   deliberate neutral, which is also what it means (unseen, but already accounted for).
+   The remaining worst adjacency sits in the 6-8 floor band, which is permitted only
+   alongside secondary encoding, so there are four: the segments are ordered by
+   severity, separated by 2px of surface, named with their counts in the legend, and the
+   one carrying the finding is hatched. Nothing here is read by colour alone. */
+.vis-wrap { display: flex; flex-direction: column; gap: 10px; }
+.vis-bar {
+  display: flex; gap: 2px; height: 14px; width: 100%;
+  border-radius: var(--radius-sm); overflow: hidden; background: var(--border);
+}
+.vis-seg { min-width: 2px; }
+.vis-seen { background: var(--good); }
+.vis-explained { background: var(--unknown); }
+.vis-unexplained {
+  background: var(--critical);
+  background-image: repeating-linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.34) 0 2px,
+    transparent 2px 5px
+  );
+}
+.vis-legend {
+  display: flex; gap: 18px; flex-wrap: wrap;
+  font-size: 12px; color: var(--text-secondary);
+}
+.vis-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.vis-key {
+  width: 9px; height: 9px; border-radius: 2px; display: inline-block; flex-shrink: 0;
+}
+
+/* Forced colours and print strip the fills; the hatch and a border are what survive. */
+@media (forced-colors: active) {
+  .vis-seg { border: 1px solid CanvasText; }
+  .vis-unexplained { background-image: repeating-linear-gradient(45deg, CanvasText 0 2px, transparent 2px 5px); }
+}
+
+.check-list { margin: 0; padding-left: 20px; font-size: 12.5px; line-height: 1.7; }
+.check-list li { color: var(--text-secondary); }
+.check-list li::marker { color: var(--text-tertiary); }
+
+/* Maintenance scope builder. Criteria are toggles rather than a text field, because a
+   selector typed as free text is a selector that can silently match nothing. */
+.chip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.chip-label {
+  font-size: 11.5px; color: var(--text-tertiary); text-transform: uppercase;
+  letter-spacing: 0.04em; min-width: 68px;
+}
+.chip {
+  font: inherit; font-size: 12px; padding: 3px 9px; cursor: pointer;
+  border: 1px solid var(--border-strong); border-radius: 99px;
+  background: transparent; color: var(--text-secondary);
+}
+.chip:hover { border-color: var(--accent); color: var(--text-primary); }
+.chip-on { background: var(--accent-wash); border-color: var(--accent); color: var(--accent); }
+
+/* The preview. Its job is to be read before the save button, so it is not quiet. */
+.coverage-box {
+  border: 1px solid var(--border-strong); border-left: 3px solid var(--border-strong);
+  border-radius: var(--radius); padding: 11px 13px;
+  display: flex; flex-direction: column; gap: 8px; background: var(--surface-2);
+}
+.coverage-narrow { border-left-color: var(--good); }
+.coverage-wide { border-left-color: var(--warning); background: rgba(251, 179, 21, 0.07); }
+.coverage-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.coverage-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.coverage-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; padding: 2px 8px; border-radius: 99px;
+  border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary);
+}
+/* A window covering the whole estate is called out in the list, not just in the form:
+   the one that gets forgotten is the one scheduled yesterday. */
+.coverage-all { color: var(--warning); font-weight: 700; }
+
+/* --- Audit log ----------------------------------------------------------- */
+
+.audit-filters { display: flex; flex-direction: column; gap: 12px; }
+
+.audit-filter-grid {
+  display: grid; gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+}
+
+/* The label sits above its control and stays attached to it, so a filter row that
+   wraps cannot leave a label stranded over the wrong field. */
+.audit-inline-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.audit-inline-field > span {
+  font-size: 11.5px; color: var(--text-secondary); font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.04em;
+}
+
+/* Daily activity: one series, bars anchored to a common baseline. Every day in the
+   window gets a slot whether or not it has entries, which is what makes a gap in an
+   append-only log visible as a gap. */
+.audit-activity { display: flex; flex-direction: column; gap: 8px; }
+
+.audit-bars {
+  display: flex; align-items: flex-end; gap: 2px;
+  height: 64px; width: 100%;
+}
+
+.audit-bar {
+  flex: 1 1 0; min-width: 0; height: 100%;
+  display: flex; align-items: flex-end;
+  padding: 0; border: 0; background: none; cursor: pointer;
+}
+
+.audit-bar-fill {
+  display: block; width: 100%; height: var(--h, 0%);
+  background: var(--series-1);
+  border-radius: 3px 3px 0 0;
+  transition: background 0.12s;
+}
+
+.audit-bar:hover .audit-bar-fill, .audit-bar:focus-visible .audit-bar-fill {
+  background: var(--accent); filter: brightness(1.25);
+}
+
+/* A day that recorded nothing keeps its slot and shows a baseline tick. Without it a
+   quiet week and the end of the chart look identical, and the reader cannot tell a
+   quiet system from a trail that stopped being written. */
+.audit-bar-empty .audit-bar-fill {
+  /* --axis, not --grid: the tick has to be legible in both themes, because it is
+     carrying a fact ("nothing was recorded here") and not decoration. */
+  height: 2px; background: var(--axis); border-radius: 1px;
+}
+
+.audit-activity-foot {
+  font-size: 12px; color: var(--text-secondary);
+  min-height: 17px; font-variant-numeric: tabular-nums;
+}
+.audit-activity-foot strong { color: var(--text-primary); }
+
+.audit-table td { vertical-align: top; }
+
+/* Rows for actions that reduced what the product reports carry a left edge in the
+   warning colour. It is a secondary marker: the row also says so in words, because
+   colour alone cannot carry a fact this consequential. */
+.audit-silencing td:first-child { box-shadow: inset 2px 0 0 var(--warning); }
+
+.audit-detail-row > td { background: var(--surface-2); padding: 0; }
+
+.audit-detail {
+  padding: 13px 16px;
+  display: flex; flex-direction: column; gap: 11px;
+  border-left: 2px solid var(--border-strong);
+}
+
+.audit-detail-foot {
+  display: flex; gap: 7px; flex-wrap: wrap; align-items: center;
+  font-size: 11.5px; color: var(--text-tertiary);
+  padding-top: 9px; border-top: 1px solid var(--border);
+}
+
+.audit-foot {
+  padding: 11px 16px; border-top: 1px solid var(--border);
+  display: flex; align-items: center; gap: 10px;
+}
+
+@media (forced-colors: active) {
+  .audit-bar-fill { background: ButtonText; }
+  .audit-silencing td:first-child { box-shadow: none; border-left: 3px solid ButtonText; }
+}
+
+/* --- Accounts ------------------------------------------------------------ */
+
+/* A row can grow a confirmation panel under its buttons, which makes it much taller
+   than its neighbours. Centred cells would then leave the name floating halfway down
+   beside a panel that belongs to it. */
+.accounts-table td { vertical-align: top; }
+.accounts-table td select { margin-top: 1px; }
+
+.add-user-form {
+  padding: 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+/* A confirmation or a secret belonging to one row, opened under it. Inline rather
+   than a dialog: a modal hides the list it is asking about, and "delete the account"
+   is a question whose answer depends on what else is in that list. */
+.row-confirm {
+  margin-top: 10px;
+  padding: 11px 13px;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  text-align: left;
+  font-size: 12.5px;
+  white-space: normal;
+  max-width: 560px;
+  margin-left: auto;
+}
+
+.row-confirm-danger { border-left-color: var(--critical); }
+
+/* Shown once, and the product cannot send it again — so it is given the weight of a
+   thing you must act on now, not the weight of a toast. */
+.secret-handoff {
+  padding: 15px 16px;
+  border-left: 3px solid var(--warning);
+  background: rgba(251, 179, 21, 0.07);
+}
+
+.secret-value {
+  font-family: var(--mono);
+  font-size: 14px;
+  letter-spacing: 0.04em;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-1);
+  user-select: all;
+  word-break: break-all;
+}
+
+@media (forced-colors: active) {
+  .row-confirm-danger { border-left: 3px solid ButtonText; }
+  .secret-handoff { border-left: 3px solid ButtonText; }
+}
+
+/* ---------------------------------------------------------------------------
+   Alert rule editor
+   ---------------------------------------------------------------------------
+   The form sits beside a live preview rather than above it, because the two are
+   read together: you change a threshold and watch the breaching count move. On a
+   narrow viewport they stack, form first — the preview is useless without the
+   draft it describes. */
+
+.rule-editor {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: minmax(0, 1.25fr) minmax(300px, 0.75fr);
+  align-items: start;
+}
+@media (max-width: 1080px) {
+  .rule-editor { grid-template-columns: minmax(0, 1fr); }
+}
+
+.rule-preview {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  padding: 13px 14px;
+  position: sticky;
+  top: 12px;
+}
+@media (max-width: 1080px) {
+  .rule-preview { position: static; }
+}
+
+.rule-preview-stats {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* A warning is a sentence with a marker, not a coloured sentence: colour alone
+   would carry the severity, and that fails for a third of readers and for print. */
+.rule-warning {
+  display: flex;
+  gap: 7px;
+  align-items: flex-start;
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-top: 8px;
+}
+.rule-warning-glyph {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 13px;
+  text-align: center;
+}
+
+.rule-overlaps { margin-top: 12px; }
+.rule-overlap {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 12.5px;
+  padding: 3px 0;
+}
+
+.rule-sample { font-size: 12.5px; }
+/* The breaching rows are the ones the preview exists to show, so they are marked
+   on the row itself and not only by their value. */
+.rule-sample-breach td:first-child { box-shadow: inset 2px 0 0 var(--warning); }
+.rule-sample-breach td { font-weight: 600; }
+
+.rule-backtest {
+  margin-top: 13px;
+  padding-top: 11px;
+  border-top: 1px solid var(--border);
+}
+
+/* Text for screen readers only: it carries the severity word that the glyph and the
+   colour convey visually. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (forced-colors: active) {
+  .rule-preview { border: 1px solid CanvasText; }
+  .rule-warning-glyph { border-color: CanvasText; }
+  .rule-sample-breach td:first-child { box-shadow: inset 2px 0 0 CanvasText; }
+}

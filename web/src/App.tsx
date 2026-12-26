@@ -1,0 +1,130 @@
+import { useCallback, useEffect, useState } from 'react'
+import { Navigate, Route, Routes } from 'react-router-dom'
+import { api, ApiError, type User } from './lib/api'
+import { Shell } from './components/Shell'
+import { Spinner } from './components/Primitives'
+import { LoginPage } from './pages/Login'
+import { DashboardPage } from './pages/Dashboard'
+import { DevicesPage } from './pages/Devices'
+import { DeviceDetailPage } from './pages/DeviceDetail'
+import { TopologyPage } from './pages/Topology'
+import { AlertsPage } from './pages/Alerts'
+import { IncidentsPage } from './pages/Incidents'
+import { IncidentDetailPage } from './pages/IncidentDetail'
+import { RulesPage } from './pages/Rules'
+import { MaintenancePage } from './pages/Maintenance'
+import { DiscoveryPage } from './pages/Discovery'
+import { PathTracePage } from './pages/PathTrace'
+import { SettingsPage } from './pages/Settings'
+import { AuditPage } from './pages/Audit'
+import { UsersPage } from './pages/Users'
+
+type Theme = 'dark' | 'light'
+
+export function App() {
+  const [user, setUser] = useState<User | null>(null)
+  const [checking, setChecking] = useState(true)
+  const [openAlerts, setOpenAlerts] = useState(0)
+  const [criticalAlerts, setCriticalAlerts] = useState(0)
+  const [openIncidents, setOpenIncidents] = useState(0)
+  const [theme, setTheme] = useState<Theme>(
+    () => (localStorage.getItem('vantage-theme') as Theme) ?? 'dark',
+  )
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    localStorage.setItem('vantage-theme', theme)
+  }, [theme])
+
+  useEffect(() => {
+    api.me()
+      .then(setUser)
+      .catch(() => setUser(null))
+      .finally(() => setChecking(false))
+  }, [])
+
+  // The sidebar alert count is the one number that must stay live everywhere, so it
+  // is polled at the shell level rather than by each page.
+  //
+  // It counts unsuppressed alerts only. A badge that said "9" while the product was
+  // busy explaining that only one device is broken would undo the whole point of
+  // suppression — the number next to the word "Alerts" has to mean "things asking
+  // for you".
+  const refreshAlertCount = useCallback(() => {
+    if (!user) return
+    api.alerts({ state: 'open', suppressed: false, limit: 200 })
+      .then((r) => {
+        setOpenAlerts(r.total)
+        setCriticalAlerts(r.alerts.filter((a) => a.severity === 'critical').length)
+      })
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) setUser(null)
+      })
+  }, [user])
+
+  useEffect(() => {
+    if (!user) return
+    refreshAlertCount()
+    const t = setInterval(refreshAlertCount, 20_000)
+    return () => clearInterval(t)
+  }, [user, refreshAlertCount])
+
+  // The companion to the alert badge, and the reason it is safe for that badge to stay
+  // low. Suppression moves work off the Alerts count; if nothing moved it onto a count
+  // of its own, a quiet sidebar would be indistinguishable from a quiet network.
+  useEffect(() => {
+    if (!user) return
+    const poll = () => api.incidents('open')
+      .then((r) => setOpenIncidents(r.total))
+      .catch(() => {})
+    poll()
+    const t = setInterval(poll, 20_000)
+    return () => clearInterval(t)
+  }, [user])
+
+  const logout = async () => {
+    try {
+      await api.logout()
+    } finally {
+      setUser(null)
+    }
+  }
+
+  if (checking) {
+    return <div style={{ display: 'grid', placeItems: 'center', minHeight: '100vh' }}><Spinner /></div>
+  }
+
+  if (!user) {
+    return <LoginPage onAuthenticated={setUser} />
+  }
+
+  return (
+    <Shell
+      user={user}
+      openAlerts={openAlerts}
+      criticalAlerts={criticalAlerts}
+      openIncidents={openIncidents}
+      onLogout={logout}
+      onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+      theme={theme}
+    >
+      <Routes>
+        <Route path="/" element={<DashboardPage />} />
+        <Route path="/alerts" element={<AlertsPage onChange={refreshAlertCount} />} />
+        <Route path="/incidents" element={<IncidentsPage />} />
+        <Route path="/incidents/:id" element={<IncidentDetailPage />} />
+        <Route path="/topology" element={<TopologyPage />} />
+        <Route path="/devices" element={<DevicesPage />} />
+        <Route path="/devices/:id" element={<DeviceDetailPage />} />
+        <Route path="/path-trace" element={<PathTracePage />} />
+        <Route path="/discovery" element={<DiscoveryPage />} />
+        <Route path="/rules" element={<RulesPage />} />
+        <Route path="/maintenance" element={<MaintenancePage />} />
+        <Route path="/accounts" element={<UsersPage me={user} />} />
+        <Route path="/audit" element={<AuditPage user={user} />} />
+        <Route path="/settings" element={<SettingsPage user={user} />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </Shell>
+  )
+}

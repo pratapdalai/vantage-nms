@@ -1,0 +1,25 @@
+-- Make disabling an account, and resetting a password, take effect at once.
+--
+-- Authorisation was read entirely from the session token, which lasts twelve hours.
+-- That is fine for identity and wrong for everything that can change underneath it:
+-- disabling an account or deleting it left the holder with their old access until the
+-- token expired on its own. Those actions are the reason a user management screen
+-- exists, and they are almost always taken because someone has left or an account is
+-- believed compromised -- the two cases where twelve hours is not a delay, it is the
+-- whole exposure.
+--
+-- sessions_version is a counter, not a timestamp, and that is deliberate. The obvious
+-- design is a "valid from" cut-off compared against the token's issue time, but a
+-- JWT's iat has one-second resolution by specification, so any such comparison has a
+-- one-second window: a token minted in the same second as the cut cannot be
+-- distinguished from one minted just after it, and either survives when it should not
+-- or dies when it should not. Widening it to spare the second case is what leaves the
+-- first. A counter has no resolution to run out of and no clock to disagree about --
+-- the token carries the value it was issued under, and any other value is stale.
+--
+-- Role changes deliberately do NOT bump this. The role is re-read from the account on
+-- every request, so a demotion already takes effect on the next one; ending the
+-- session as well would sign someone out mid-shift for a change that does not require
+-- it, and would sign them out on a promotion too.
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS sessions_version INTEGER NOT NULL DEFAULT 1;

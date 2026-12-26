@@ -1,0 +1,558 @@
+# Architecture of the P1 slice
+
+The seven architectural rules in
+[`research/03-GAPS-AND-STRATEGY.md`](../research/03-GAPS-AND-STRATEGY.md) are not
+aspirations written down once; each one is visible in the code, and this document
+says where.
+
+## The slice
+
+```
+discovery ──► inventory ──► topology ──► dependency tree
+                 │              │              │
+                 ▼              ▼              ▼
+              polling ──► metrics ──► alerting (suppression) ──► UI / API
+                                           ▲
+                 routing tables ───────────┴──► path trace
+```
+
+Everything in that diagram is implemented. Nothing in it is stubbed.
+
+## Rule 1 — one inventory service
+
+`internal/model` defines the only `Device`, `Interface` and `Link` the product has.
+Discovery writes it, the poller updates it, alerting reads it, topology indexes it,
+path trace walks it. There is no second copy to reconcile, which is the problem that
+produces the industry's 4–6× duplicated inventory.
+
+Upserts are keyed on `(tenant_id, mgmt_ip)` and only overwrite identity fields when
+the new value is non-empty — a device that stops answering for `sysName` does not
+lose its hostname.
+
+## Rule 2 — push-first, event-time ingestion
+
+`internal/store/metrics.go` writes with `pgx.CopyFrom` and stores an explicit sample
+time rather than an insert time, so a store-and-forward collector replaying a backlog
+lands its samples where they belong. The metrics table is `PARTITION BY RANGE (time)`,
+with `ensure_metrics_partition(day)` pre-creating partitions and retention enforced by
+dropping them — an O(1) metadata operation.
+
+Counter rates are derived in `internal/poller/counters.go` against an in-memory
+previous-reading cache, not a per-interface database round trip. At 10,000 interfaces
+that is the difference between zero and 10,000 queries a minute. The rate function
+refuses a first reading, a sub-second gap, a 64-bit counter *decrease* (a reload, never
+a wrap), and any implied rate above 1.5× the interface's own line speed — bounding
+against the interface rather than an arbitrary constant is what makes wrap-versus-reset
+decidable.
+
+## Rule 3 — the graph is a peer of the time-series store
+
+`links`, `neighbors` and `device_dependencies` are first-class tables, not a cache
+rebuilt for a diagram. `internal/store/topology.go` answers `FailedAncestor` with a
+recursive CTE walking the parent chain, bounded at 64 hops against cycles. That query
+is on the alerting hot path, which is only possible because the graph lives beside
+the metrics rather than in a separate service.
+
+`internal/topology/tree.go` isolates the dependency tree as a pure function so it can
+be tested without a database. Its guarantees are covered by eight tests, including a
+20-run determinism check: equidistant topologies must reparent the same way every
+time, because a tree that reshuffles between rebuilds flips suppression decisions.
+
+## Rule 4 — one stateless binary
+
+`cmd/vantaged` is the whole product: migrations, vault, drivers, poller, alerting,
+discovery worker, maintenance worker, API and embedded UI. No message bus, no search
+cluster, no sidecars. Replicas coordinate through the database alone —
+`ClaimNextDiscoveryJob` uses `FOR UPDATE SKIP LOCKED`.
+
+## Rule 5 — everything the UI does, the API does
+
+`web/src/lib/api.ts` is the complete UI surface and calls nothing that is not a
+documented endpoint. There is no private route and no server-rendered view. The
+consequence is that the public API is honest by construction rather than by policy.
+
+## Rule 6 — device support is data, not code
+
+`internal/drivers/defs/*.yaml` holds seven platforms (IOS-XE, NX-OS, classic IOS,
+EOS, Junos, FortiOS, generic). A definition gives sysObjectID prefixes, sysDescr
+patterns, version and model extraction regexes, vendor CPU/memory OIDs with
+fallbacks, neighbour protocols and interface-name normalisation.
+
+The hard case is Cisco: IOS-XE, NX-OS and classic IOS all sit under enterprise OID 9,
+and classic IOS's sysDescr pattern also matches IOS-XE. `score()` resolves it — an
+OID hit *and* a sysDescr hit outranks either alone, and a vendor-OID-only match is
+insufficient for any driver that defines sysDescr patterns. Verified against real
+sysDescr strings for all seven platforms.
+
+`-driver-dir` loads extra definitions from disk, so a new platform is a file, not a
+release.
+
+## Rule 7 — deployment-topology agnostic
+
+Nothing assumes where the collector runs. `tenant_id` is on every table from the
+first migration rather than retrofitted, polling and alerting are independently
+disablable per instance, and the credential vault wraps data keys through a pluggable
+`KEKProvider` — `LocalKEK` today, a KMS or HSM later, without touching call sites.
+
+## The thing the product is actually for
+
+`internal/alerting/engine.go` is where the thesis lands. Five mechanisms, in order:
+
+1. **Hold-down and hysteresis.** A condition becomes `pending` first and only fires
+   after `for_duration`; it resolves only after `clear_duration`. Every shipped rule
+   has both non-zero.
+2. **Dependency suppression.** Before opening an alert, `suppressionFor` checks for a
+   failed ancestor. If one exists, the alert is recorded as `suppressed` with reason
+   `dependency_down`, linked to the upstream device's own open alert. The victim
+   device is marked `unreachable`, not `down` — that single distinction is what stops
+   one broken core switch from being reported as four hundred failures.
+3. **Maintenance windows**, checked before everything else — see below.
+4. **Collector-scope correlation**, below.
+5. **Scope.** `matchesInterface` never alerts on an administratively shut port.
+   Reporting the operator's own decision back to them is noise by definition.
+
+Attribution points at the **top** of the failed chain, not at the hop immediately
+above. This distinction is easy to get wrong and was in fact wrong until the
+end-to-end harness caught it: during a core outage, every access switch's *nearest*
+failed ancestor is its own distribution switch — which is itself a casualty — so
+reporting that as the root cause sends the responder to the wrong rack. `FailedUpstream`
+therefore carries both: `Nearest` for the correlation chain that `suppressed_by` walks,
+and `Root` for the device to actually go and fix.
+
+Suppression is auditable: every suppressed alert carries why it was withheld and what
+it was attributed to, and the UI shows both. Suppression nobody can audit is
+suppression nobody trusts.
+
+The feedback loop closes in `RuleQualityReport`, which ranks rules by fired-versus-
+actioned and names the ones to retire. A rule that fires constantly and is never acted
+on is, by its own record, costing attention and buying nothing — and the product says
+so rather than leaving the operator to work it out.
+
+## Writing a rule is an operation too
+
+A rule is a standing instruction to interrupt a human being. The incumbents treat
+authoring one as data entry: a form, a number, a Save button, and no answer at all to
+the only two questions that decide whether the rule is any good — what does this match,
+and how much of it is already past the threshold. The answer arrives days later, as
+pages.
+
+So `POST /alert-rules/preview` answers both before the save, and `GET /metrics/catalog`
+constrains the question itself.
+
+**The catalog is served, not shipped in the bundle.** The UI used to carry its own
+hand-written metric list, and the list had drifted: it offered four metrics the
+collector has never written, so a rule built through the editor for "interface
+operationally up" could never fire and nothing anywhere said so. It also omitted every
+metric a device driver contributes, which contradicts rule 6 — a YAML driver adding a
+metric should make that metric targetable without a release of the front end.
+`model.MetricCatalog` therefore merges the collector's own metrics with the loaded
+drivers' specs, and the editor renders whatever it is handed. Each entry carries what
+an author needs and a UI cannot invent: what the number is, its unit, whether a plain
+threshold means anything against it, which driver supplies it, and a seeded comparison
+and threshold so a first draft is a sane one.
+
+Two shapes are refused rather than warned about:
+
+- **A metric this build does not record.** It cannot fire. There is nothing to advise.
+- **A lifetime counter.** `if.in_errors` only ever rises. A threshold against it
+  latches on at whatever moment the switch passes the number and can never clear, so
+  the alert is permanent and the rule is a lie. The catalog marks these
+  `thresholdable: false` and names the rate to use instead, because refusing without
+  saying what to do is just an obstacle.
+
+This was not hypothetical. The product shipped `if.in_errors > 100`, enabled, as a
+starter rule. On any switch up more than a few weeks that fires on every physical port
+and never clears. Migration 0009 repoints it at `if.in_errors_per_s`, which the poller
+now derives, and `verify-rules.sh` fails if any enabled rule thresholds a counter.
+
+Everything else is advice. A missing hold-down, a scope that matches nothing, a
+critical rule over the whole estate, an overlap with a rule that already covers the
+same targets on the same metric — all are warnings that do not block the save, because
+an operator who means to write an unusual rule is usually right about their own
+network, and a tool that argues with them gets worked around rather than corrected.
+`sys.uptime_sec` is exempt from the hold-down advice: uptime rises monotonically, so
+the condition crosses once and cannot flap, and a hold-down would only delay the
+notification of a reboot.
+
+`Store.PreviewRule` walks the inventory and applies the rule's **own selector** rather
+than translating the scope into SQL, for the same reason the maintenance preview does:
+two implementations of "what does this match" eventually disagree, and the shape of
+that bug is a preview the product then does not honour. For the same reason the
+preview and the save share one `ruleRequest.toRule`. If they parsed a draft even
+slightly differently, the editor would be showing the impact of a rule other than the
+one about to be stored — which is worse than showing nothing, because it would be
+believed.
+
+`Store.BacktestRule` replays the window with gaps-and-islands SQL and counts
+**episodes, not samples**: runs of consecutive breaching samples per target that lasted
+at least the hold-down. Anyone can count samples past a threshold; that number is
+useless, because it scales with the poll interval rather than with how often somebody
+would have been interrupted. One seven-hour outage polled every thirty seconds is 840
+bad readings and one alert, and reporting the former would overstate the noise by three
+orders of magnitude — which is exactly the kind of number that gets a threshold moved in
+the wrong direction. The replay is opt-in, and it does not merge runs across a gap in
+polling, because the engine holds an alert open across one too.
+
+The replay is bounded at 250 devices and reports `devices_replayed` against
+`devices_matched`, and the panel says "at least *n* times … replayed 250 of the 1,204
+devices this rule covers" when the two differ. A partial replay that printed its
+episode count as the answer would understate a large rule by exactly the factor nobody
+would think to apply — and it would do it in the one place the product is asking to be
+trusted over the operator's own judgement.
+
+### Read shape and write shape are one shape
+
+`model.AlertRule` carries `time.Duration`, which marshals to nanoseconds, while
+`ruleRequest` reads `for_duration_sec`. A client that read a rule, changed one field
+and wrote the whole thing back therefore sent `300000000000` in a field nothing was
+listening to, and the rule was stored with **no hold-down and no clear delay at all**.
+That is the flap generator the first mechanism above exists to prevent, and the UI did
+it on every save — pressing *Disable* and then *Enable* on a shipped rule was enough.
+The rules table was also printing a five-minute hold-down as "3472d 5h", which is the
+visible half of the same fault and the only reason it was found.
+
+Rules now leave the API through `ruleView`, in seconds, under exactly the names
+`ruleRequest` accepts. `TestRuleReadAndWriteShapesAgree` fails if any field becomes
+writable without being readable back under the same name, or readable without being
+writable unless it is one the server owns.
+
+## Maintenance windows, and what they are allowed to cover
+
+A maintenance window is checked before every other mechanism, because an operator who
+declared one has already said they do not want to hear about it, whatever the cause.
+That ordering makes the feature the most dangerous control in the product: its entire
+purpose is to stop the product telling you things, and the way it fails is by quietly
+covering more than its author meant. The failure is invisible at the time and lands
+during the next real outage, far enough away that nobody connects the two.
+
+So the design treats scope as the thing to get right, not the form:
+
+- **`POST /maintenance/preview` answers "what would this silence" before anything is
+  saved**, and the page re-runs it on every change to the scope rather than behind a
+  button — a preview you have to remember to ask for is a preview nobody sees.
+- **The count of covered devices travels with every window** in the list. A selector
+  reads identically whether it covers four switches or four hundred; the number does
+  not.
+- **An empty selector is refused unless it is confirmed.** Empty means "every device",
+  which for a shipped alert rule is a sensible default and for a maintenance window is
+  a decision to stop monitoring the network. `Selector.IsEmpty` exists to keep those
+  two from being the same keystroke.
+- **There is no open-ended window.** Over a year is rejected, and so is one that has
+  already ended. Monitoring switched off and forgotten is the expensive failure here.
+- **Ending early is not deleting.** `EndMaintenanceNow` shortens the window to now, so
+  alerting resumes while the record of what was silenced, by whom and for how long
+  survives. A window that has already ended cannot be edited at all, because rewriting
+  it would change the record an after-the-fact reader needs to trust.
+- **Every create, update and early end is audited** with the scope and both timestamps.
+  Suppression that leaves no trace of who authorised it is the version of this feature
+  that gets blamed after an outage and cannot defend itself.
+
+`Selector.Matches` lives on the model rather than inside the alerting engine for one
+reason: the preview and the engine must give the same answer. Two implementations of
+"what does this match" would eventually disagree, and the shape of that bug is an
+operator shown a promise the product then breaks. `MaintenanceCoverage` therefore walks
+the estate through the same function the engine calls, rather than translating the
+selector into SQL.
+
+## When the fault is on this side of the glass
+
+Dependency suppression answers *which device failed*. It cannot answer *did anything
+fail at all, or did we just stop being able to look* — and that second question has a
+case the first silently gets wrong.
+
+The case is an estate-wide loss of SNMP while every host keeps answering ICMP: a
+rotated community string, a management ACL tightened, a collector moved. Nothing is
+`down`, so nothing is upstream of anything, so `FailedAncestor` finds nothing for any
+device and every one of them is its own root cause. The honest, uncorrelated answer is
+one page per device, which is precisely the failure mode this product exists to
+prevent — arriving through the one door suppression does not cover. The device harness
+measured exactly that before this existed: eleven of eleven degraded, eleven notified,
+zero suppressed. The same signature covers total loss spanning several independent
+roots, where an uncorrelated NMS pages once per root.
+
+`VisibilitySnapshot` (`internal/store/visibility.go`) is the evidence, gathered once
+per cycle in one recursive query:
+
+| | |
+|---|---|
+| `Monitored` | devices expected to answer, excluding maintenance |
+| `Unseen` | of those, how many are `down`/`unreachable` **or** last reported `snmp.reachable = 0` inside the window |
+| `Unexplained` | of the unseen, how many have no failed device above them |
+
+`Unexplained` is the load-bearing number. A device fault can only affect what depends
+on it, so a genuine outage leaves its victims *explained*; several devices failing with
+nothing above them is a different shape of event. `collectorScopeTriggered` demands all
+three of: at least 3 unexplained, at least 5 unseen, and at least 60% of the estate
+unseen. Every clause is there to keep a real network failure from being explained away
+— a single core outage leaves `Unexplained` at 1, and one site dark behind its own root
+leaves it at 1 too. Both thresholds and the window are configurable
+(`VANTAGE_COLLECTOR_SCOPE*`).
+
+Four properties are deliberate, and each one is a check in the harnesses:
+
+- **Withheld, not hidden.** The per-device alerts are still created, still queryable
+  under the Suppressed tab, each carrying reason `collector_scope_suspected` and the
+  evidence the verdict was reached on. A correlation claim nobody can inspect is
+  indistinguishable from a bug.
+- **Never silence.** One critical incident is raised in the *same* cycle that withholds
+  the alerts, so an estate-wide failure can never produce an empty screen. The UI polls
+  `GET /incidents` and banners it on the Alerts page, because the default "needs
+  attention" tab excludes suppressed alerts by design.
+- **No device is blamed.** The incident carries no `root_cause_device_id`. Naming one
+  would be the exact mistake this exists to avoid.
+- **Dependency suppression always wins where it applies**, and only reachability
+  metrics qualify at all (`model.ReachabilityMetrics`). A threshold breach on CPU or
+  interface errors came from a sample that *arrived*, which is itself proof the
+  collector could see the device, so no theory about lost visibility can explain it.
+  Latency is excluded for the same reason: a measured RTT is a successful measurement.
+
+### The incident view
+
+An incident asserts that several alerts are one event. `alerts.incident_id` has existed
+since the first migration and was never populated; it is now, by
+`AttachSuppressedToIncident` after each cycle's rules have run. That one link is what
+turns the assertion into something checkable: `GET /incidents/{id}` returns the
+incident together with the exact alerts filed under it, instead of the view re-deriving
+the set from a suppression reason and hoping the two agree.
+
+The evidence lives on the incident as well, in `incidents.enrichment` (migration 0006),
+not only on the alerts it withheld. An incident whose alerts have aged out of retention
+must still be able to say why it existed, which is most of what a post-mortem asks of
+it. Resolving an incident leaves the links in place for the same reason.
+
+The page itself (`web/src/pages/IncidentDetail.tsx`) is ordered as the argument is: the
+finding in words, then the counts it rests on, then one proportion bar of what the
+collector could still read, then where to look first, then every alert it absorbed with
+its own device, metric and value. An operator who disbelieves the correlation reaches
+the raw observations in one step. The colour on that bar was measured rather than
+chosen: green against red separates by only ΔE 4 under deuteranopia, so the two never
+touch — the middle segment is a neutral, which is also what it means — and the segment
+carrying the finding is hatched, ordered and labelled with its count, so nothing is read
+by colour alone.
+
+If the evidence query fails, the assessment fails closed. The operator then gets the
+per-device alerts they would have had anyway — noisy, but never wrong. Failing open
+would mean withholding alerts on a guess.
+
+## Accounts, and what a session proves
+
+A session token proves who signed in. It does not prove what they may still do, and
+for most of this product's life it was used for both: `requireAdmin` read the role out
+of the JWT, which lasts twelve hours. That is a reasonable default until there is a
+screen whose purpose is to change those things, at which point it becomes the defect
+that makes the screen dishonest — disabling an account, demoting it or deleting it all
+appeared to work and changed nothing until the token expired. Those are not routine
+edits. They are what an administrator does when someone has left or an account is
+believed compromised, so the gap between pressing the button and the button meaning
+anything is the entire exposure.
+
+So `requireSession` now re-reads the account on every request: it refuses a deleted or
+disabled one, replaces the token's copy of the role with the account's, and compares a
+session version. The cost is one primary-key lookup per request and there is
+deliberately no cache, because a cache here is precisely a window in which a revoked
+session still works.
+
+The version is a counter rather than a timestamp, and that choice was forced by a test
+rather than foreseen. The obvious design is a `sessions_valid_from` cut-off compared
+against the token's `iat` — but `iat` has one-second resolution by specification, so a
+token minted in the same second as the cut cannot be distinguished from one minted just
+after it. Widening the comparison to keep the person who just changed their own
+password signed in is exactly what lets a token issued in that second survive; the
+account harness won that race on the first run. A counter has no resolution to exhaust
+and no clock to disagree about.
+
+Which actions bump it is a deliberate shorter list than "everything":
+
+| Action | Sessions ended | Why |
+|---|---|---|
+| Disable | yes | The reason for disabling has not stopped being true; re-enabling later must not revive the old tokens. |
+| Delete | n/a | The account is gone, so the lookup fails. |
+| Password reset or change | yes | A reset done because a password may be known to someone else has contained nothing if their session stays open. |
+| Role change | **no** | The role is re-read per request, so it already applies. Ending the session as well would sign someone out mid-shift, and the same code would do it on a promotion. |
+
+Two refusals are enforced rather than advised. The tenant must keep one administrator
+who can sign in, and nobody may disable or delete their own account. The first lives
+inside the `UPDATE` and `DELETE` statements as a `NOT EXISTS` guard rather than in a
+preceding check, because a check followed by a write is not an invariant: two
+administrators demoting each other at the same moment would both read "another admin
+exists" and both proceed, leaving nobody who can sign in and no route back short of
+the database. Inside the statement the row lock serialises them and the second fails.
+The UI greys those controls out with the reason, but that is a courtesy; the rule is
+in the database.
+
+One smaller thing worth naming, because it was a live trap: `CreateUser` was an upsert
+on `(tenant_id, email)`. Adding a viewer whose address already belonged to an
+administrator would have silently rewritten that account's role, and the only trace
+would have been an audit row saying a user was created. Creation is now a strict
+insert, and addresses are normalised before comparison, since sign-in matches them
+case-insensitively and two rows differing only in case would make it arbitrary which
+one a sign-in reached.
+
+## The trail
+
+Three of the five mechanisms above exist to stop the product telling you something, and
+a fourth — removing a device — stops it watching at all. That is the right design, and
+it is also the design that cannot defend itself after an outage unless every use of it
+is attributable. `internal/model/audit.go` holds the whole vocabulary: sixteen action
+codes, each with a human label, an area, and two flags. `Security` marks actions
+concerning who may get in or the secrets that let the product in. `Silences` marks
+actions that reduce what gets reported — opening or changing a maintenance window,
+deleting an alert rule, removing a device — which is what lets the audit view answer
+"why was it quiet?" without the reader knowing the product's internals.
+
+The vocabulary is a catalog rather than a `SELECT DISTINCT action`. A filter list built
+from what has already happened offers no control for the question worth asking — *has
+anyone deleted a credential?* — until the answer is already yes. Writers name actions
+by constant, so the set the UI can filter for and the set the handlers can emit are the
+same set by construction. A code the catalog does not know is still shown, marked
+unrecognised: a row written by a newer build is precisely the row an investigation
+wants, and a log that hides what it cannot classify is worse than one showing a raw
+string.
+
+Three properties decide whether the trail can be believed, and each is a deliberate
+choice rather than a default:
+
+- **An unmatchable filter is refused, not answered.** An empty audit page is not a
+  neutral result; it is read as "this did not happen". Handing someone that conclusion
+  because they misspelled an action is the worst thing the screen can do, so
+  `parseAuditFilter` rejects an unknown action, an unknown category, an action outside
+  the category it is combined with, and a reversed period.
+- **Paging is keyset, on `(at, id)`.** The log is append-only and unbounded, so an
+  `OFFSET` deep into it costs a scan of everything above — and, worse, a row inserted
+  mid-read shifts every later page by one, which in an audit trail means a row can be
+  skipped by someone paging through a live system. The `id` tiebreak matters because
+  rows written in one request share a timestamp to the microsecond; without it a page
+  boundary landing inside such a group drops or repeats rows.
+- **No total count.** Counting a table that is never pruned costs a full index scan per
+  page load and answers no question anyone has. The cursor says whether there is more,
+  which is the only part that changes what the reader can do next.
+
+The CSV export neutralises leading `=`, `+`, `-` and `@`, because an export exists to
+be opened in a spreadsheet by someone outside the NOC and the actor field on a failed
+sign-in is whatever address was submitted — so an attacker with no account at all can
+choose the contents of a cell in a file an administrator will later open in Excel.
+
+Reading the trail requires admin. It had been readable by any authenticated session
+while the UI hid the card from non-admins, which is authorisation enforced in the
+browser. Read backwards, the trail is an asset: the failed-sign-in rows enumerate valid
+account names, and the suppression rows map where the estate is currently blind.
+
+## Verified, not asserted
+
+`scripts/verify-suppression.sh` exercises all of the above against live PostgreSQL:
+nine devices, one broken core, and assertions on every claim this section makes —
+including that none of the eight victims is misattributed to an intermediate casualty —
+then the same estate with its SNMP agents dark and nothing down, where the answer has to
+be one incident and no device blamed. `scripts/verify-devices.sh` repeats both against
+live agents, and asserts the inverse in each direction: a genuine core outage must not
+be filed as a collector problem, and one device losing its agent must still page.
+`scripts/verify-audit.sh` covers the trail: that a failed sign-in is recorded before
+anyone has logged in, that a credential's row names the sealing key and not the secret,
+that an unmatchable filter is refused, that 250 rows sharing one timestamp page back
+exactly once each in order, that a formula submitted as a login address is neutralised
+in the export, and that a viewer is refused every audit route while still reading
+devices. `scripts/verify-accounts.sh` covers the account controls against live
+sessions: that a demotion refuses the next write without signing the person out, that
+a disable and a delete stop an open session at once, that a password reset ends every
+session but the one that performed a self-service change, and that the last
+administrator survives demotion, disabling and deletion — including when a second
+administrator exists but is disabled. `scripts/verify-rules.sh` covers rule authoring:
+that the catalog offers no metric the collector cannot write, that every counter is
+barred and names its rate, that the preview's breaching count moves when the threshold
+and the scope move, that five malformed drafts get the same verdict from the preview
+and the save, that a rule survives a read-modify-write round trip with its hold-down
+intact, and that 42 breaching samples in one run replay as one alert rather than
+forty-two. `scripts/verify-e2e.sh` covers the rest of the surface. See the README.
+
+## Testing against devices, without devices
+
+`internal/snmpsim` is an SNMP agent written against the protocol rather than against a
+library: it encodes BER itself, answers GET, GETNEXT and GETBULK per RFC 3416, and
+serves a real UDP socket. `cmd/vantage-simnet` stands up eleven of them —
+a Nexus core, two Catalyst distribution switches, three Catalyst and three Arista
+access switches, a Juniper WAN router and a FortiGate — cabled into a campus that
+advertises itself over both LLDP and CDP, with ENTITY-MIB inventory, per-vendor CPU and
+memory MIBs, counters that wrap, and a control API that can take a device and
+everything behind it offline on demand.
+
+It is in the repository rather than being a dependency for three reasons. It adds
+nothing to the runtime; it runs air-gapped, which the product has to; and because it
+encodes SNMP independently, a bug in the client library cannot be cancelled out by the
+same bug in the fixture. It reads `.snmprec`, so recordings taken from real hardware
+import directly.
+
+What it is for is the class of fault that only appears end to end and over time, which
+is most of what it found. Role inference keyed off model numbers that describe a
+chassis rather than its position, so the dependency tree rooted on an access switch and
+left the real core a leaf — inverting suppression. The route protocol table was read
+with RFC 1213's enumeration instead of RFC 2096's, so every OSPF route in the product
+was labelled BGP. The GETBULK fallback was keyed on an error, but an agent that refuses
+GETBULK answers with an empty varbind list that the client reports as a successful walk
+of nothing, so the fallback never ran. Interface addresses were erased by the next poll
+after discovery stored them, because the poller refreshes interfaces without collecting
+addresses and the upsert read an absent list as an instruction to delete — which left
+path trace unable to resolve a start device in any estate that had been polled once.
+None of those is visible in a unit test, and none would have been found by a single
+discovery run against one device.
+
+Its honest limits are stated where they bite. Agents listen on loopback addresses,
+which always answer ICMP, so stopping an agent produces a device that is alive but
+unmonitored rather than one that is down; `scripts/verify-devices.sh` reaches for
+TEST-NET-1 addressing when it needs a real outage, and says so at that check.
+
+## Whole-estate reads
+
+A dependency tree, a link index and an alert evaluation are each wrong if they see only
+part of the estate, so they do not read devices through the paged list the API uses.
+`store.EachDevice` walks every device of a tenant by primary key, and those three
+callers use it.
+
+They previously used the paged list with a limit of 1000 and worked from whatever came
+back. Nothing reported a problem, because from the caller's side a short page and a
+small estate are indistinguishable — so past a thousand devices the topology quietly
+truncated, every device beyond it became a parentless root that no suppression could
+cover, and the alerting engine never evaluated those devices against any rule at all.
+An estate large enough to need this product was the only kind that hit it.
+
+The walk is by primary key rather than by `OFFSET`. Discovery inserts devices while
+these rebuilds run, and `OFFSET` with an `ORDER BY` on a mutable column skips rows
+whenever an earlier row shifts beneath the cursor.
+
+One cap remains, deliberately: `GET /topology` still draws at most
+`store.MaxDevicePage` nodes, because a diagram of fifty thousand devices is unreadable
+and would only stall the browser. It reports `device_total`, `node_limit` and
+`truncated` so the map can say it is partial, and the UI does. Dependency analysis and
+suppression are unaffected by it.
+
+Interfaces are read the same way, by `store.EachInterface`. The link index and alert
+evaluation used to fetch them one device at a time, and that per-device call is two
+queries — the ports, then their addresses — so assembling the index cost twice the
+device count in round-trips, and the alert cycle paid it every few seconds. Both now
+walk once and group in memory. Measured on 1,211 devices and 28,853 interfaces, a full
+rebuild costs **39 queries and about 0.6s**; the old shape would have issued 2,422 for
+the same estate. `scripts/verify-suppression.sh` counts the queries a rebuild takes and
+fails if the figure starts scaling with the estate again.
+
+`EachInterface` deliberately does not populate addresses, because none of the
+whole-estate callers reads them and fetching them would reinstate half the cost. The
+per-device `ListInterfaces` still does, for path trace, which genuinely wants one device
+at a time. An interface from the walk therefore has a nil `Addresses` field meaning "not
+loaded", not "none".
+
+The topology map endpoint went further and stopped loading the estate's interfaces at
+all: it needs a name and a status for the two ports on each drawn edge, so it collects
+those interface ids from the links and keeps nothing else.
+
+## Path trace without probes
+
+`internal/pathtrace` walks the routing tables already collected, so it answers for
+traffic that does not exist yet and for destinations that drop traceroute. It reports
+the age of every route it used and names the hop where forwarding breaks. A confident
+answer from a stale table is worse than an honest one, so staleness is on screen.
+
+## What is deliberately not here
+
+SNMP traps and syslog ingestion, gNMI streaming, configuration backup and diffing,
+intent verification, reporting and notification channels. Those are Phase 2 and
+beyond. The slice proves the architecture and the differentiator; it does not pretend
+to be the product.

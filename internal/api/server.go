@@ -1,0 +1,488 @@
+// Package api serves the REST API and the web UI.
+//
+// Everything the UI can do is available through this API, because the UI is simply
+// its first client. That is an architectural commitment (research/03-GAPS-AND-STRATEGY.md
+// §3 rule 5): incumbents that bolted an API onto a UI leave customers unable to
+// automate the parts the UI happens to own.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/pratapdalai/vantage-nms/internal/alerting"
+	"github.com/pratapdalai/vantage-nms/internal/auth"
+	"github.com/pratapdalai/vantage-nms/internal/drivers"
+	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
+	"github.com/pratapdalai/vantage-nms/internal/poller"
+	"github.com/pratapdalai/vantage-nms/internal/store"
+	"github.com/pratapdalai/vantage-nms/internal/topology"
+	"github.com/pratapdalai/vantage-nms/internal/vault"
+)
+
+// Deps are the collaborators the API needs.
+type Deps struct {
+	Store    *store.Store
+	Vault    *vault.Vault
+	Drivers  *drivers.Registry
+	Topology *topology.Builder
+	Tracer   *pathtrace.Tracer
+	Poller   *poller.Poller
+	Alerting *alerting.Engine
+	Signer   *auth.Signer
+	Log      *slog.Logger
+
+	// WebFS serves the UI. When nil, only the API is served.
+	WebFS http.Handler
+
+	// MaxDiscoveryTargets mirrors discovery.max_targets so seed expansion can be
+	// validated when a job is submitted rather than when it runs. Zero means the
+	// expander's own default.
+	MaxDiscoveryTargets int
+	// AllowLoopbackDiscovery mirrors discovery.allow_loopback so submission-time
+	// validation agrees with what the engine will actually do.
+	AllowLoopbackDiscovery bool
+
+	Version   string
+	StartedAt time.Time
+}
+
+// Server wires the HTTP surface.
+type Server struct {
+	d      Deps
+	router chi.Router
+}
+
+// NewServer builds the HTTP handler.
+func NewServer(d Deps) *Server {
+	s := &Server{d: d}
+	s.router = s.routes()
+	return s
+}
+
+// ServeHTTP implements http.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.router.ServeHTTP(w, r)
+}
+
+func (s *Server) routes() chi.Router {
+	r := chi.NewRouter()
+
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP)
+	r.Use(s.logRequests)
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Timeout(60 * time.Second))
+	r.Use(securityHeaders)
+
+	r.Route("/api/v1", func(api chi.Router) {
+		// Unauthenticated.
+		api.Get("/health", s.handleHealth)
+		api.Post("/auth/login", s.handleLogin)
+
+		// Authenticated.
+		api.Group(func(priv chi.Router) {
+			priv.Use(s.requireSession)
+
+			priv.Get("/auth/me", s.handleMe)
+			priv.Post("/auth/logout", s.handleLogout)
+			// Changing your own password is the one account route every role may
+			// reach: a viewer who cannot change their password has to ask an
+			// administrator, who then knows it.
+			priv.Post("/auth/password", s.handleChangeOwnPassword)
+
+			priv.Get("/dashboard/summary", s.handleDashboardSummary)
+			priv.Get("/system/stats", s.handleSystemStats)
+			priv.Get("/drivers", s.handleListDrivers)
+
+			priv.Get("/devices", s.handleListDevices)
+			priv.Get("/devices/{id}", s.handleGetDevice)
+			priv.Get("/devices/{id}/interfaces", s.handleDeviceInterfaces)
+			priv.Get("/devices/{id}/metrics", s.handleDeviceMetrics)
+			priv.Get("/devices/{id}/dependency", s.handleDeviceDependency)
+
+			priv.Get("/interfaces/{id}/metrics", s.handleInterfaceMetrics)
+
+			priv.Get("/topology", s.handleTopology)
+
+			priv.Get("/alerts", s.handleListAlerts)
+			priv.Get("/alerts/noise-stats", s.handleNoiseStats)
+			priv.Get("/alerts/rule-quality", s.handleRuleQuality)
+			priv.Get("/maintenance", s.handleListMaintenance)
+			priv.Get("/maintenance/{id}", s.handleGetMaintenance)
+			priv.Get("/incidents", s.handleListIncidents)
+			priv.Get("/incidents/{id}", s.handleGetIncident)
+			priv.Get("/alert-rules", s.handleListRules)
+			priv.Get("/metrics/catalog", s.handleMetricCatalog)
+
+			priv.Get("/discovery/jobs", s.handleListDiscoveryJobs)
+			priv.Get("/discovery/jobs/{id}", s.handleGetDiscoveryJob)
+
+			priv.Get("/credentials", s.handleListCredentials)
+			priv.Get("/path-trace", s.handlePathTrace)
+
+			// Mutating routes require operator or admin.
+			priv.Group(func(wr chi.Router) {
+				wr.Use(s.requireWrite)
+
+				wr.Patch("/devices/{id}", s.handleUpdateDevice)
+				wr.Delete("/devices/{id}", s.handleDeleteDevice)
+
+				wr.Post("/topology/rebuild", s.handleRebuildTopology)
+				wr.Put("/topology/roots", s.handleSetRoots)
+
+				wr.Post("/alerts/{id}/ack", s.handleAckAlert)
+				wr.Post("/alerts/{id}/actioned", s.handleSetActioned)
+				// A preview writes nothing, but it is sat behind the writer gate with
+				// the save it belongs to: it is a drafting tool, and it reports the
+				// current value of every target in scope, which is more of the estate
+				// than a read-only viewer asks for in one request.
+				wr.Post("/alert-rules/preview", s.handlePreviewRule)
+				wr.Post("/alert-rules", s.handleSaveRule)
+				wr.Put("/alert-rules/{id}", s.handleSaveRule)
+				wr.Delete("/alert-rules/{id}", s.handleDeleteRule)
+				wr.Post("/maintenance", s.handleCreateMaintenance)
+				wr.Post("/maintenance/preview", s.handlePreviewMaintenance)
+				wr.Put("/maintenance/{id}", s.handleUpdateMaintenance)
+				wr.Post("/maintenance/{id}/end", s.handleEndMaintenance)
+				wr.Delete("/maintenance/{id}", s.handleDeleteMaintenance)
+
+				wr.Post("/discovery/jobs", s.handleCreateDiscoveryJob)
+			})
+
+			// Credential and user management require admin.
+			priv.Group(func(ad chi.Router) {
+				ad.Use(s.requireAdmin)
+				ad.Post("/credentials", s.handleCreateCredential)
+				ad.Delete("/credentials/{id}", s.handleDeleteCredential)
+				ad.Get("/users", s.handleListUsers)
+				ad.Post("/users", s.handleCreateUser)
+				ad.Patch("/users/{id}", s.handleUpdateUser)
+				ad.Delete("/users/{id}", s.handleDeleteUser)
+				ad.Post("/users/{id}/password", s.handleResetPassword)
+
+				// The audit trail is admin-only. It was previously readable by any
+				// authenticated session while the UI hid it from non-admins, which is
+				// authorisation enforced in the browser: a viewer could read the whole
+				// trail -- including the actor names on failed sign-ins, which is an
+				// account list -- with one request. The trail also records who silenced
+				// what, so read access to it is read access to the estate's weak points.
+				ad.Get("/audit", s.handleAudit)
+				ad.Get("/audit/catalog", s.handleAuditCatalog)
+				ad.Get("/audit/activity", s.handleAuditActivity)
+				ad.Get("/audit/object", s.handleAuditObject)
+				ad.Get("/audit/export.csv", s.handleAuditExport)
+			})
+		})
+	})
+
+	// The UI is a single-page app: unknown paths fall through to index.html so
+	// client-side routing works on a hard refresh.
+	if s.d.WebFS != nil {
+		r.NotFound(s.d.WebFS.ServeHTTP)
+	} else {
+		r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusNotFound, "not found")
+		})
+	}
+
+	return r
+}
+
+// ---------------------------------------------------------------------------
+// Middleware
+// ---------------------------------------------------------------------------
+
+type ctxKey string
+
+const claimsKey ctxKey = "claims"
+
+func (s *Server) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+
+		// Health checks every few seconds would drown the log.
+		if r.URL.Path == "/api/v1/health" {
+			return
+		}
+		level := slog.LevelInfo
+		if ww.Status() >= 500 {
+			level = slog.LevelError
+		} else if ww.Status() >= 400 {
+			level = slog.LevelWarn
+		}
+		s.d.Log.Log(r.Context(), level, "http",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", ww.Status(),
+			"bytes", ww.BytesWritten(),
+			"duration", time.Since(start).Round(time.Millisecond).String(),
+			"request_id", middleware.GetReqID(r.Context()))
+	})
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		// The UI is self-contained, so a strict policy costs nothing and removes a
+		// whole class of injection risk.
+		h.Set("Content-Security-Policy",
+			"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "+
+				"script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireSession authenticates a request from its session cookie or bearer token.
+func (s *Server) requireSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := ""
+		if c, err := r.Cookie(sessionCookie); err == nil {
+			token = c.Value
+		}
+		if token == "" {
+			if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+				token = strings.TrimPrefix(h, "Bearer ")
+			}
+		}
+		if token == "" {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+
+		claims, err := s.d.Signer.Verify(token)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "session is invalid or has expired")
+			return
+		}
+
+		// The token proves who signed in. It does not prove what they may still do.
+		//
+		// Role and account state are re-read here on every request, because both can
+		// change during a session's twelve hours and the three changes that matter --
+		// disable, demote, delete -- are the ones taken when someone has left or an
+		// account is believed compromised. Trusting the token's copy meant those
+		// actions did nothing until it expired on its own, which is not a delay, it is
+		// the entire exposure. The cost is one primary-key lookup per request; there
+		// is deliberately no cache, because a cache here is a window in which a
+		// revoked session still works, which is the bug being fixed.
+		user, err := s.d.Store.GetTenantUser(r.Context(), claims.TenantID, claims.UserID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusUnauthorized, "this account no longer exists")
+				return
+			}
+			writeError(w, http.StatusServiceUnavailable, "cannot verify this session")
+			return
+		}
+		if user.Disabled {
+			writeError(w, http.StatusUnauthorized, "this account has been disabled")
+			return
+		}
+		// Exact, with no clock in it: the token carries the account's sessions_version
+		// as it stood when the token was minted, and anything but the current value is
+		// a token from before a disable or a password reset.
+		if claims.SessionVersion != user.SessionsVersion {
+			writeError(w, http.StatusUnauthorized, "this session has been ended")
+			return
+		}
+
+		claims.Role = string(user.Role)
+		claims.Email = user.Email
+
+		ctx := context.WithValue(r.Context(), claimsKey, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) requireWrite(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := claimsFrom(r.Context())
+		if c == nil || !store.Role(c.Role).CanWrite() {
+			writeError(w, http.StatusForbidden, "this action requires operator or admin")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := claimsFrom(r.Context())
+		if c == nil || !store.Role(c.Role).CanAdmin() {
+			writeError(w, http.StatusForbidden, "this action requires admin")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func claimsFrom(ctx context.Context) *auth.Claims {
+	c, _ := ctx.Value(claimsKey).(*auth.Claims)
+	return c
+}
+
+// tenantOf returns the caller's tenant.
+func tenantOf(r *http.Request) int64 {
+	if c := claimsFrom(r.Context()); c != nil {
+		return c.TenantID
+	}
+	return 0
+}
+
+func actorOf(r *http.Request) string {
+	if c := claimsFrom(r.Context()); c != nil {
+		return c.Email
+	}
+	return "anonymous"
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------------
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if v == nil {
+		return
+	}
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		// The status is already written, so the only thing left is to stop.
+		return
+	}
+}
+
+// errorBody is the single error shape every endpoint returns, so clients need one
+// code path for failures.
+type errorBody struct {
+	Error string `json:"error"`
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, errorBody{Error: msg})
+}
+
+// writeStoreError maps repository errors onto status codes.
+// PostgreSQL SQLSTATE codes, spelled out rather than pulled from a module: the
+// integrity-violation class is fixed by the standard and three constants are not worth
+// a dependency in a build that has to work air-gapped.
+const (
+	sqlStateNotNullViolation    = "23502"
+	sqlStateForeignKeyViolation = "23503"
+	sqlStateUniqueViolation     = "23505"
+	sqlStateCheckViolation      = "23514"
+)
+
+// writeStoreError turns a store error into a response.
+//
+// It used to return err.Error() with a 500 for everything that was not ErrNotFound,
+// which was wrong twice over. A duplicate name is the caller's mistake, not the
+// server's, and answering a conflict with a 500 gives the UI nothing it can say to the
+// user; creating a credential whose name was already taken failed with an opaque
+// server error. And returning the raw text published the schema -- constraint names,
+// column names and SQLSTATE -- to anyone who could provoke an error, in a product that
+// is otherwise careful never to hand back what it stores.
+//
+// So: integrity violations map to the status that describes them, and anything else
+// is logged in full and reported as an internal error without its details.
+func writeStoreError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case sqlStateUniqueViolation:
+			writeError(w, http.StatusConflict, "that name is already in use")
+			return
+		case sqlStateForeignKeyViolation:
+			writeError(w, http.StatusBadRequest,
+				"that request refers to something that does not exist")
+			return
+		case sqlStateCheckViolation, sqlStateNotNullViolation:
+			writeError(w, http.StatusBadRequest, "a required value is missing or invalid")
+			return
+		}
+	}
+
+	slog.Default().Error("store error", "error", err)
+	writeError(w, http.StatusInternalServerError, "internal error")
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+func pathInt64(r *http.Request, key string) (int64, error) {
+	return strconv.ParseInt(chi.URLParam(r, key), 10, 64)
+}
+
+func queryInt(r *http.Request, key string, def int) int {
+	if v := r.URL.Query().Get(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func queryInt64Ptr(r *http.Request, key string) *int64 {
+	if v := r.URL.Query().Get(key); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return &n
+		}
+	}
+	return nil
+}
+
+// boolPtr is for filter fields where absent, true and false are three answers.
+func boolPtr(b bool) *bool { return &b }
+
+// queryBoolPtr distinguishes "false" from "not asked", which a filter needs when
+// absent means "both" rather than "no".
+func queryBoolPtr(r *http.Request, key string) *bool {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return nil
+	}
+	return &v
+}
+
+func queryBool(r *http.Request, key string) bool {
+	v := strings.ToLower(r.URL.Query().Get(key))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// queryDuration parses a duration query parameter such as "24h".
+func queryDuration(r *http.Request, key string, def time.Duration) time.Duration {
+	if v := r.URL.Query().Get(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return def
+}

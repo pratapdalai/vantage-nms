@@ -1,0 +1,11 @@
+# Secrets and state — never commit these.
+*.key
+*.key.session
+deploy/.env
+.env
+
+# Build output
+bin/
+web/dist/
+web/node_modules/
+*.tsbuildinfo

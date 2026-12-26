@@ -1,0 +1,60 @@
+# Vantage server configuration.
+#
+# Every key here has a VANTAGE_* environment override, and environment always wins,
+# so a container deployment needs no file at all. This file exists so an on-prem
+# install can be read, reviewed and version-controlled.
+
+listen: ":8080"
+
+# PostgreSQL DSN. TimescaleDB is used if the extension is present and plain
+# declarative partitioning if it is not — nothing here changes between the two.
+database_url: "postgres://vantage:CHANGE_ME@localhost:5432/vantage?sslmode=disable"
+
+log_level: info      # debug|info|warn|error
+log_format: text     # text|json — use json when shipping to a log pipeline
+
+# The key-encryption key that wraps every stored device credential. Generated on
+# first start if absent, written 0600.
+#
+#   BACK THIS FILE UP. Without it every stored credential is unrecoverable and
+#   every device has to be re-credentialled by hand.
+key_file: /var/lib/vantage/vantage-kek.key
+
+# Leave empty in production: the UI is embedded in the binary. Point it at
+# web/dist during development to iterate without rebuilding Go.
+web_root: ""
+
+# Created only when the users table is empty. Remove both lines after first login.
+bootstrap_email: admin@example.com
+bootstrap_password: "change-this-immediately"
+
+poller:
+  enabled: true
+  workers: 64          # concurrent devices; raise if a cycle overruns its interval
+  interval: 15s        # how often the scheduler looks for due devices
+  timeout: 30s         # bound on a single device's poll
+  batch_size: 500
+
+discovery:
+  enabled: true
+  workers: 64
+  probe_timeout: 4s
+  # Caps seed expansion. A mistyped /8 is 16.7 million probes, which would hammer
+  # the network and look indistinguishable from a port scan, so it is refused.
+  max_targets: 65536
+
+alerting:
+  enabled: true
+  interval: 30s
+  data_window: 10m     # a metric older than this is stale, not a breach
+  # Topology-aware suppression. Turning this off reproduces the alert storms every
+  # incumbent suffers: one core switch failure becomes four hundred pages.
+  dependency_suppression: true
+  flap_window: 30m
+  flap_threshold: 6
+
+retention:
+  # Raw samples are expired by dropping whole daily partitions — an O(1) metadata
+  # operation, not a DELETE sweep that competes with ingestion.
+  raw_days: 90
+  partitions_ahead: 3

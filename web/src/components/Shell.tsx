@@ -1,0 +1,117 @@
+import { NavLink, useLocation } from 'react-router-dom'
+import type { ReactNode } from 'react'
+import type { User } from '../lib/api'
+
+type NavItem = {
+  to: string
+  label: string
+  glyph: string
+  end?: boolean
+  adminOnly?: boolean
+}
+
+const nav: { group: string; items: NavItem[] }[] = [
+  { group: 'Monitor', items: [
+    { to: '/', label: 'Dashboard', glyph: '▦', end: true },
+    { to: '/incidents', label: 'Incidents', glyph: '◉' },
+    { to: '/alerts', label: 'Alerts', glyph: '⚠' },
+    { to: '/topology', label: 'Topology', glyph: '◈' },
+    { to: '/devices', label: 'Devices', glyph: '▤' },
+  ]},
+  { group: 'Diagnose', items: [
+    { to: '/path-trace', label: 'Path trace', glyph: '↝' },
+  ]},
+  { group: 'Configure', items: [
+    { to: '/discovery', label: 'Discovery', glyph: '◎' },
+    { to: '/rules', label: 'Alert rules', glyph: '☰' },
+    { to: '/maintenance', label: 'Maintenance', glyph: '⚒' },
+    // The trail names who signed in and who stopped the product reporting, so it is
+    // admin-only -- and hidden here as well as refused by the API, because a nav entry
+    // that always answers 403 teaches people the product is broken.
+    { to: '/accounts', label: 'Accounts', glyph: '⚇', adminOnly: true },
+    { to: '/audit', label: 'Audit log', glyph: '◷', adminOnly: true },
+    { to: '/settings', label: 'Settings', glyph: '⚙' },
+  ]},
+]
+
+export function Shell({
+  user, openAlerts, criticalAlerts, openIncidents, onLogout, onToggleTheme, theme, children,
+}: {
+  user: User
+  openAlerts: number
+  criticalAlerts: number
+  openIncidents: number
+  onLogout: () => void
+  onToggleTheme: () => void
+  theme: 'dark' | 'light'
+  children: ReactNode
+}) {
+  const loc = useLocation()
+  const title =
+    nav.flatMap((g) => g.items).find((i) =>
+      i.end ? loc.pathname === i.to : loc.pathname.startsWith(i.to),
+    )?.label ?? 'Vantage'
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">V</div>
+          <div>
+            <div className="brand-name">Vantage</div>
+            <div className="brand-sub">Network operations</div>
+          </div>
+        </div>
+
+        <nav className="nav">
+          {nav.map((group) => (
+            <div key={group.group}>
+              <div className="nav-group-label">{group.group}</div>
+              {group.items
+                .filter((item) => !item.adminOnly || user.role === 'admin')
+                .map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
+                  className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}
+                >
+                  <span aria-hidden="true" style={{ width: 15, display: 'inline-block' }}>{item.glyph}</span>
+                  {item.label}
+                  {item.to === '/alerts' && openAlerts > 0 && (
+                    <span className={`count${criticalAlerts > 0 ? ' critical' : ''}`}>{openAlerts}</span>
+                  )}
+                  {item.to === '/incidents' && openIncidents > 0 && (
+                    <span className="count critical">{openIncidents}</span>
+                  )}
+                </NavLink>
+              ))}
+            </div>
+          ))}
+        </nav>
+
+        <div className="sidebar-footer">
+          <div style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>{user.email}</div>
+          <div style={{ marginTop: 2, textTransform: 'capitalize' }}>{user.role}</div>
+        </div>
+      </aside>
+
+      <div className="main">
+        <header className="topbar">
+          <h1>{title}</h1>
+          <div className="topbar-actions">
+            <button
+              className="btn btn-sm"
+              onClick={onToggleTheme}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+            >
+              {theme === 'dark' ? '☀' : '☾'}
+            </button>
+            <button className="btn btn-sm" onClick={onLogout}>Sign out</button>
+          </div>
+        </header>
+        <main className="content">{children}</main>
+      </div>
+    </div>
+  )
+}

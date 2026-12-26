@@ -1,0 +1,54 @@
+# Single-host deployment: PostgreSQL plus one collector binary.
+#
+# This is the whole product. The same binary scales out by running more of it —
+# discovery jobs are claimed with FOR UPDATE SKIP LOCKED, so replicas never
+# double-claim, and polling can be disabled per instance to make an API-only node.
+
+name: vantage
+
+services:
+  db:
+    # TimescaleDB if you want it; swap for postgres:18-alpine and nothing breaks.
+    # The schema uses native declarative partitioning either way.
+    image: timescale/timescaledb:2.17.2-pg16
+    environment:
+      POSTGRES_USER: vantage
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: vantage
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vantage -d vantage"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  vantaged:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      VANTAGE_DATABASE_URL: postgres://vantage:${POSTGRES_PASSWORD}@db:5432/vantage?sslmode=disable
+      VANTAGE_LISTEN: ":8080"
+      VANTAGE_LOG_FORMAT: json
+      VANTAGE_KEY_FILE: /var/lib/vantage/vantage-kek.key
+      # Remove these two after the first login.
+      VANTAGE_BOOTSTRAP_EMAIL: ${VANTAGE_BOOTSTRAP_EMAIL:-admin@example.com}
+      VANTAGE_BOOTSTRAP_PASSWORD: ${VANTAGE_BOOTSTRAP_PASSWORD:?set a bootstrap password in .env}
+    ports:
+      - "8080:8080"
+    volumes:
+      # Holds the key-encryption key. Back this volume up: without it, every stored
+      # device credential is unreadable.
+      - keys:/var/lib/vantage
+    cap_add:
+      - NET_RAW          # ICMP probing; the poller degrades to SNMP-only without it
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  keys:

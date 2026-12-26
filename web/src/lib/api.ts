@@ -1,0 +1,792 @@
+// Typed client for the Vantage API.
+//
+// The UI is the API's first client and uses nothing the API does not expose, which is
+// what keeps the public surface honest.
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`/api/v1${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    credentials: 'same-origin',
+  })
+
+  if (res.status === 204) return undefined as T
+
+  let body: unknown
+  const text = await res.text()
+  if (text) {
+    try {
+      body = JSON.parse(text)
+    } catch {
+      body = { error: text }
+    }
+  }
+
+  if (!res.ok) {
+    const msg =
+      body && typeof body === 'object' && 'error' in body
+        ? String((body as { error: unknown }).error)
+        : `request failed with status ${res.status}`
+    throw new ApiError(res.status, msg)
+  }
+  return body as T
+}
+
+const get = <T,>(path: string) => request<T>(path)
+const post = <T,>(path: string, data?: unknown) =>
+  request<T>(path, { method: 'POST', body: data === undefined ? undefined : JSON.stringify(data) })
+const put = <T,>(path: string, data?: unknown) =>
+  request<T>(path, { method: 'PUT', body: data === undefined ? undefined : JSON.stringify(data) })
+const patch = <T,>(path: string, data?: unknown) =>
+  request<T>(path, { method: 'PATCH', body: data === undefined ? undefined : JSON.stringify(data) })
+const del = <T,>(path: string) => request<T>(path, { method: 'DELETE' })
+
+// --- Types ----------------------------------------------------------------
+
+export type DeviceStatus =
+  | 'up' | 'down' | 'degraded' | 'unreachable' | 'unknown' | 'maintenance'
+
+export type Severity = 'info' | 'warning' | 'minor' | 'major' | 'critical'
+
+export type AlertState =
+  | 'pending' | 'firing' | 'suppressed' | 'acknowledged' | 'resolved'
+
+export type SuppressReason =
+  | '' | 'dependency_down' | 'maintenance_window' | 'flapping' | 'correlated_into_parent'
+  | 'collector_scope_suspected'
+
+export type Role = 'admin' | 'operator' | 'viewer'
+
+export interface User {
+  id: number
+  email: string
+  display_name: string
+  role: Role
+  tenant_id: number
+  disabled: boolean
+  break_glass: boolean
+  created_at: string
+  last_login_at?: string
+  // False for an account that cannot sign in locally. It looks identical to a working
+  // account in a list, so the UI has to say so.
+  has_password: boolean
+}
+
+export interface UserList {
+  users: User[]
+  // How many administrators can currently sign in. The UI needs it to explain a
+  // disabled control before it is pressed, rather than letting the press fail.
+  enabled_admins: number
+}
+
+export interface Device {
+  id: number
+  tenant_id: number
+  site_id?: number
+  hostname: string
+  mgmt_ip: string
+  platform: string
+  vendor: string
+  model?: string
+  os_version?: string
+  serial_number?: string
+  sys_descr?: string
+  sys_name?: string
+  sys_location?: string
+  role: string
+  status: DeviceStatus
+  credential_id?: number
+  poll_interval_sec: number
+  monitored: boolean
+  first_seen: string
+  last_seen: string
+  last_polled?: string
+  last_changed?: string
+  labels?: Record<string, string>
+}
+
+export interface Interface {
+  id: number
+  device_id: number
+  ifindex: number
+  name: string
+  alias?: string
+  description?: string
+  iftype: number
+  phys_addr?: string
+  speed_bps: number
+  mtu?: number
+  admin_status: string
+  oper_status: string
+  addresses?: string[]
+  vrf?: string
+  monitored: boolean
+  updated_at: string
+}
+
+export interface Dependency {
+  device_id: number
+  parent_device_id?: number
+  root_device_id?: number
+  depth: number
+  downstream_count: number
+}
+
+export interface Alert {
+  id: number
+  rule_id: number
+  rule_name: string
+  device_id: number
+  device_hostname: string
+  if_id?: number
+  interface_name?: string
+  fingerprint: string
+  severity: Severity
+  state: AlertState
+  metric: string
+  value: number
+  threshold: number
+  summary: string
+  suppress_reason?: SuppressReason
+  suppressed_by?: number
+  root_cause_device_id?: number
+  root_cause_hostname?: string
+  count: number
+  starts_at: string
+  last_seen_at: string
+  fired_at?: string
+  resolved_at?: string
+  acked_by?: string
+  acked_at?: string
+  actioned?: boolean
+  enrichment?: Record<string, unknown>
+}
+
+export type Comparison = 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'neq'
+
+export interface AlertRule {
+  id: number
+  name: string
+  description?: string
+  enabled: boolean
+  target_kind: 'device' | 'interface'
+  metric: string
+  comparison: Comparison
+  threshold: number
+  /** Seconds. The API serialises and accepts these under the same names, in the same
+   *  unit, so a read-modify-write round-trip cannot silently disarm a rule's
+   *  hold-down. It used to emit Go nanoseconds here and read `for_duration_sec` on
+   *  the way back in, so every rule saved from this page was stored with no hold-down
+   *  at all. */
+  for_duration_sec: number
+  clear_duration_sec: number
+  severity: Severity
+  selector: Selector
+}
+
+/** What a rule may be written against. Served by the API rather than hard-coded here,
+ *  because this file's own copy of the list had drifted: it offered four metrics the
+ *  collector has never written, so a rule built through the editor for "interface
+ *  operationally up" could never fire. */
+export interface MetricInfo {
+  name: string
+  label: string
+  target: 'device' | 'interface'
+  kind: 'gauge' | 'state' | 'counter'
+  unit?: string
+  help?: string
+  thresholdable: boolean
+  rate_of?: string
+  prefer_instead?: string
+  reachability: boolean
+  from_driver?: string
+  suggested_comparison?: Comparison
+  suggested_threshold?: number
+  /** Whether this installation has actually recorded the metric lately. A catalogued
+   *  metric nothing reports is the dangerous case: the rule saves, enables, and then
+   *  sits silent, which looks exactly like a healthy network. */
+  seen: boolean
+}
+
+export interface RuleTarget {
+  device_id: number
+  hostname: string
+  if_id?: number
+  interface_name?: string
+  role?: string
+  value?: number
+  breaches: boolean
+}
+
+export interface RuleImpact {
+  estate: number
+  matched: number
+  reporting: number
+  breaching: number
+  sample: RuleTarget[]
+  matches_everything: boolean
+  /** Devices the scope selects — for an interface rule, the devices those interfaces
+   *  live on. This is what the backtest replays. */
+  matched_devices: number
+}
+
+export interface RuleBacktest {
+  window_hours: number
+  /** Distinct runs that lasted at least the hold-down — the count of alerts, not of
+   *  bad samples. */
+  episodes: number
+  targets: number
+  breaching_samples: number
+  total_samples: number
+  busiest?: string
+  busiest_episodes?: number
+  truncated: boolean
+  /** How much of the rule was actually re-evaluated. A replay capped below
+   *  devices_matched is a sample of the rule, not the rule, and the panel says so
+   *  rather than letting the episode count be read as the whole answer. */
+  devices_replayed: number
+  devices_matched: number
+}
+
+export interface RuleWarning {
+  /** `blocker` cannot work at all; `warning` will work and probably should not;
+   *  `info` is worth knowing. Only blockers stop the save. */
+  level: 'blocker' | 'warning' | 'info'
+  field: string
+  text: string
+}
+
+export interface RuleOverlap {
+  id: number
+  name: string
+  threshold: number
+  severity: Severity
+}
+
+export interface RulePreview {
+  impact: RuleImpact
+  backtest?: RuleBacktest
+  warnings: RuleWarning[]
+  overlaps: RuleOverlap[]
+  metric: MetricInfo
+}
+
+export interface Selector {
+  site_ids?: number[]
+  device_ids?: number[]
+  platforms?: string[]
+  roles?: string[]
+  labels?: Record<string, string>
+  physical_only?: boolean
+}
+
+export interface MaintenanceWindow {
+  id: number
+  name: string
+  selector: Selector
+  starts_at: string
+  ends_at: string
+  created_by?: string
+  /** How many devices the selector covers right now, counted by the server against the
+   *  live inventory. A selector on screen does not tell you whether it silences four
+   *  switches or four hundred; this does. */
+  devices_covered: number
+  matches_everything: boolean
+}
+
+export interface MaintenanceCoverage {
+  matched: number
+  estate: number
+  devices: { id: number; hostname: string; role: string; platform: string; status: string }[]
+  matches_everything: boolean
+}
+
+export interface NoiseStats {
+  window_hours: number
+  raw_alerts: number
+  notified: number
+  suppressed: number
+  suppression_rate: number
+  actioned: number
+  never_actioned: number
+}
+
+// COLLECTOR_SCOPE_TITLE must match alerting.CollectorScopeTitle on the server. An
+// incident carries no kind column, so the title is the only handle the UI has on
+// "this one is about us, not about the network".
+export const COLLECTOR_SCOPE_TITLE = 'Collector has lost sight of most of the estate'
+
+// Incident is what the product raises when no single device explains a failure.
+// RootCauseDeviceID is deliberately absent on a collector-scope incident: the whole
+// claim is that no device explains it.
+export interface Incident {
+  id: number
+  title: string
+  severity: Severity
+  state: AlertState
+  root_cause_device_id?: number
+  root_cause_alert_id?: number
+  root_cause_hostname?: string
+  alert_count: number
+  suppressed_count: number
+  starts_at: string
+  resolved_at?: string
+  /** The evidence the incident was raised on, kept on the incident so it outlives the
+   *  alerts it collapsed. `kind` says which correlation produced it. */
+  enrichment?: CollectorScopeEvidence & Record<string, unknown>
+}
+
+export interface CollectorScopeEvidence {
+  kind?: string
+  monitored_devices?: number
+  unseen_devices?: number
+  without_upstream_cause?: number
+  finding?: string
+  what_to_check?: string[]
+}
+
+export interface IncidentDetail {
+  incident: Incident
+  alerts: Alert[]
+  alert_total: number
+  alerts_shown: number
+}
+
+export interface RuleQuality {
+  rule_id: number
+  rule_name: string
+  fired: number
+  actioned: number
+  action_rate: number
+  recommendation: string
+}
+
+export interface DeviceCounts {
+  total: number
+  up: number
+  down: number
+  degraded: number
+  unreachable: number
+  unknown: number
+  maintenance: number
+}
+
+export interface InterfaceCounts {
+  total: number
+  up: number
+  down: number
+  admin_down: number
+}
+
+export interface DashboardSummary {
+  devices: DeviceCounts
+  interfaces: InterfaceCounts
+  links: number
+  open_alerts: number
+  alerts_by_severity: Record<string, number>
+  recent_alerts: Alert[]
+  noise: NoiseStats
+}
+
+export interface TopoNode {
+  id: number
+  hostname: string
+  mgmt_ip: string
+  platform: string
+  vendor: string
+  model?: string
+  role: string
+  status: DeviceStatus
+  depth: number
+  downstream_count: number
+  parent_id?: number
+  is_root: boolean
+  open_alerts: number
+}
+
+export interface TopoEdge {
+  id: number
+  source: number
+  target: number
+  source_if?: string
+  target_if?: string
+  layer: string
+  discovered_by: string
+  confidence: number
+  degraded: boolean
+}
+
+export interface Topology {
+  nodes: TopoNode[]
+  edges: TopoEdge[]
+  explicit_roots: number[] | null
+  /**
+   * The map is capped at node_limit nodes because a drawing of a very large estate is
+   * unreadable, so `truncated` tells the operator the picture is partial rather than
+   * letting a cut-off map read as the whole network. The cap applies only to this
+   * drawing: dependency analysis and suppression always run over every device.
+   */
+  device_total: number
+  node_limit: number
+  truncated: boolean
+}
+
+export interface SeriesPoint {
+  t: string
+  avg: number
+  min: number
+  max: number
+  n: number
+}
+
+export interface DiscoveryProgress {
+  phase: string
+  targets_total: number
+  targets_probed: number
+  responded: number
+  identified: number
+  devices_created: number
+  devices_updated: number
+  interfaces_seen: number
+  neighbors_seen: number
+  links_resolved: number
+  current_depth: number
+  message?: string
+}
+
+export interface DiscoveryJob {
+  id: number
+  name: string
+  seeds: string[]
+  credential_ids: number[]
+  site_id?: number
+  max_depth: number
+  state: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
+  progress: DiscoveryProgress
+  error?: string
+  created_by?: string
+  created_at: string
+  started_at?: string
+  finished_at?: string
+}
+
+export interface Credential {
+  id: number
+  name: string
+  kind: 'snmp_v2c' | 'snmp_v3' | 'ssh' | 'api_key'
+  username?: string
+  created_at: string
+  updated_at: string
+  last_used_at?: string
+}
+
+export interface Driver {
+  key: string
+  vendor: string
+  display_name: string
+  priority: number
+  neighbor_protocols: string[] | null
+  route_table: boolean
+  metric_count: number
+  source: string
+}
+
+export interface PathHop {
+  index: number
+  device_id: number
+  hostname: string
+  mgmt_ip: string
+  platform: string
+  role: string
+  status: string
+  kind: 'forward' | 'delivered' | 'no_route' | 'unknown_next_hop' | 'loop'
+  in_interface?: string
+  out_interface?: string
+  out_if_id?: number
+  out_interface_status?: string
+  matched_prefix?: string
+  next_hop?: string
+  protocol?: string
+  route_age_seconds?: number
+  note?: string
+}
+
+export interface PathResult {
+  source: string
+  destination: string
+  vrf: string
+  hops: PathHop[] | null
+  complete: boolean
+  outcome: string
+  broken_at_hop?: number
+  computed_at: string
+  oldest_route_seconds: number
+}
+
+export interface PollerStats {
+  cycles_run: number
+  devices_polled: number
+  polls_failed: number
+  samples_written: number
+  last_cycle_devices: number
+  last_cycle_ms: number
+  avg_poll_ms: number
+  counters_cached: number
+  icmp_available: boolean
+  running: boolean
+}
+
+export interface SystemStats {
+  version: string
+  uptime_seconds: number
+  drivers_loaded: number
+  poller?: PollerStats
+  alerting?: {
+    rules_evaluated: number
+    targets_evaluated: number
+    opened: number
+    fired: number
+    refreshed: number
+    suppressed: number
+    resolved: number
+  }
+  metrics?: {
+    samples_last_hour: number
+    distinct_metrics: number
+    newest_sample: string
+    partitions: number
+    timescale: boolean
+  }
+}
+
+export interface AuditEntry {
+  id: number
+  at: string
+  actor: string
+  action: string
+  object_kind?: string
+  object_id?: string
+  detail?: Record<string, unknown>
+  source_ip?: string
+  // Added by the server from the action catalog, so the client never carries a second
+  // copy of the vocabulary that could disagree with the writers.
+  label: string
+  category: string
+  security: boolean
+  silences: boolean
+  // False for an action this build does not recognise. Such a row is shown, marked,
+  // never hidden: a row written by a newer build is the one an investigation wants.
+  known: boolean
+}
+
+export interface AuditActionInfo {
+  code: string
+  label: string
+  category: string
+  security: boolean
+  silences: boolean
+}
+
+export interface AuditCatalog {
+  actions: AuditActionInfo[]
+  categories: string[]
+}
+
+export interface AuditPage {
+  entries: AuditEntry[]
+  has_more: boolean
+  next_cursor?: string
+}
+
+export interface AuditFilters {
+  actor?: string
+  action?: string
+  category?: string
+  object_kind?: string
+  object_id?: string
+  q?: string
+  window?: string
+  since?: string
+  until?: string
+  security?: boolean
+  silences?: boolean
+  cursor?: string
+  limit?: number
+}
+
+export interface AuditBucket {
+  bucket: string
+  count: number
+}
+
+// auditQuery drops empty values so an untouched filter control sends nothing at all.
+// Sending actor= would otherwise ask the server for entries whose actor matches the
+// empty string, which is a different question from "any actor".
+function auditQuery(f: AuditFilters): string {
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(f)) {
+    if (v === undefined || v === '' || v === null) continue
+    q.set(k, String(v))
+  }
+  const s = q.toString()
+  return s ? `?${s}` : ''
+}
+
+// --- Endpoints -------------------------------------------------------------
+
+export const api = {
+  login: (email: string, password: string) =>
+    post<{ token: string; expires_at: string; user: User }>('/auth/login', { email, password }),
+  logout: () => post<{ status: string }>('/auth/logout'),
+  me: () => get<User>('/auth/me'),
+
+  changePassword: (current_password: string, new_password: string) =>
+    post<{ status: string; expires_at: string; other_sessions_ended: boolean }>(
+      '/auth/password', { current_password, new_password },
+    ),
+
+  users: () => get<UserList>('/users'),
+  createUser: (body: { email: string; display_name: string; role: Role; password: string }) =>
+    post<{ user: User }>('/users', body),
+  updateUser: (id: number, body: { display_name?: string; role?: Role; disabled?: boolean }) =>
+    patch<{ user: User }>(`/users/${id}`, body),
+  deleteUser: (id: number) => del<{ status: string }>(`/users/${id}`),
+  resetPassword: (id: number, new_password: string) =>
+    post<{ status: string; sessions_ended: boolean }>(`/users/${id}/password`, { new_password }),
+
+  health: () => get<{ status: string; version: string; uptime_seconds: number }>('/health'),
+  systemStats: () => get<SystemStats>('/system/stats'),
+  dashboard: () => get<DashboardSummary>('/dashboard/summary'),
+  drivers: () => get<{ drivers: Driver[] }>('/drivers'),
+  audit: (f: AuditFilters = {}) => get<AuditPage>(`/audit${auditQuery(f)}`),
+  auditCatalog: () => get<AuditCatalog>('/audit/catalog'),
+  auditActivity: (days = 30) => get<{ buckets: AuditBucket[]; days: number }>(`/audit/activity?days=${days}`),
+  auditObject: (kind: string, id: string) =>
+    get<{ entries: AuditEntry[] }>(
+      `/audit/object?object_kind=${encodeURIComponent(kind)}&object_id=${encodeURIComponent(id)}`,
+    ),
+  // The export is a browser navigation, not a fetch: the response is a file with a
+  // Content-Disposition, and letting the browser handle it keeps the download out of
+  // memory and gives the user their own browser's save dialog.
+  auditExportUrl: (f: AuditFilters = {}) => `/api/v1/audit/export.csv${auditQuery(f)}`,
+
+  devices: (params: Record<string, string | number> = {}) => {
+    const q = new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v !== '' && v !== undefined).map(([k, v]) => [k, String(v)]),
+    )
+    const qs = q.toString()
+    return get<{ devices: Device[]; total: number; limit: number; offset: number }>(
+      `/devices${qs ? `?${qs}` : ''}`,
+    )
+  },
+  device: (id: number) =>
+    get<{
+      device: Device
+      dependency?: Dependency
+      upstream?: { id: number; hostname: string; status: string }
+      driver?: { key: string; display_name: string; vendor: string; neighbor_protocols: string[] | null; route_table: boolean }
+    }>(`/devices/${id}`),
+  deviceInterfaces: (id: number) => get<{ interfaces: Interface[] }>(`/devices/${id}/interfaces`),
+  updateDevice: (id: number, fields: Record<string, unknown>) =>
+    patch<{ device: Device }>(`/devices/${id}`, fields),
+  deleteDevice: (id: number) => del<{ status: string }>(`/devices/${id}`),
+
+  deviceSeries: (id: number, metric: string, range = '6h', buckets = 300) =>
+    get<{ metric: string; from: string; to: string; points: SeriesPoint[] }>(
+      `/devices/${id}/metrics?metric=${encodeURIComponent(metric)}&range=${range}&buckets=${buckets}`,
+    ),
+  interfaceSeries: (id: number, metric: string, range = '6h', buckets = 300) =>
+    get<{ metric: string; from: string; to: string; points: SeriesPoint[] }>(
+      `/interfaces/${id}/metrics?metric=${encodeURIComponent(metric)}&range=${range}&buckets=${buckets}`,
+    ),
+
+  topology: () => get<Topology>('/topology'),
+  rebuildTopology: () =>
+    post<{ links_resolved: number; dependencies_computed: number }>('/topology/rebuild'),
+  setRoots: (device_ids: number[]) =>
+    put<{ roots: number[]; links_resolved: number; dependencies_computed: number }>(
+      '/topology/roots',
+      { device_ids },
+    ),
+
+  /** Lists alerts.
+   *
+   *  params.state: "open" (default), "resolved", "all", or a concrete state.
+   *  params.suppressed: omit for both, false for only what reached a human,
+   *  true for only what was withheld. */
+  alerts: (params: Record<string, string | number | boolean> = {}) => {
+    const q = new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v !== '' && v !== undefined).map(([k, v]) => [k, String(v)]),
+    )
+    const qs = q.toString()
+    return get<{ alerts: Alert[]; total: number }>(`/alerts${qs ? `?${qs}` : ''}`)
+  },
+  ackAlert: (id: number) => post<{ status: string }>(`/alerts/${id}/ack`),
+  setActioned: (id: number, actioned: boolean) =>
+    post<{ actioned: boolean }>(`/alerts/${id}/actioned`, { actioned }),
+  noiseStats: (window = '24h') => get<NoiseStats>(`/alerts/noise-stats?window=${window}`),
+  incidents: (state?: 'open' | 'resolved' | 'all') =>
+    get<{ incidents: Incident[]; total: number }>(`/incidents${state ? `?state=${state}` : ''}`),
+  incident: (id: number) => get<IncidentDetail>(`/incidents/${id}`),
+  ruleQuality: (window = '168h') =>
+    get<{ window_hours: number; rules: RuleQuality[] }>(`/alerts/rule-quality?window=${window}`),
+
+  maintenance: (state?: 'active' | 'scheduled' | 'past' | 'all') =>
+    get<{ maintenance: MaintenanceWindow[]; total: number; estate: number }>(
+      `/maintenance${state ? `?state=${state}` : ''}`),
+  maintenanceWindow: (id: number) =>
+    get<{ maintenance: MaintenanceWindow; coverage: MaintenanceCoverage }>(`/maintenance/${id}`),
+  previewMaintenance: (selector: Selector) =>
+    post<MaintenanceCoverage>('/maintenance/preview', { selector }),
+  saveMaintenance: (body: Record<string, unknown>, id?: number) =>
+    id
+      ? put<{ maintenance: MaintenanceWindow }>(`/maintenance/${id}`, body)
+      : post<{ maintenance: MaintenanceWindow }>('/maintenance', body),
+  endMaintenance: (id: number) =>
+    post<{ maintenance: MaintenanceWindow }>(`/maintenance/${id}/end`),
+  deleteMaintenance: (id: number) => del<{ status: string }>(`/maintenance/${id}`),
+
+  rules: () => get<{ rules: AlertRule[] }>('/alert-rules'),
+  metricCatalog: () =>
+    get<{ metrics: MetricInfo[]; seen_window: string }>('/metrics/catalog'),
+  previewRule: (draft: Record<string, unknown>, backtest?: string) =>
+    post<RulePreview>(
+      backtest ? `/alert-rules/preview?backtest=${encodeURIComponent(backtest)}`
+        : '/alert-rules/preview',
+      draft,
+    ),
+  saveRule: (rule: Record<string, unknown>, id?: number) =>
+    id ? put<{ rule: AlertRule }>(`/alert-rules/${id}`, rule) : post<{ rule: AlertRule }>('/alert-rules', rule),
+  deleteRule: (id: number) => del<{ status: string }>(`/alert-rules/${id}`),
+
+  discoveryJobs: () => get<{ jobs: DiscoveryJob[] }>('/discovery/jobs'),
+  discoveryJob: (id: number) => get<{ job: DiscoveryJob }>(`/discovery/jobs/${id}`),
+  createDiscovery: (body: {
+    name?: string
+    seeds: string[]
+    credential_ids: number[]
+    site_id?: number | null
+    max_depth: number
+  }) => post<{ job: DiscoveryJob }>('/discovery/jobs', body),
+
+  credentials: () => get<{ credentials: Credential[] }>('/credentials'),
+  createCredential: (body: Record<string, unknown>) =>
+    post<{ credential: Credential }>('/credentials', body),
+  deleteCredential: (id: number) => del<{ status: string }>(`/credentials/${id}`),
+
+  pathTrace: (src: string, dst: string, startDeviceId?: number) => {
+    const q = new URLSearchParams({ src, dst })
+    if (startDeviceId) q.set('start_device_id', String(startDeviceId))
+    return get<PathResult>(`/path-trace?${q.toString()}`)
+  },
+}

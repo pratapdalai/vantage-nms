@@ -1,0 +1,167 @@
+# Running Vantage
+
+One binary, one database. The UI is compiled into the binary, so there is no second
+service to deploy and nothing to reverse-proxy together.
+
+## 1. Create the database
+
+```sql
+CREATE ROLE vantage LOGIN PASSWORD 'choose-something';
+CREATE DATABASE vantage OWNER vantage;
+```
+
+TimescaleDB is used if the extension is available and plain PostgreSQL declarative
+partitioning if it is not. Nothing in the schema, the queries or the retention logic
+differs between the two — this was deliberate, because a hard extension dependency
+breaks the air-gapped and locked-down-estate deployments the product targets.
+
+Minimum supported PostgreSQL: 14 (range partitioning, `gen_random_uuid`, GiST on
+`inet`). Tested against 18.
+
+## 2. Configure
+
+Copy `deploy/vantage.example.yaml` and edit, or set environment variables only —
+every key has a `VANTAGE_*` override and environment always wins.
+
+The two that matter on a first run:
+
+```
+VANTAGE_DATABASE_URL=postgres://vantage:...@localhost:5432/vantage?sslmode=disable
+VANTAGE_BOOTSTRAP_PASSWORD=...            # creates the first admin, once
+```
+
+## 3. Start
+
+```bash
+vantaged -config /etc/vantage/vantage.yaml
+```
+
+On start it will:
+
+1. Apply migrations transactionally, tracking them in `schema_migrations`.
+2. Pre-create daily metric partitions.
+3. Generate a key-encryption key at `key_file` if none exists — **back this file up**.
+   Without it every stored device credential is unreadable and every device has to
+   be re-credentialled by hand. It logs loudly when it generates one.
+4. Create the bootstrap admin if the users table is empty.
+5. Start the poller, the alerting engine, the discovery worker and the HTTP server.
+
+Then open `http://localhost:8080`.
+
+To apply migrations and exit without starting anything — the usual pattern in a
+deploy pipeline — use `vantaged -migrate-only`.
+
+## 4. First five minutes in the UI
+
+1. **Settings → Add credential.** SNMP v2c or v3. Discovery cannot identify a device
+   without one. Secrets are sealed with a per-secret AES-256-GCM data key wrapped by
+   the KEK; nothing reads them back, including the API.
+2. **Discovery → New job.** Give a seed (`10.0.0.1`, `10.0.0.0/24`, or
+   `10.0.0.10-50`) and a neighbour depth. Progress is live.
+3. **Topology.** Devices are laid out by dependency depth. If the collector sits
+   somewhere unusual, pin the right device as root — suppression reasons from that
+   anchor, and getting it wrong blames the wrong device.
+4. **Alerts.** Eleven starter rules ship enabled, all with a hold-down and a clear delay.
+   **Alert rules** is where you write your own, and it will not let you write one
+   blind. The metric list comes from the server, so it offers only what the collector
+   can actually record — including whatever the loaded device drivers add — and marks
+   the metrics this estate has not reported lately, since a rule against one of those
+   saves, enables and then sits silent, which looks exactly like a healthy network.
+   As you type, a panel beside the form says how many devices or interfaces the scope
+   matches, how many are reporting the metric, and how many are **already past the
+   threshold** — that last number is how many alerts pressing Save will open. Two
+   things are refused outright: a metric nothing in this build records, and a
+   threshold on a lifetime SNMP counter such as `if.in_errors`, which only ever rises,
+   so once the rule fires it can never clear. Everything else is advice you can
+   override. Ask for a replay and it will tell you how many times the rule would have
+   fired over the last day, week or month — counting episodes, not samples, because a
+   seven-hour outage polled every thirty seconds is one alert and 840 bad readings.
+5. **Incidents.** When several alerts turn out to be one event, the incident is where
+   that claim is made and checked: what was concluded, the evidence behind it, and
+   every alert it absorbed. The sidebar count is open incidents; the Alerts count is
+   deliberately only what still needs a person.
+6. **Maintenance.** Schedule a window before planned work and the alerts it causes are
+   withheld with a reason rather than ignored. Pick the scope by role, platform or
+   named device; the page shows exactly which devices it covers before you save, and
+   refuses an open-ended or estate-wide window unless you say so explicitly.
+7. **Path trace.** Enter a source and destination to see the forwarding path computed
+   from collected routing tables, with the age of each route.
+8. **Accounts** (administrators only). Add people, set a role, disable, reset a
+   password. The first password is generated for you and shown once after saving —
+   there is no mail delivery, so you pass it on yourself. Two refusals are built in and
+   enforced at the API: the product will not let itself be left without an
+   administrator who can sign in, and nobody may disable or delete their own account.
+   Everyone, at every role, can change their own password under Settings.
+9. **Audit log** (administrators only). Every privileged action, append-only, filtered
+   by period, area, action, who, or a free-text match that reaches into each entry's
+   detail — so a maintenance window is findable by the name its operator gave it. Two
+   shortcuts matter more than the rest: *actions that hid a fault* lists everything
+   that reduced what the product reports, which is the question asked after a quiet
+   night; and *sign-ins and credentials* lists everything touching access. Export
+   writes what is on screen, not the whole table.
+
+## Scaling out
+
+The binary is stateless. Run more of it against the same database:
+
+- Discovery jobs are claimed with `FOR UPDATE SKIP LOCKED`, so replicas never
+  double-claim a job, and stale claims are requeued on start.
+- `VANTAGE_POLLER_ENABLED=false` makes an API-only node — useful for putting the UI
+  in a DMZ while collectors sit inside.
+- `VANTAGE_ALERTING_ENABLED=false` keeps exactly one evaluator when you run several
+  collectors.
+
+## Operational notes
+
+- **A poll cycle that overruns its interval is logged with a hint.** Raise
+  `poller.workers` before raising the interval; the interval is what bounds how
+  stale a dashboard can be.
+- **ICMP needs a raw socket.** Grant `cap_net_raw` rather than running as root. If it
+  is unavailable the prober records that once and the poller proves reachability by
+  SNMP alone, which is often more reliable anyway — plenty of estates filter ICMP at
+  the edge. Settings shows a banner when this is the case.
+- **Retention drops whole partitions.** Changing `retention.raw_days` takes effect on
+  the next hourly maintenance pass; it never runs a `DELETE` sweep that competes with
+  ingestion.
+- **A maintenance window outranks everything else**, including dependency suppression:
+  an operator who declared one has already said they do not want to hear about it.
+  Windows always end on their own — the longest accepted is a year — and ending one
+  early resumes alerting without erasing the record that it ran. Who scheduled what,
+  over which scope, is in the audit log, flagged there as an action that reduced
+  reporting.
+- **Disabling, deleting or resetting takes effect immediately, not at token expiry.**
+  Every account carries a `sessions_version`; each session token is stamped with the
+  value it was issued under, and the server compares the two on every request. Disabling
+  an account or changing its password bumps the counter, so sessions already open stop
+  working at once. A *role change* deliberately does not: the role is re-read from the
+  account on every request, so a demotion applies to the next action without signing
+  anyone out mid-shift — and without signing them out on a promotion either.
+- **The last administrator cannot be removed.** Demoting, disabling or deleting the
+  only administrator who can sign in is refused, and a disabled administrator does not
+  count. The check lives inside the UPDATE and DELETE statements rather than ahead of
+  them, so two administrators acting at the same moment cannot both pass it. If you do
+  lose every administrator, no screen in this product can restore one; it takes a
+  database change.
+- **The audit log is admin-only, and that is enforced at the API.** It names who signed
+  in, who changed device configuration and who stopped the product reporting; read
+  backwards, the failed-sign-in rows are a list of valid account names and the
+  suppression rows are a map of where this estate is currently blind. All five audit
+  routes refuse a viewer or an operator.
+- **The trail is never pruned, and no code path in the product deletes from it.** It
+  has no retention policy, and its `tenant_id` carries no foreign key to `tenants`, so
+  removing a tenant does not cascade that tenant's history away. Plan disk for it, and
+  take it in a database dump rather than through the CSV export, which is a bounded
+  report rather than a backup.
+- **Device support is data.** Point `-driver-dir` at a directory of YAML definitions to
+  add a platform without a release. Settings lists what is loaded and where each
+  driver came from.
+- **When most of the estate goes quiet at once, one incident is raised instead of one
+  alert per device**, on the reasoning that independent failures on that scale are more
+  often this collector, its path or its credentials than that many simultaneous faults.
+  The per-device alerts are still recorded and still queryable; they are withheld from
+  notification, not discarded, and the incident is banner-ed on the Alerts page. Tune it
+  with `VANTAGE_COLLECTOR_SCOPE_MIN_UNEXPLAINED`, `_MIN_DEVICES` and `_MIN_PERCENT`, or
+  turn it off with `VANTAGE_COLLECTOR_SCOPE=false`. The judgement is made per tenant
+  across the whole inventory, not per collector: if you run collectors in several
+  places and one of them is cut off, the share of the estate it was responsible for is
+  what has to clear `_MIN_PERCENT`. Raise the thresholds if that is not what you want.

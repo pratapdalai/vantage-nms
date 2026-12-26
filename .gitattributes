@@ -1,0 +1,19 @@
+# This repo is written on Windows (core.autocrlf=true) and run on Linux in the
+# container. Without these lines the verify harnesses are committed with CRLF and
+# a clone fails at the shebang with "bad interpreter: /usr/bin/env bash^M" --
+# a breakage that never appears on the machine that made the commit.
+* text=auto
+
+*.sh      text eol=lf
+*.sql     text eol=lf
+*.go      text eol=lf
+Dockerfile text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+
+# npm compares the lockfile byte for byte; leave it exactly as npm wrote it.
+package-lock.json -text
+
+# .snmprec fixtures are a wire-format transcript read by internal/snmpsim; a CRLF
+# in one would be parsed as part of the value.
+*.snmprec text eol=lf
