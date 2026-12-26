@@ -1,0 +1,44 @@
+Copyright (c) 2026 Pratap Dalai. All rights reserved.
+
+PROPRIETARY SOFTWARE LICENCE
+
+Vantage (the "Software"), including its source code, documentation, database
+schema, device drivers and verification harnesses, is the proprietary and
+confidential property of the copyright holder named above.
+
+NO LICENCE IS GRANTED
+
+The Software is made visible, not licensed. Being able to read this repository
+confers no right to use the Software. No permission is granted to any person to
+use, copy, modify, merge, publish, distribute, sublicense, sell, host as a
+service, or create derivative works of the Software, in whole or in part, except
+under a separate written agreement signed by the copyright holder.
+
+All rights not expressly granted in such an agreement are reserved.
+
+EVALUATION
+
+Nothing here prevents the copyright holder from granting evaluation, trial or
+commercial licences on separate terms. Enquiries should be directed to the
+copyright holder.
+
+THIRD-PARTY COMPONENTS
+
+The Software depends on third-party Go modules and npm packages, each of which
+remains governed by its own licence and is not covered by this notice. Those
+licences are reproduced in the dependency metadata (go.mod / go.sum and
+web/package-lock.json) and in the packages themselves; this notice applies only
+to the original work in this repository.
+
+NO WARRANTY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+This software monitors production network infrastructure. It is the operator's
+responsibility to verify its behaviour in their own environment before relying
+on it, and to hold valid authorisation for every device it is pointed at.

@@ -4,7 +4,10 @@ A network monitoring system built around one claim: **the industry's unsolved pr
 is not collection, it is correlation.** Every incumbent can poll a switch. None of
 them can reliably tell an operator that four hundred alerts are one fault.
 
-`Vantage` is a working codename, not a decided product name.
+The name is the thesis. A vantage point is where you watch from, and this system
+reasons about its own: a dead collector reports itself as one incident rather than an
+estate-wide outage, and a device behind a failed upstream is recorded `unreachable`,
+never `down`, because what was lost was the view and not the device.
 
 ## Status
 
@@ -14,12 +17,12 @@ across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~11,100 lines across 46 files |
-| Schema | PostgreSQL, 6 migrations |
+| Backend | Go, ~17,100 lines across 56 files |
+| Schema | PostgreSQL, 10 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 13 pages |
-| Tests | `go test ./...` passes; `go vet ./...` clean |
-| Verification | 163 checks across three harnesses — 34 API, 72 correlation and suppression, 57 against live SNMP agents |
+| Frontend | React + TypeScript, 15 pages |
+| Tests | 20 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 393 checks across six harnesses — 38 API, 85 rule editor, 64 audit trail, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -225,10 +228,19 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Verify against real or simulated devices — the suppression harness builds its
-   topology in the inventory directly, so SNMP collection, driver identification and
-   neighbour discovery are still only proven by unit test.
-2. Decide the product name; `vantage` is a placeholder in the module path.
-3. Re-quote competitor pricing before committing to the pricing wedge.
-4. Phase 2: trap and syslog ingestion, configuration backup and diff, notification
+1. Re-quote competitor pricing before committing to the pricing wedge.
+2. Phase 2: trap and syslog ingestion, configuration backup and diff, notification
    channels, reporting.
+
+Done since the first draft of this list: SNMP collection, driver identification and
+neighbour discovery are now proven against live agents rather than by unit test alone
+(`verify-devices.sh`, 57 checks), and the module path is settled at
+`github.com/pratapdalai/vantage-nms`.
+
+## Licence
+
+Proprietary — copyright (c) 2026, all rights reserved. See [LICENSE](LICENSE).
+
+This repository is source-visible, not open source: reading it grants no right to use
+it. Third-party Go modules and npm packages keep their own licences and are not
+covered by that notice.
