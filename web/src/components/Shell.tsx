@@ -19,6 +19,7 @@ const nav: { group: string; items: NavItem[] }[] = [
     { to: '/devices', label: 'Devices', glyph: '▤' },
   ]},
   { group: 'Diagnose', items: [
+    { to: '/events', label: 'Events', glyph: '⚡' },
     { to: '/path-trace', label: 'Path trace', glyph: '↝' },
   ]},
   { group: 'Configure', items: [

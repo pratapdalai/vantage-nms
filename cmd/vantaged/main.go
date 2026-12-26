@@ -27,10 +27,13 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/discovery"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/icmpx"
+	"github.com/pratapdalai/vantage-nms/internal/ingest"
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
 	"github.com/pratapdalai/vantage-nms/internal/poller"
 	"github.com/pratapdalai/vantage-nms/internal/store"
+	"github.com/pratapdalai/vantage-nms/internal/syslogd"
 	"github.com/pratapdalai/vantage-nms/internal/topology"
+	"github.com/pratapdalai/vantage-nms/internal/trapd"
 	"github.com/pratapdalai/vantage-nms/internal/vault"
 	"github.com/pratapdalai/vantage-nms/web"
 )
@@ -94,6 +97,9 @@ func run() error {
 
 	if err := st.EnsureMetricPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
 		return fmt.Errorf("create metric partitions: %w", err)
+	}
+	if err := st.EnsureEventPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
+		return fmt.Errorf("create event partitions: %w", err)
 	}
 	if *migrateOnly {
 		log.Info("migrations applied; exiting as requested")
@@ -177,6 +183,9 @@ func run() error {
 	}
 	go runMaintenanceWorker(ctx, st, cfg, log.With("subsystem", "maintenance"))
 
+	// --- Event ingestion ---------------------------------------------------
+	pipeline := startEventIngestion(ctx, st, tenantID, cfg, log)
+
 	// --- HTTP ----------------------------------------------------------------
 	if cfg.WebRoot == "" && !web.Built() {
 		log.Warn("the UI bundle is not built; only the API is available",
@@ -186,6 +195,7 @@ func run() error {
 	srv := api.NewServer(api.Deps{
 		Store: st, Vault: vlt, Drivers: reg, Topology: topoBuilder,
 		Tracer: tracer, Poller: pollerSvc, Alerting: alertSvc, Signer: signer,
+		Ingest:                 pipeline,
 		Log:                    log.With("subsystem", "api"),
 		WebFS:                  web.Handler(cfg.WebRoot),
 		MaxDiscoveryTargets:    cfg.Discovery.MaxTargets,
@@ -222,6 +232,153 @@ func run() error {
 	}
 	log.Info("stopped")
 	return nil
+}
+
+// startEventIngestion brings up the push listeners and the pipeline behind them.
+//
+// Returns nil when both listeners are disabled, which is the default. Binding 514 and
+// 162 is a decision with security consequences -- they are unauthenticated UDP ports
+// that write into the event store -- and a product that opens them because it was
+// installed has taken that decision away from the operator.
+func startEventIngestion(ctx context.Context, st *store.Store, tenantID int64,
+	cfg config.Config, log *slog.Logger) *ingest.Pipeline {
+
+	if !cfg.Syslog.Enabled && !cfg.Trap.Enabled {
+		return nil
+	}
+
+	pipeline := ingest.New(st, tenantID, cfg.Ingest, log.With("subsystem", "ingest"))
+	go pipeline.Run(ctx)
+
+	var (
+		syslogStats *syslogd.Stats
+		trapStats   *trapd.Stats
+	)
+
+	if cfg.Syslog.Enabled {
+		srv := syslogd.NewServer(cfg.Syslog, log.With("subsystem", "syslog"), pipeline.Syslog)
+		syslogStats = srv.Stats()
+		go func() {
+			if err := srv.Run(ctx.Done()); err != nil {
+				// A bind failure is fatal to the listener but not to the server: an
+				// operator who cannot bind 514 still wants their polling to work, and
+				// the alternative is a product that refuses to start over a feature
+				// they may not be using yet.
+				log.Error("syslog listener stopped", "error", err,
+					"consequence", "no syslog events will be received")
+			}
+		}()
+	}
+
+	if cfg.Trap.Enabled {
+		rx := trapd.New(cfg.Trap, log.With("subsystem", "trap"), pipeline.Trap)
+		trapStats = rx.Stats()
+		go func() {
+			if err := rx.Run(ctx.Done()); err != nil {
+				log.Error("trap listener stopped", "error", err,
+					"consequence", "no SNMP notifications will be received")
+			}
+		}()
+	}
+
+	go runListenerStatsFlusher(ctx, st, tenantID, pipeline, syslogStats, trapStats,
+		log.With("subsystem", "ingest"))
+
+	return pipeline
+}
+
+// runListenerStatsFlusher persists the listeners' counters.
+//
+// These counters are the only evidence a UDP listener leaves behind. There is no
+// sender to return an error to, so a refused or discarded datagram is otherwise
+// indistinguishable from one that was never sent -- and an event stream that silently
+// thins out under load is worse than no event stream, because the quiet screen reads
+// as a quiet network.
+func runListenerStatsFlusher(ctx context.Context, st *store.Store, tenantID int64,
+	pipeline *ingest.Pipeline, sys *syslogd.Stats, trap *trapd.Stats, log *slog.Logger) {
+
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+
+	// Counters are read as deltas and added to the stored totals, so each flush must
+	// consume what it reports or the totals multiply.
+	var lastSys, lastTrap store.ListenerStats
+
+	flush := func(ctx context.Context) {
+		pipe := pipeline.Counters()
+
+		if sys != nil {
+			cur := store.ListenerStats{
+				Listener:     "syslog",
+				Received:     sys.Received.Load(),
+				QueueDropped: sys.QueueDropped.Load(),
+				Unparseable:  sys.Malformed.Load(),
+			}
+			delta := store.ListenerStats{
+				Listener:     "syslog",
+				Received:     cur.Received - lastSys.Received,
+				QueueDropped: cur.QueueDropped - lastSys.QueueDropped,
+				Unparseable:  cur.Unparseable - lastSys.Unparseable,
+				// The pipeline's counters are not per-listener, so they are attributed
+				// to syslog when it is the only listener and otherwise reported under
+				// the pipeline's own row below.
+			}
+			lastSys = cur
+			if trap == nil {
+				delta.Stored = pipe.Stored
+				delta.RateLimited = pipe.RateLimited
+				delta.QueueDropped += pipe.QueueDropped
+				delta.Unparseable += pipe.Unparseable
+				pipe = store.ListenerStats{}
+			}
+			if err := st.AddListenerStats(ctx, tenantID, delta); err != nil {
+				log.Error("could not record syslog listener stats", "error", err)
+			}
+		}
+
+		if trap != nil {
+			cur := store.ListenerStats{
+				Listener:     "trap",
+				Received:     trap.Received.Load(),
+				Unauthorised: trap.Unauthorised.Load(),
+				Unparseable:  trap.Malformed.Load(),
+			}
+			delta := store.ListenerStats{
+				Listener:     "trap",
+				Received:     cur.Received - lastTrap.Received,
+				Unauthorised: cur.Unauthorised - lastTrap.Unauthorised,
+				Unparseable:  cur.Unparseable - lastTrap.Unparseable,
+			}
+			lastTrap = cur
+			if err := st.AddListenerStats(ctx, tenantID, delta); err != nil {
+				log.Error("could not record trap listener stats", "error", err)
+			}
+		}
+
+		// Whatever the pipeline counted that was not attributed above goes to its own
+		// row, so nothing is lost when both listeners are running.
+		if pipe.Stored != 0 || pipe.RateLimited != 0 || pipe.QueueDropped != 0 || pipe.Unparseable != 0 {
+			pipe.Listener = "pipeline"
+			if err := st.AddListenerStats(ctx, tenantID, pipe); err != nil {
+				log.Error("could not record pipeline stats", "error", err)
+			}
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			// One last flush, on a context that is not already cancelled -- a
+			// cancelled one would fail the write and lose the final interval's
+			// counts, which are the counts from the shutdown itself.
+			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			flush(shutdown)
+			cancel()
+			return
+		case <-tick.C:
+			flush(ctx)
+		}
+	}
 }
 
 // runDiscoveryWorker claims and executes queued discovery jobs.
@@ -270,6 +427,9 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 			if err := st.EnsureMetricPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
 				log.Error("cannot create metric partitions", "error", err)
 			}
+			if err := st.EnsureEventPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
+				log.Error("cannot create event partitions", "error", err)
+			}
 			if cfg.Retention.RawDays > 0 {
 				cutoff := time.Now().AddDate(0, 0, -cfg.Retention.RawDays)
 				// Dropping a partition is O(1); a DELETE sweep over the same data
@@ -279,6 +439,15 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 				} else if n > 0 {
 					log.Info("dropped expired metric partitions",
 						"count", n, "retention_days", cfg.Retention.RawDays)
+				}
+			}
+			if cfg.Retention.EventDays > 0 {
+				cutoff := time.Now().AddDate(0, 0, -cfg.Retention.EventDays)
+				if n, err := st.DropEventPartitionsBefore(ctx, cutoff); err != nil {
+					log.Error("event retention cleanup failed", "error", err)
+				} else if n > 0 {
+					log.Info("dropped expired event partitions",
+						"count", n, "retention_days", cfg.Retention.EventDays)
 				}
 			}
 		}

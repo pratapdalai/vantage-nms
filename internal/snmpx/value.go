@@ -23,6 +23,15 @@ type Value struct {
 	bytes []byte
 }
 
+// NewValue decodes one variable binding.
+//
+// Exported because the trap receiver needs the same normalisation as the pollers.
+// A trap's varbinds come off the wire with exactly the type inconsistencies described
+// above, and a second renderer written for traps would disagree with this one about
+// the same device -- so an interface index would print one way in a polled sample and
+// another in the trap that announced it changed.
+func NewValue(p gosnmp.SnmpPDU) Value { return newValue(p) }
+
 func newValue(p gosnmp.SnmpPDU) Value {
 	v := Value{Type: p.Type, Raw: p.Value}
 	if b, ok := p.Value.([]byte); ok {

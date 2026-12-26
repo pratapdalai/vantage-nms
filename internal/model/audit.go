@@ -37,6 +37,12 @@ const (
 	AuditUserDelete     = "user.delete"
 	AuditUserPwReset    = "user.password_reset"
 	AuditUserPwChange   = "user.password_change"
+
+	// AuditEventSourceDecide records adopting an unknown event sender onto a device,
+	// or deciding to ignore it. Ignoring is the one that matters: it stops the
+	// product storing anything that address says, which is suppression by another
+	// name and belongs in the same part of the trail.
+	AuditEventSourceDecide = "event_source.decide"
 )
 
 // Audit categories group actions the way an operator asks for them.
@@ -49,6 +55,7 @@ const (
 	AuditCatDiscovery   = "discovery"
 	AuditCatCredentials = "credentials"
 	AuditCatAccounts    = "accounts"
+	AuditCatEvents      = "events"
 )
 
 // AuditActionInfo describes one action for readers: a label a human can act on, the
@@ -105,6 +112,12 @@ var auditActions = map[string]AuditActionInfo{
 	AuditUserDelete:   {AuditUserDelete, "Deleted an account", AuditCatAccounts, true, false},
 	AuditUserPwReset:  {AuditUserPwReset, "Reset someone's password", AuditCatAccounts, true, false},
 	AuditUserPwChange: {AuditUserPwChange, "Changed their own password", AuditCatAccounts, true, false},
+
+	// Silences, because one of the two decisions this records is "discard everything
+	// this address sends". An operator reading the trail after a quiet night needs
+	// that alongside the maintenance windows, not in a separate category they have to
+	// know to look in.
+	AuditEventSourceDecide: {AuditEventSourceDecide, "Decided about an event sender", AuditCatEvents, false, true},
 }
 
 // AuditCatalog returns every action the product can record, ordered by category then

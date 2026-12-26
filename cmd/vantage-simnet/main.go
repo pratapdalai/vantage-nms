@@ -11,6 +11,9 @@
 //	vantage-simnet                       # 11 devices from 127.0.0.2
 //	vantage-simnet -dist 3 -access 8     # a larger estate
 //	vantage-simnet -control :9900        # inject outages over HTTP
+//	vantage-simnet -send-trap 127.0.0.1:162 -trap link-down -trap-ifindex 3
+//	vantage-simnet -send-syslog 127.0.0.1:514 -syslog-source 127.0.0.2 \
+//	  -syslog-message '<189>Jun 15 03:14:15 host: %LINK-3-UPDOWN: down'
 //
 // With -control, an outage can be injected while the collector is running:
 //
@@ -49,8 +52,42 @@ func main() {
 		control   = flag.String("control", "", "HTTP address for outage injection, e.g. :9900")
 		dumpDir   = flag.String("dump-snmprec", "", "write each device's MIB as .snmprec here and exit")
 		quiet     = flag.Bool("quiet", false, "only log errors")
+
+		// Trap sending. A simulated estate that can answer a poll but cannot push a
+		// notification only exercises half the collector, and the half it leaves out
+		// is the one with no authentication on it.
+		sendTrap    = flag.String("send-trap", "", "send one SNMP notification to this address and exit, e.g. 127.0.0.1:162")
+		trapKind    = flag.String("trap", "link-down", "notification to send: link-down, link-up, cold-start, auth-failure, bgp-down, enterprise, v1-link-down")
+		trapIfIndex = flag.Int("trap-ifindex", 1, "ifIndex for a link notification")
+		trapSource  = flag.String("trap-source", "", "local address to send the trap from, e.g. 127.0.0.2")
+		trapCount   = flag.Int("trap-count", 1, "how many copies to send, for exercising the rate limiter")
+
+		// Syslog sending, for the same reason as traps: so verification exercises the
+		// real socket rather than only the parser.
+		sendSyslogTo  = flag.String("send-syslog", "", "send syslog to this address and exit, e.g. 127.0.0.1:514")
+		syslogPayload = flag.String("syslog-message", "", "the exact bytes to send, priority header included")
+		syslogSource  = flag.String("syslog-source", "", "local address to send from, e.g. 127.0.0.2")
+		syslogCount   = flag.Int("syslog-count", 1, "how many copies to send")
+		syslogTCP     = flag.Bool("syslog-tcp", false, "use TCP with RFC 6587 octet-counted framing")
 	)
 	flag.Parse()
+
+	if *sendSyslogTo != "" {
+		if *syslogPayload == "" {
+			fatal("-send-syslog needs -syslog-message")
+		}
+		if err := sendSyslog(*sendSyslogTo, *syslogSource, *syslogPayload, *syslogCount, *syslogTCP); err != nil {
+			fatal("send syslog: %v", err)
+		}
+		return
+	}
+
+	if *sendTrap != "" {
+		if err := sendNotification(*sendTrap, *trapKind, *community, *trapSource, *trapIfIndex, *trapCount); err != nil {
+			fatal("send trap: %v", err)
+		}
+		return
+	}
 
 	ip := net.ParseIP(*baseIP)
 	if ip == nil || ip.To4() == nil {

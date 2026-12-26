@@ -10,6 +10,7 @@ func TestAuditCatalogIsComplete(t *testing.T) {
 		AuditDiscoveryStart, AuditCredCreate, AuditCredDelete,
 		AuditUserCreate, AuditUserUpdate, AuditUserDisable, AuditUserEnable,
 		AuditUserDelete, AuditUserPwReset, AuditUserPwChange,
+		AuditEventSourceDecide,
 	}
 	for _, c := range codes {
 		info, ok := LookupAuditAction(c)
@@ -66,6 +67,10 @@ func TestAuditCatalogLabelsAreUnique(t *testing.T) {
 func TestSilencingActionsAreMarked(t *testing.T) {
 	mustSilence := []string{
 		AuditMaintCreate, AuditMaintUpdate, AuditRuleDelete, AuditDeviceDelete,
+		// Deciding to ignore an event sender discards everything that address says.
+		// That is suppression, whatever it is filed under, and a reader asking why a
+		// night was quiet must find it beside the maintenance windows.
+		AuditEventSourceDecide,
 	}
 	for _, c := range mustSilence {
 		info, _ := LookupAuditAction(c)

@@ -23,6 +23,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/alerting"
 	"github.com/pratapdalai/vantage-nms/internal/auth"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
+	"github.com/pratapdalai/vantage-nms/internal/ingest"
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
 	"github.com/pratapdalai/vantage-nms/internal/poller"
 	"github.com/pratapdalai/vantage-nms/internal/store"
@@ -39,8 +40,12 @@ type Deps struct {
 	Tracer   *pathtrace.Tracer
 	Poller   *poller.Poller
 	Alerting *alerting.Engine
-	Signer   *auth.Signer
-	Log      *slog.Logger
+	// Ingest is the event pipeline. Nil when both push listeners are disabled, which
+	// is the default; the health endpoint reports that rather than pretending to be
+	// receiving.
+	Ingest *ingest.Pipeline
+	Signer *auth.Signer
+	Log    *slog.Logger
 
 	// WebFS serves the UI. When nil, only the API is served.
 	WebFS http.Handler
@@ -125,6 +130,11 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/alert-rules", s.handleListRules)
 			priv.Get("/metrics/catalog", s.handleMetricCatalog)
 
+			priv.Get("/events", s.handleListEvents)
+			priv.Get("/events/histogram", s.handleEventHistogram)
+			priv.Get("/events/sources", s.handleListEventSources)
+			priv.Get("/events/health", s.handleIngestHealth)
+
 			priv.Get("/discovery/jobs", s.handleListDiscoveryJobs)
 			priv.Get("/discovery/jobs/{id}", s.handleGetDiscoveryJob)
 
@@ -158,6 +168,10 @@ func (s *Server) routes() chi.Router {
 				wr.Delete("/maintenance/{id}", s.handleDeleteMaintenance)
 
 				wr.Post("/discovery/jobs", s.handleCreateDiscoveryJob)
+
+				// Adopting or ignoring a sender changes what the product will store
+				// in future, so it is a write even though it stores nothing itself.
+				wr.Post("/events/sources/decide", s.handleDecideEventSource)
 			})
 
 			// Credential and user management require admin.

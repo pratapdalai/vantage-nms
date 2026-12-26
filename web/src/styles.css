@@ -869,3 +869,197 @@ tbody tr.clickable:hover { background: var(--surface-2); }
   .rule-warning-glyph { border-color: CanvasText; }
   .rule-sample-breach td:first-child { box-shadow: inset 2px 0 0 CanvasText; }
 }
+
+/* --------------------------------------------------------------------------
+   Events
+   -------------------------------------------------------------------------- */
+
+.event-filters {
+  display: grid;
+  grid-template-columns: minmax(180px, 2fr) repeat(3, minmax(130px, 1fr)) auto;
+  gap: 12px;
+  align-items: end;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 900px) {
+  .event-filters { grid-template-columns: 1fr 1fr; }
+}
+
+.field-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.field-check input { width: auto; }
+
+.ingest-health {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+/* Event volume: a severity-stacked column chart. Columns are thin marks with a 2px
+   surface gap, and the segments inside a column are separated the same way, so a
+   critical sliver on top of a tall info column is still visible as its own mark. */
+.event-volume {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 120px;
+  padding: 4px 0;
+}
+
+.event-col {
+  flex: 1 1 0;
+  min-width: 2px;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+
+.event-col-stack {
+  width: 100%;
+  min-height: 2px;
+  display: flex;
+  flex-direction: column-reverse;
+  border-radius: 2px 2px 0 0;
+  overflow: hidden;
+}
+
+.event-col-seg {
+  display: block;
+  width: 100%;
+  min-height: 1px;
+  box-shadow: 0 -1px 0 var(--surface-1);
+}
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.chart-legend li { display: flex; align-items: center; gap: 6px; }
+
+.legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.event-table { table-layout: fixed; width: 100%; }
+.event-table th:nth-child(1) { width: 20%; }
+.event-table th:nth-child(2) { width: 90px; }
+.event-table th:nth-child(3) { width: 16%; }
+.event-table th:nth-child(4) { width: 18%; }
+
+.event-row { cursor: pointer; }
+.event-row:hover, .event-row:focus-visible { background: var(--surface-2); outline: none; }
+.event-row:focus-visible { box-shadow: inset 2px 0 0 var(--accent); }
+
+.event-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* A sender whose clock is wrong is called out rather than quietly corrected: the
+   timestamp is evidence, and an operator who cannot see that it is wrong will trust
+   a correlation built on it. */
+.event-skew {
+  display: block;
+  font-size: 11px;
+  color: var(--warning-ink);
+  white-space: nowrap;
+}
+
+.event-unattributed {
+  font-family: var(--mono);
+  color: var(--text-secondary);
+  border-bottom: 1px dotted var(--border);
+}
+
+.event-tag, .event-message {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.event-message { color: var(--text-primary); }
+
+/* Detail drawer */
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in srgb, #000 55%, transparent);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 50;
+}
+
+.drawer {
+  width: min(560px, 100%);
+  height: 100%;
+  overflow-y: auto;
+  background: var(--surface-1);
+  border-left: 1px solid var(--border);
+  padding: 20px;
+}
+
+.drawer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.drawer-head h2 { margin: 8px 0 0; font-size: 17px; }
+
+.drawer-message {
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.5;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin: 0 0 16px;
+  overflow-wrap: anywhere;
+}
+
+.drawer-facts {
+  display: grid;
+  grid-template-columns: minmax(130px, auto) 1fr;
+  gap: 6px 14px;
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+.drawer-facts dt { color: var(--text-secondary); }
+.drawer-facts dd { margin: 0; overflow-wrap: anywhere; }
+
+.drawer-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+  border-left: 2px solid var(--warning);
+  padding-left: 10px;
+  margin: 0 0 16px;
+}
+
+.varbind-table th {
+  font-weight: 400;
+  color: var(--text-secondary);
+  text-align: left;
+  vertical-align: top;
+  width: 45%;
+}
+.varbind-table td { overflow-wrap: anywhere; }
+
+@media (forced-colors: active) {
+  .event-col-seg { border: 1px solid CanvasText; }
+  .legend-swatch { border: 1px solid CanvasText; }
+  .event-row:focus-visible { outline: 2px solid Highlight; }
+}

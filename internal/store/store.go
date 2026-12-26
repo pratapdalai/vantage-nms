@@ -168,42 +168,7 @@ func (s *Store) EnsureMetricPartitions(ctx context.Context, ahead int) error {
 // DropMetricPartitionsBefore removes partitions wholly older than the cutoff. Dropping
 // a partition is O(1) and is why retention does not need a DELETE sweep.
 func (s *Store) DropMetricPartitionsBefore(ctx context.Context, cutoff time.Time) (int, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT c.relname
-		FROM pg_class c
-		JOIN pg_inherits i ON i.inhrelid = c.oid
-		JOIN pg_class p ON p.oid = i.inhparent
-		WHERE p.relname = 'metrics' AND c.relname ~ '^metrics_[0-9]{8}$'`)
-	if err != nil {
-		return 0, err
-	}
-	var names []string
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		names = append(names, n)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-
-	dropped := 0
-	cut := cutoff.UTC().Format("20060102")
-	for _, n := range names {
-		stamp := strings.TrimPrefix(n, "metrics_")
-		if stamp >= cut {
-			continue
-		}
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %q", n)); err != nil {
-			return dropped, err
-		}
-		dropped++
-	}
-	return dropped, nil
+	return s.dropPartitionsBefore(ctx, "metrics", cutoff)
 }
 
 // DefaultTenantID returns the id of the bootstrap tenant.

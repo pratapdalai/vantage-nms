@@ -38,6 +38,14 @@ type Config struct {
 	Alerting  AlertingConfig  `yaml:"alerting"`
 	Retention RetentionConfig `yaml:"retention"`
 
+	// Syslog and Trap are the push listeners; Ingest is the shared pipeline behind
+	// both. They are off by default: binding 514 and 162 is a decision with security
+	// consequences on an unauthenticated protocol, and a product that opens those
+	// ports because it was installed has made that decision for the operator.
+	Syslog SyslogConfig `yaml:"syslog"`
+	Trap   TrapConfig   `yaml:"trap"`
+	Ingest IngestConfig `yaml:"ingest"`
+
 	// Bootstrap creates the first admin account on an empty install.
 	BootstrapEmail    string `yaml:"bootstrap_email"`
 	BootstrapPassword string `yaml:"bootstrap_password"`
@@ -120,12 +128,111 @@ type CollectorScopeConfig struct {
 	SNMPWindow time.Duration `yaml:"snmp_window"`
 }
 
+// SyslogConfig configures the syslog listeners.
+type SyslogConfig struct {
+	// Listen is the UDP bind address. Port 514 is privileged on Unix, so a
+	// container either gets CAP_NET_BIND_SERVICE or maps a high port.
+	Listen string `yaml:"listen"`
+	// ListenTCP optionally accepts syslog over TCP. Empty disables it. TCP matters
+	// for a message longer than a datagram, and because UDP discards silently under
+	// load while TCP applies back-pressure the sender can at least observe.
+	ListenTCP string `yaml:"listen_tcp"`
+
+	// ReadBufferBytes is the kernel receive buffer requested for the UDP socket.
+	// This is the most consequential number here: when the kernel buffer fills, the
+	// kernel discards datagrams without telling the process, so the product loses
+	// events during exactly the incident it exists to explain and the only symptom
+	// is a gap nobody can see. Linux clamps the request to net.core.rmem_max, which
+	// is why the listener logs what it was actually granted.
+	ReadBufferBytes int `yaml:"read_buffer_bytes"`
+
+	// MaxMessageBytes bounds one read. RFC 3164 caps a datagram at 1024 and RFC
+	// 5424 requires receivers to accept at least 2048, but real senders exceed both,
+	// and reading short corrupts the parse rather than merely truncating it.
+	MaxMessageBytes int `yaml:"max_message_bytes"`
+
+	// MaxTCPConns bounds concurrent TCP senders, so an unauthenticated port cannot
+	// be used to exhaust file descriptors.
+	MaxTCPConns int `yaml:"max_tcp_conns"`
+
+	Enabled bool `yaml:"enabled"`
+}
+
+// TrapV3User is one SNMPv3 identity the trap listener accepts notifications from.
+type TrapV3User struct {
+	Username  string `yaml:"username"`
+	AuthProto string `yaml:"auth_protocol"` // MD5, SHA, SHA224, SHA256, SHA384, SHA512
+	AuthPass  string `yaml:"auth_password"`
+	PrivProto string `yaml:"priv_protocol"` // DES, AES, AES192, AES256
+	PrivPass  string `yaml:"priv_password"`
+}
+
+// TrapConfig configures the SNMP notification listener.
+type TrapConfig struct {
+	// Listen is the UDP bind address, conventionally :162.
+	Listen string `yaml:"listen"`
+
+	// Communities are the v1/v2c community strings accepted. Empty means no v1 or
+	// v2c notification is accepted at all, which is the safe default: a listener
+	// that accepts everything is an open door into the event store, and one that
+	// accepts nothing is merely not yet configured.
+	Communities []string `yaml:"communities"`
+
+	// AcceptAnyCommunity disables the community check. It exists because a first
+	// install against unfamiliar equipment sometimes has to see what is arriving
+	// before it can know what to allow. It is warned about on every start, and the
+	// events it admits are marked unauthenticated.
+	AcceptAnyCommunity bool `yaml:"accept_any_community"`
+
+	V3Users []TrapV3User `yaml:"v3_users"`
+
+	Enabled bool `yaml:"enabled"`
+}
+
+// IngestConfig tunes the pipeline shared by both listeners.
+type IngestConfig struct {
+	// QueueSize is how many parsed events may wait for the writer. It is a burst
+	// absorber, not a buffer: when it fills, events are dropped and counted, because
+	// blocking a listener moves the loss into the kernel where nothing can see it.
+	QueueSize int `yaml:"queue_size"`
+	// BatchSize is the most events written in one COPY.
+	BatchSize int `yaml:"batch_size"`
+	// FlushInterval bounds how long a partial batch waits, which is the latency
+	// between a device logging something and the UI showing it.
+	FlushInterval time.Duration `yaml:"flush_interval"`
+
+	// PerSourceRate is the sustained events per second accepted from one sender and
+	// PerSourceBurst how far above it a short burst may go. The budget is per sender
+	// deliberately: a switch in a reboot loop should lose its own events, not the
+	// estate's.
+	PerSourceRate  float64 `yaml:"per_source_rate"`
+	PerSourceBurst float64 `yaml:"per_source_burst"`
+
+	// MaxTrackedSources bounds the rate limiter's memory. The listeners are
+	// unauthenticated, so the set of source addresses is attacker-controlled, and
+	// without a cap a flood of spoofed sources would grow the map until the process
+	// died -- turning a flood into an outage.
+	MaxTrackedSources int `yaml:"max_tracked_sources"`
+
+	// ResolveTTL is how long a sender-to-device mapping is cached, and
+	// ResolveNegativeTTL how long an unknown address is remembered as unknown. The
+	// negative cache matters more: a flood from an unresolved address would
+	// otherwise re-query inventory once per message.
+	ResolveTTL         time.Duration `yaml:"resolve_ttl"`
+	ResolveNegativeTTL time.Duration `yaml:"resolve_negative_ttl"`
+}
+
 // RetentionConfig controls how long raw samples are kept.
 type RetentionConfig struct {
 	// RawDays is the retention of raw samples, enforced by dropping whole partitions.
 	RawDays int `yaml:"raw_days"`
 	// PartitionsAhead is how many future daily partitions to pre-create.
 	PartitionsAhead int `yaml:"partitions_ahead"`
+	// EventDays is the retention of received events, kept separately from RawDays
+	// because the two age differently: a metric sample loses value once it has been
+	// rolled up, whereas an event is evidence and the question it answers -- "what
+	// did this device say before it failed" -- is usually asked long afterwards.
+	EventDays int `yaml:"event_days"`
 }
 
 // Default returns a configuration that is safe and useful out of the box.
@@ -167,6 +274,33 @@ func Default() Config {
 		Retention: RetentionConfig{
 			RawDays:         90,
 			PartitionsAhead: 3,
+			EventDays:       180,
+		},
+		Syslog: SyslogConfig{
+			Listen: ":514",
+			// 8 MiB: enough to ride out a multi-second burst at tens of thousands of
+			// messages a second, and small enough that an OS will usually grant it.
+			ReadBufferBytes: 8 << 20,
+			MaxMessageBytes: 64 << 10,
+			MaxTCPConns:     256,
+			Enabled:         false,
+		},
+		Trap: TrapConfig{
+			Listen:  ":162",
+			Enabled: false,
+		},
+		Ingest: IngestConfig{
+			QueueSize:         20000,
+			BatchSize:         500,
+			FlushInterval:     2 * time.Second,
+			PerSourceRate:     50,
+			PerSourceBurst:    500,
+			MaxTrackedSources: 10000,
+			ResolveTTL:        5 * time.Minute,
+			// Short, because the commonest reason an address is unknown is that the
+			// device is being added right now, and an operator who has just adopted
+			// a sender should not wait five minutes to see it resolve.
+			ResolveNegativeTTL: 30 * time.Second,
 		},
 	}
 }
@@ -214,6 +348,24 @@ func Load(path string) (Config, error) {
 	envInt("VANTAGE_COLLECTOR_SCOPE_MIN_PERCENT", &cfg.Alerting.CollectorScope.MinPercent)
 
 	envInt("VANTAGE_RETENTION_RAW_DAYS", &cfg.Retention.RawDays)
+	envInt("VANTAGE_RETENTION_EVENT_DAYS", &cfg.Retention.EventDays)
+
+	envBool("VANTAGE_SYSLOG_ENABLED", &cfg.Syslog.Enabled)
+	envStr("VANTAGE_SYSLOG_LISTEN", &cfg.Syslog.Listen)
+	envStr("VANTAGE_SYSLOG_LISTEN_TCP", &cfg.Syslog.ListenTCP)
+	envInt("VANTAGE_SYSLOG_READ_BUFFER", &cfg.Syslog.ReadBufferBytes)
+
+	envBool("VANTAGE_TRAP_ENABLED", &cfg.Trap.Enabled)
+	envStr("VANTAGE_TRAP_LISTEN", &cfg.Trap.Listen)
+	envBool("VANTAGE_TRAP_ACCEPT_ANY_COMMUNITY", &cfg.Trap.AcceptAnyCommunity)
+	// A comma-separated list, because a container deployment has no way to express a
+	// YAML sequence in an environment variable and would otherwise need a config file
+	// for the one setting that decides whether the listener is safe.
+	envList("VANTAGE_TRAP_COMMUNITIES", &cfg.Trap.Communities)
+
+	envInt("VANTAGE_INGEST_QUEUE_SIZE", &cfg.Ingest.QueueSize)
+	envFloat("VANTAGE_INGEST_PER_SOURCE_RATE", &cfg.Ingest.PerSourceRate)
+	envFloat("VANTAGE_INGEST_PER_SOURCE_BURST", &cfg.Ingest.PerSourceBurst)
 
 	if cfg.DatabaseURL == "" {
 		return cfg, fmt.Errorf("database_url is required " +
@@ -248,6 +400,30 @@ func envBool(key string, dst *bool) {
 			*dst = b
 		}
 	}
+}
+
+func envFloat(key string, dst *float64) {
+	if v, ok := os.LookupEnv(key); ok {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			*dst = f
+		}
+	}
+}
+
+// envList reads a comma-separated list, dropping empty entries so that a trailing
+// comma does not become a zero-length community that matches a sender which sent none.
+func envList(key string, dst *[]string) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return
+	}
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	*dst = out
 }
 
 func envDur(key string, dst *time.Duration) {

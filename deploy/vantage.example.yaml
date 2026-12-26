@@ -58,3 +58,79 @@ retention:
   # operation, not a DELETE sweep that competes with ingestion.
   raw_days: 90
   partitions_ahead: 3
+  # Events are kept longer than samples because they age differently. A metric sample
+  # loses value once it has been rolled up; an event is evidence, and the question it
+  # answers — "what did this device say just before it failed" — is usually asked
+  # weeks later.
+  event_days: 180
+
+# --- Push ingestion -----------------------------------------------------------
+#
+# Both listeners are OFF by default, and that is deliberate rather than cautious.
+# Ports 514 and 162 are unauthenticated UDP inputs that write into the event store:
+# anyone who can reach them can send a message claiming to be any device. Opening
+# them is a decision with security consequences, so it belongs to the operator and
+# not to whoever ran the installer.
+
+syslog:
+  enabled: false
+  listen: ":514"              # privileged on Unix: needs CAP_NET_BIND_SERVICE, or map a high port
+  # listen_tcp: ":514"        # optional. TCP carries messages longer than a datagram,
+                              # and applies back-pressure instead of discarding silently.
+  # The kernel receive buffer. This is the most consequential number in this file.
+  # When it fills, the KERNEL discards datagrams without telling the process — so the
+  # product loses events during exactly the incident it exists to explain, and the only
+  # symptom is a gap nobody can see. Linux silently clamps this to net.core.rmem_max,
+  # which on a stock kernel is a few hundred kilobytes; the listener logs what it was
+  # actually granted, so check the startup line if a burst goes missing.
+  read_buffer_bytes: 8388608  # 8 MiB
+  max_message_bytes: 65536
+  max_tcp_conns: 256
+
+trap:
+  enabled: false
+  listen: ":162"
+  # The v1/v2c community strings accepted. An EMPTY LIST REFUSES EVERY v1 AND v2c
+  # NOTIFICATION, which is the safe default: gosnmp's listener does not check the
+  # community itself, so if this is not set, nothing checks it. Without the check,
+  # anyone who can reach the port can manufacture a linkDown for the core from a
+  # spoofed address and have the product file it as fact.
+  communities: []
+  #   - your-trap-community
+  #
+  # Turns the check off entirely. Useful for a first install against unfamiliar
+  # equipment, when you need to see what is arriving before you can know what to
+  # allow. It is warned about on every start, and events it admits are marked
+  # unauthenticated so a rule can decline to act on them.
+  accept_any_community: false
+  #
+  # SNMPv3 is the only version with authentication worth the name. Prefer it.
+  # v3_users:
+  #   - username: vantage-traps
+  #     auth_protocol: SHA256
+  #     auth_password: "..."
+  #     priv_protocol: AES256
+  #     priv_password: "..."
+
+ingest:
+  # The buffer between the listeners and the database. It absorbs bursts; it is not a
+  # queue that grows. When it fills, events are dropped AND COUNTED — blocking the
+  # listener instead would move the loss into the kernel, where it is unattributable.
+  queue_size: 20000
+  batch_size: 500
+  flush_interval: 2s        # latency between a device logging something and the UI showing it
+
+  # Per-sender flood control. The budget is per sender deliberately: a switch in a
+  # reboot loop, or one left with `debugging` on, should lose its own events and not
+  # everybody else's. A reboot legitimately emits a burst of dozens, which is why the
+  # burst allowance is generous and the sustained rate is not.
+  per_source_rate: 50       # sustained events per second from one address
+  per_source_burst: 500
+
+  # Bounds the rate limiter's memory. The listeners are unauthenticated, so the set of
+  # source addresses is attacker-controlled; without a cap, a flood of spoofed sources
+  # would grow the map until the process died, turning a flood into an outage.
+  max_tracked_sources: 10000
+
+  resolve_ttl: 5m           # how long a sender-to-device mapping is cached
+  resolve_negative_ttl: 30s # shorter: an unknown address usually means a device being added right now

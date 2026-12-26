@@ -644,6 +644,120 @@ function auditQuery(f: AuditFilters): string {
 
 // --- Endpoints -------------------------------------------------------------
 
+
+// ---------------------------------------------------------------------------
+// Events: syslog and SNMP traps
+// ---------------------------------------------------------------------------
+
+export type EventKind = 'syslog' | 'trap'
+export type EventSourceState = 'resolved' | 'unknown' | 'ignored'
+
+export interface NetEvent {
+  id: number
+  time: string
+  received_at: string
+  /** received_at - time, in seconds. Large values mean the sender's clock is wrong. */
+  clock_skew_sec: number
+  kind: EventKind
+  source_ip: string
+  device_id?: number
+  hostname?: string
+  /** -1 for a trap, which has no facility. */
+  facility: number
+  facility_name: string
+  /** The syslog scale, 0 (emergency) to 7 (debug): LOWER IS WORSE. */
+  severity_num: number
+  severity_word: string
+  severity: Severity
+  app_name?: string
+  proc_id?: string
+  msg_id?: string
+  message: string
+  /** Already filled in for a trap, which carries no message text of its own. */
+  summary: string
+  truncated?: boolean
+  trap_oid?: string
+  trap_name?: string
+  varbinds?: Record<string, unknown>
+}
+
+export interface EventPage {
+  events: NetEvent[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface EventBucket {
+  bucket: string
+  count: number
+  by_severity?: Record<string, number>
+}
+
+export interface EventSource {
+  source_ip: string
+  state: EventSourceState
+  device_id?: number
+  hostname?: string
+  claimed_hostname?: string
+  first_seen: string
+  last_seen: string
+  event_count: number
+  dropped_count: number
+}
+
+export interface ListenerStat {
+  listener: string
+  updated_at: string
+  received: number
+  stored: number
+  unparseable: number
+  rate_limited: number
+  unauthorised: number
+  queue_dropped: number
+}
+
+export interface IngestHealth {
+  listeners: ListenerStat[] | null
+  /** False when both push listeners are disabled, which is the default. */
+  enabled: boolean
+  queue_depth?: number
+  queue_capacity?: number
+  queue_used_pct?: number
+}
+
+export interface EventFilters {
+  q?: string
+  window?: string
+  device_id?: number
+  kind?: EventKind
+  /** A syslog severity number or keyword. "error" keeps error and worse. */
+  min_severity?: string
+  facility?: string
+  trap_oid?: string
+  source_ip?: string
+  unresolved?: boolean
+  limit?: number
+  offset?: number
+}
+
+function eventQuery(f: EventFilters): string {
+  const p = new URLSearchParams()
+  if (f.q) p.set('q', f.q)
+  if (f.window) p.set('window', f.window)
+  if (f.device_id !== undefined) p.set('device_id', String(f.device_id))
+  if (f.kind) p.set('kind', f.kind)
+  if (f.min_severity) p.set('min_severity', f.min_severity)
+  if (f.facility) p.set('facility', f.facility)
+  if (f.trap_oid) p.set('trap_oid', f.trap_oid)
+  if (f.source_ip) p.set('source_ip', f.source_ip)
+  if (f.unresolved) p.set('unresolved', 'true')
+  if (f.limit !== undefined) p.set('limit', String(f.limit))
+  if (f.offset) p.set('offset', String(f.offset))
+  const s = p.toString()
+  return s ? `?${s}` : ''
+}
+
 export const api = {
   login: (email: string, password: string) =>
     post<{ token: string; expires_at: string; user: User }>('/auth/login', { email, password }),
@@ -670,6 +784,17 @@ export const api = {
   drivers: () => get<{ drivers: Driver[] }>('/drivers'),
   audit: (f: AuditFilters = {}) => get<AuditPage>(`/audit${auditQuery(f)}`),
   auditCatalog: () => get<AuditCatalog>('/audit/catalog'),
+
+  events: (f: EventFilters = {}) => get<EventPage>(`/events${eventQuery(f)}`),
+  eventHistogram: (window = '24h', bucket?: string) =>
+    get<{ buckets: EventBucket[] | null; bucket_sec: number; window_sec: number }>(
+      `/events/histogram?window=${window}${bucket ? `&bucket=${bucket}` : ''}`),
+  eventSources: (state?: EventSourceState) =>
+    get<{ sources: EventSource[] | null }>(`/events/sources${state ? `?state=${state}` : ''}`),
+  ingestHealth: () => get<IngestHealth>('/events/health'),
+  decideEventSource: (source_ip: string, state: EventSourceState, device_id?: number) =>
+    post<{ source_ip: string; state: string }>('/events/sources/decide',
+      { source_ip, state, device_id }),
   auditActivity: (days = 30) => get<{ buckets: AuditBucket[]; days: number }>(`/audit/activity?days=${days}`),
   auditObject: (kind: string, id: string) =>
     get<{ entries: AuditEntry[] }>(

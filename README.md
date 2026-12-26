@@ -11,18 +11,19 @@ never `down`, because what was lost was the view and not the device.
 
 ## Status
 
-**Phase 1 vertical slice — complete and building.**
+**Phase 1 vertical slice — complete and building. Phase 2 in progress: syslog and SNMP
+trap ingestion is built and verified.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~17,100 lines across 56 files |
-| Schema | PostgreSQL, 10 migrations |
+| Backend | Go, ~20,900 lines across 65 files |
+| Schema | PostgreSQL, 11 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 15 pages |
-| Tests | 20 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 393 checks across six harnesses — 38 API, 85 rule editor, 64 audit trail, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents |
+| Frontend | React + TypeScript, 16 pages |
+| Tests | 25 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 478 checks across seven harnesses — 38 API, 85 rule editor, 84 push ingestion, 65 audit trail, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -47,7 +48,7 @@ Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
 
 ## Verification
 
-Six harnesses, all against a real database — none of them mocks anything, and the
+Seven harnesses, all against a real database — none of them mocks anything, and the
 third does not mock the devices either:
 
 ```bash
@@ -56,9 +57,10 @@ export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmo
 scripts/verify-e2e.sh          # 38 checks: schema, auth, every endpoint, the UI bundle
 PSQL=psql scripts/verify-suppression.sh   # 72 checks: the suppression claims themselves
 PSQL=psql scripts/verify-devices.sh       # 57 checks: the pipeline against live SNMP agents
-PSQL=psql scripts/verify-audit.sh         # 64 checks: the trail, and who may read it
+PSQL=psql scripts/verify-audit.sh         # 65 checks: the trail, and who may read it
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
+PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -167,7 +169,33 @@ requires the answer **one alert, not forty-two**: anyone can count samples past 
 threshold, and that number scales with the poll interval rather than with how often
 somebody would have been interrupted.
 
-That harness also pins a defect it found. The API used to serialise a rule's hold-down
+`verify-events.sh` proves push ingestion, and it is the one harness that cannot be
+written against mocks at all: it binds real UDP sockets, sends real datagrams from
+chosen source addresses, and fires real SNMP traps. Half of what it asserts is about
+refusal, because a listener on an unauthenticated port is the product's most exposed
+surface. A trap arriving with the wrong community must be rejected — `gosnmp` does not
+check the community itself, so if this build does not, anyone who can reach port 162
+can manufacture a `linkDown` for the core — and the rejected community must not appear
+in the log, since a log line holding a failed one holds a working one as soon as
+somebody mistypes a character. Sixty datagrams from one address in a tight loop must
+be clipped to that sender's budget while a second address keeps getting through,
+because a switch in a reboot loop should lose its own events and not the estate's. An
+address no device claims must have its events *kept* and attributed to nobody, and must
+not cause a device to be invented, since that would make an unauthenticated datagram an
+inventory write. It also pins the two things most likely to be quietly wrong: that a
+v1 generic trap and its v2c equivalent arrive as the same OID after the RFC 3584
+translation, and that "error and worse" filters to `severity_num <= 3` — the syslog
+scale runs backwards, and getting it the other way round returns debug messages to
+someone asking for errors.
+
+That harness also pins a defect it found. `inet::text` in PostgreSQL renders
+`127.0.0.33` as `127.0.0.33/32`, which `netip.ParseAddr` rejects — so every event the
+API served carried the string `"invalid IP"` where its source address should have
+been, and the UI would have shown that for every unattributed sender. The queries now
+use `host()`, and a parse failure returns an error instead of the zero address, because
+a zero `netip.Addr` renders as text that looks like device data rather than like a bug.
+
+The rules harness pins a defect of its own. The API used to serialise a rule's hold-down
 as Go nanoseconds under `for_duration` while reading `for_duration_sec` on the way back
 in, so the UI — which reads a rule, changes one field and writes the whole thing back —
 stored every rule with no hold-down and no clear delay at all. Pressing *Disable* and
@@ -219,6 +247,9 @@ internal/topology/     link resolution and the dependency tree
 internal/poller/       scheduling, counter rates, status determination
 internal/alerting/     the state machine and dependency suppression
 internal/pathtrace/    forwarding path from collected routing state
+internal/syslogd/      syslog listeners and the RFC 3164/5424/Cisco parser
+internal/trapd/        SNMP trap and inform receiver, v1 to v2c translation
+internal/ingest/       sender resolution, per-source flood control, batched writes
 internal/vault/        envelope encryption for device credentials
 internal/auth/         Argon2id passwords, pinned-algorithm JWT sessions
 internal/api/          the HTTP surface — the UI's only interface
@@ -228,14 +259,18 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Re-quote competitor pricing before committing to the pricing wedge.
-2. Phase 2: trap and syslog ingestion, configuration backup and diff, notification
-   channels, reporting.
+1. Let a rule fire on an event. Events are received, attributed and queryable, but
+   nothing pages on one yet — turning an event into an alert is a decision about what
+   matters, and it belongs with the rule engine rather than the listener.
+2. Re-quote competitor pricing before committing to the pricing wedge.
+3. The rest of Phase 2: configuration backup and diff, notification channels,
+   reporting.
 
 Done since the first draft of this list: SNMP collection, driver identification and
 neighbour discovery are now proven against live agents rather than by unit test alone
-(`verify-devices.sh`, 57 checks), and the module path is settled at
-`github.com/pratapdalai/vantage-nms`.
+(`verify-devices.sh`, 57 checks); syslog and SNMP trap ingestion are built and proven
+against live sockets (`verify-events.sh`, 84 checks); and the module path is settled
+at `github.com/pratapdalai/vantage-nms`.
 
 ## Licence
 

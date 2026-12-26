@@ -39,12 +39,14 @@ vantaged -config /etc/vantage/vantage.yaml
 On start it will:
 
 1. Apply migrations transactionally, tracking them in `schema_migrations`.
-2. Pre-create daily metric partitions.
+2. Pre-create daily metric partitions, and daily event partitions if either push
+   listener is enabled.
 3. Generate a key-encryption key at `key_file` if none exists — **back this file up**.
    Without it every stored device credential is unreadable and every device has to
    be re-credentialled by hand. It logs loudly when it generates one.
 4. Create the bootstrap admin if the users table is empty.
-5. Start the poller, the alerting engine, the discovery worker and the HTTP server.
+5. Start the poller, the alerting engine, the discovery worker, the HTTP server, and
+   the syslog and trap listeners if they are enabled — they are not, by default.
 
 Then open `http://localhost:8080`.
 
@@ -99,6 +101,65 @@ deploy pipeline — use `vantaged -migrate-only`.
    that reduced what the product reports, which is the question asked after a quiet
    night; and *sign-ins and credentials* lists everything touching access. Export
    writes what is on screen, not the whole table.
+10. **Events.** Empty until you enable a listener, and the page says which of the three
+    reasons applies rather than showing a bare "no results": no listener is running, a
+    listener is running and nothing has arrived, or your filter excludes everything.
+    Events from an address no device claims are kept and listed separately as unknown
+    senders, with the hostname the sender claimed for itself; adopting one attaches it
+    to a device you name, and ignoring one stops storing it. Both decisions are audited.
+
+## 5. Listening for what devices push
+
+Polling asks every thirty seconds. A device that drops a BGP session says so in one
+datagram, immediately, and then never mentions it again — so the listeners are where
+the fast, one-shot facts arrive. Both are **off by default**, because each is an
+unauthenticated UDP port and turning one on is a decision, not a default.
+
+```yaml
+syslog:
+  enabled: true
+  listen: ":514"            # UDP
+  listen_tcp: ":514"        # "" disables TCP; RFC 6587 framing, both forms
+trap:
+  enabled: true
+  listen: ":162"
+  communities: ["choose-something"]   # v1/v2c; empty accepts no v1/v2c trap at all
+```
+
+Ports below 1024 need `cap_net_bind_service`, the same grant as `cap_net_raw` for ICMP.
+If you would rather not grant it, listen on `:5514`/`:1162` and redirect with nftables.
+
+Four things are worth knowing before you point an estate at them:
+
+- **`communities: []` is not "accept anything".** An empty allow-list refuses every v1
+  and v2c trap, because `gosnmp` does not check the community itself — if this build
+  did not, anyone who could reach port 162 could manufacture a `linkDown` for your core.
+  Refusals are counted and the rejected community is never written to the log, since a
+  log line holding a failed community holds a working one as soon as somebody mistypes
+  a character. v3 users are configured separately under `trap.v3_users` and are
+  authenticated properly. There is a `trap.accept_any_community` escape hatch for the
+  first hour against unfamiliar equipment, when you have to see what is arriving before
+  you can know what to allow; it warns on every start and marks what it admits as
+  unauthenticated, and it is not somewhere to leave a production install.
+- **One noisy sender cannot spend the estate's budget.** Each source address gets its
+  own token bucket — `ingest.per_source_rate` a second with a burst of
+  `ingest.per_source_burst` — so a switch in a reboot loop loses its own events and
+  nobody else's. What was dropped is counted per sender and shown on the page, because
+  a drop that leaves no trace is indistinguishable from silence.
+- **The timestamp a device claims is believed, within reason.** RFC 3164 carries no
+  year, so a message sent on 31 December and received on 1 January is filed a year
+  back rather than a year ahead. A claim more than 48 hours out is abandoned in favour
+  of the receipt time, but the skew is recorded and shown next to the event — a device
+  whose clock is wrong is itself a finding.
+- **Events are stored and queryable, but no rule fires on one yet.** Turning an event
+  into an alert is a judgement about what matters, and it belongs with the rule engine.
+  Until then, treat the Events page as the place you look after an alert, not the thing
+  that raises it.
+
+Retention is `retention.event_days` (180 by default) and drops whole partitions, like
+metrics. Plan disk from the volume on the page: a chatty estate at `debug` can produce
+more rows in a day than polling produces in a month, which is itself an argument for
+configuring the devices to send `informational` and above.
 
 ## Scaling out
 
@@ -110,6 +171,10 @@ The binary is stateless. Run more of it against the same database:
   in a DMZ while collectors sit inside.
 - `VANTAGE_ALERTING_ENABLED=false` keeps exactly one evaluator when you run several
   collectors.
+- The listeners are per-process, so several nodes can each hold port 514 on their own
+  address and write to the same `events` table. Per-sender rate limiting is also
+  per-process, which means a sender reaching two nodes gets two budgets — point each
+  device at one node, or put a load balancer in front that keeps a source on one node.
 
 ## Operational notes
 

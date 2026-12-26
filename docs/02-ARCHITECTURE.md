@@ -254,6 +254,135 @@ operator shown a promise the product then breaks. `MaintenanceCoverage` therefor
 the estate through the same function the engine calls, rather than translating the
 selector into SQL.
 
+## The device decides when to speak
+
+Everything in the P1 slice was pulled. The collector chose when to look, so the
+fastest it could notice anything was one poll interval, and anything that happened and
+resolved between two polls did not happen as far as the product was concerned. Syslog
+and traps are the other half, and Rule 2 — push-first, event-time ingestion — finally
+has something to describe.
+
+Inverting the direction inverts two things the pull path could take for granted.
+
+**Trust.** A poll is a conversation we started, with an address held in inventory,
+authenticated with a credential we stored. An event is an unsolicited UDP datagram
+from whoever sent it, carrying whatever source address they chose to put in it.
+Nothing in `internal/ingest` treats an event's self-description as fact: not the
+hostname it claims, not the timestamp it claims, and not its identity. The one
+identity claim that was *observed* rather than asserted is the datagram's source
+address, so that is what the sender is resolved from — against `devices.mgmt_ip`
+first, then against `interface_addresses`. The second lookup is not thoroughness:
+`logging source-interface Loopback0` is standard practice on a core router, and
+matching only the management address would leave every event from a correctly
+configured core unattributed.
+
+The trap listener's authorisation is worth stating plainly, because the library does
+not do it. `gosnmp`'s `TrapListener` unmarshals a datagram and calls the handler
+whatever community arrived — reasonable of it, since v1 and v2c have no
+authentication worth the name. But it means that if `internal/trapd` does not check,
+nothing does, and the listener becomes an open writer into the event store: anyone
+able to reach port 162 could manufacture a `linkDown` for the core from a spoofed
+address and the product would file it as fact. So the community is checked against an
+explicit allow-list, an empty list refuses every v1 and v2c notification, and the
+failed community is counted but never logged — a log line containing a rejected
+community contains a working one as soon as somebody fat-fingers a character.
+
+**Time.** A polled sample is stamped by the collector, so its clock is our clock. An
+event carries the sender's idea of the time, and network equipment is famous for not
+having one. RFC 3164 does not even carry a year or a timezone to be wrong about. So
+an event has two timestamps and the difference between them is kept as a column:
+
+- `time` is the sender's claim, after repair. It is the partition key and the axis a
+  human reasons in, and it is the axis a correlation against a metric sample has to
+  share, since the sample is stamped with when the value was true.
+- `received_at` is when this collector had the bytes. When the two disagree, this is
+  the one to trust.
+- `clock_skew_sec` is the difference. Seconds of it are normal; hours of it are an
+  operational finding, because it means NTP is broken on that device and every
+  correlation involving its events is working from a lie.
+
+`model.EventClock` does the repair, and its asymmetry is deliberate. An event can
+genuinely arrive late — a queued relay, a congested link — but it cannot genuinely
+happen *after* it arrives, so lateness is accepted and earliness is repaired. The
+case that forces the rule is New Year's Eve: a yearless message sent at 23:59:58 on 31
+December and received four seconds later gets the receive year filled in, which puts
+it eleven months and thirty days in the future, in a partition that does not exist,
+where no "last hour" query will ever find it. A year is rolled back only for a format
+that stated none; a sender that said 2027 said it, and silently subtracting a year
+would turn a clock fault into clean data and destroy the only evidence of it.
+
+### Both easy answers to an unknown sender are wrong
+
+An event arrives from an address no device claims. Dropping it loses exactly the
+evidence an operator needs, because the commonest cause is a device configured to log
+here before it was added to monitoring — the normal order of events at a new site.
+Creating a device for it is worse: it would let anyone who can reach an
+unauthenticated port write rows into the inventory that every other subsystem trusts,
+which is the "unguarded crown jewel" failure (`research/03-GAPS-AND-STRATEGY.md` Gap
+6).
+
+So the event is stored with no device and the address is recorded in `event_sources`
+for a human to adopt or ignore. Adopting does not retrospectively re-attribute the
+events already stored against it: those arrived before anyone knew whose they were,
+and rewriting them would make the record claim the product knew something it did not —
+the same reason an ended maintenance window cannot be edited.
+
+Ignoring a sender is filed in the audit trail as a *silencing* action, beside the
+maintenance windows, because that is what it is: it stops the product storing anything
+that address says.
+
+### A dropped datagram leaves no trace unless you leave one
+
+This is the failure mode that makes push ingestion different from everything else in
+the product. A UDP listener has no sender to return an error to. A datagram discarded
+because the kernel buffer was full, or the sender was over its rate budget, or the
+writer was behind, is indistinguishable from one that was never sent — and a
+monitoring product whose event stream silently thins out under load is worse than one
+with no event stream at all, because the quiet screen reads as a quiet network.
+
+Three things follow:
+
+- **Every refusal is counted and attributed**, to the sender in `event_sources` and to
+  the listener in `event_listener_stats`, with the reasons kept apart: rate-limited,
+  unauthorised, unparseable, dropped for a full queue. "We are not hearing from X" and
+  "we are discarding everything X sends" call for opposite actions.
+- **Flood control is per sender.** One device in a reboot loop, or one left with
+  `debugging` on, can emit tens of thousands of messages a second. A global limit
+  would let that device crowd out everybody else's events; a per-sender token bucket
+  makes it lose its own. The tracking table is capped, because the set of source
+  addresses is attacker-controlled — and when the cap is reached the limiter *accepts*
+  rather than refuses, so filling it cannot become a way to get a real device's events
+  discarded.
+- **The kernel buffer is requested loudly.** Linux silently clamps `SO_RCVBUF` to
+  `net.core.rmem_max`, so a deployment that asked for 8 MiB may have 208 KiB. The
+  listener logs what it was granted, because an operator cannot raise a limit they
+  cannot see.
+
+An unparseable datagram is not a drop either. `syslogd.Parse` returns `ErrMalformed`
+*with the payload*, and the pipeline stores it as a message with no structure: the
+commonest cause is a relay that stripped the priority header, and discarding the
+message would discard the only evidence the relay is misconfigured.
+
+### Two versions of SNMP wearing the same name
+
+A v1 trap has no `snmpTrapOID`. It carries an enterprise OID, a generic trap number, a
+specific trap number and the agent's own idea of its address. RFC 3584 §3.1 defines
+the translation into the v2c form, and doing it once at the edge is what lets
+everything downstream treat a notification as one shape. The alternative is every
+rule, query and view dealing with both — which is how products end up with a trap
+view that works for one version of the protocol.
+
+Trap severity is synthesised, because SNMP has none: a trap is a notification and the
+manager decides what it is worth, which is correct and unhelpful when an operator is
+filtering a mixed stream. `linkDown` is mapped to *error* rather than *critical* on
+purpose. A single port going down is not an emergency in any estate with more than one
+port, and this product's answer to "is this link important" is dependency analysis,
+not a severity guess made at parse time by something that has not looked at the
+topology.
+
+An OID this build has no name for keeps its numeric form. A wrong name is worse than a
+number: a number prompts a lookup, and a wrong name prompts a wrong conclusion.
+
 ## When the fault is on this side of the glass
 
 Dependency suppression answers *which device failed*. It cannot answer *did anything
@@ -462,7 +591,17 @@ barred and names its rate, that the preview's breaching count moves when the thr
 and the scope move, that five malformed drafts get the same verdict from the preview
 and the save, that a rule survives a read-modify-write round trip with its hold-down
 intact, and that 42 breaching samples in one run replay as one alert rather than
-forty-two. `scripts/verify-e2e.sh` covers the rest of the surface. See the README.
+forty-two. `scripts/verify-events.sh` covers push ingestion against live sockets,
+which is the only way to test it: that a Cisco-format message is parsed down to its
+mnemonic, that a loopback source resolves through `interface_addresses`, that a
+current RFC 5424 timestamp is believed while a yearless December one is never filed in
+the future, that a v1 generic trap and its v2c equivalent arrive as the same OID, that
+a trap with the wrong community is refused and the community itself stays out of the
+log, that a 60-datagram burst from one address is clipped to its budget while a second
+address is untouched, that an ignored sender stops being stored and keeps being
+counted, and that "error and worse" means `severity_num <= 3` rather than the
+inversion half the products with that filter get wrong. `scripts/verify-e2e.sh` covers
+the rest of the surface. See the README.
 
 ## Testing against devices, without devices
 
@@ -552,7 +691,12 @@ answer from a stale table is worse than an honest one, so staleness is on screen
 
 ## What is deliberately not here
 
-SNMP traps and syslog ingestion, gNMI streaming, configuration backup and diffing,
-intent verification, reporting and notification channels. Those are Phase 2 and
-beyond. The slice proves the architecture and the differentiator; it does not pretend
-to be the product.
+gNMI streaming, configuration backup and diffing, intent verification, reporting and
+notification channels. Those are the rest of Phase 2 and beyond.
+
+Two things on that list have since been built and have moved into the sections above:
+SNMP trap and syslog ingestion. What they do *not* yet do is raise alerts — an event
+is stored, queryable and attributed to a device, but no rule can fire on one. That is
+the next increment, and it is deliberately separate: turning an event into a page is a
+decision about what matters, and it belongs with the rule engine rather than with the
+listener that received the bytes.
