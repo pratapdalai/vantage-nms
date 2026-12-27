@@ -1063,3 +1063,59 @@ tbody tr.clickable:hover { background: var(--surface-2); }
   .legend-swatch { border: 1px solid CanvasText; }
   .event-row:focus-visible { outline: 2px solid Highlight; }
 }
+
+/* ---------------------------------------------------------------------------
+   Event rules
+   ---------------------------------------------------------------------------
+   The clearing mode is the one choice on the rule form that no other product
+   asks for, so it is the one that gets room rather than a dropdown: three
+   radios with their consequences written next to them, because "window" as a
+   word in a select box tells an operator nothing about what it will do to their
+   alert list a week from now. */
+
+.clear-modes { display: grid; gap: 7px; }
+
+.clear-mode {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: 9px 11px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.clear-mode:hover { border-color: var(--accent); }
+.clear-mode input { margin-top: 2px; flex: none; }
+.clear-mode-on { border-color: var(--accent); background: var(--accent-wash); }
+
+/* The rule table's clearing column. Colour carries the one distinction that
+   matters -- closes on evidence, closes on silence, never closes by itself --
+   and the title attribute carries the sentence, because colour alone is not an
+   explanation and is not available to everybody. */
+.tag-clear-match  { border-color: var(--good); color: var(--good-ink); }
+.tag-clear-window { border-color: var(--border-strong); }
+.tag-clear-manual { border-color: var(--warning); color: var(--warning-ink); }
+
+.tag-event { border-color: var(--accent); color: var(--accent); }
+
+/* The preview's sample events: what the draft rule is actually selecting. A
+   count alone is not evidence that a rule matches what its author thinks. */
+.sample-list { display: grid; gap: 6px; }
+
+.sample {
+  padding: 7px 9px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-3);
+}
+.sample-meta {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  font-size: 11px; color: var(--text-tertiary); margin-bottom: 3px;
+}
+.sample-text {
+  font-size: 11.5px; color: var(--text-secondary);
+  word-break: break-word; line-height: 1.45;
+}
+
+@media (forced-colors: active) {
+  .clear-mode-on { border: 2px solid Highlight; }
+  .tag-clear-match, .tag-clear-window, .tag-clear-manual, .tag-event {
+    border: 1px solid CanvasText; color: CanvasText;
+  }
+}

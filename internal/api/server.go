@@ -134,6 +134,7 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/events/histogram", s.handleEventHistogram)
 			priv.Get("/events/sources", s.handleListEventSources)
 			priv.Get("/events/health", s.handleIngestHealth)
+			priv.Get("/events/catalog", s.handleTrapCatalog)
 
 			priv.Get("/discovery/jobs", s.handleListDiscoveryJobs)
 			priv.Get("/discovery/jobs/{id}", s.handleGetDiscoveryJob)
@@ -152,6 +153,7 @@ func (s *Server) routes() chi.Router {
 				wr.Put("/topology/roots", s.handleSetRoots)
 
 				wr.Post("/alerts/{id}/ack", s.handleAckAlert)
+				wr.Post("/alerts/{id}/close", s.handleCloseAlert)
 				wr.Post("/alerts/{id}/actioned", s.handleSetActioned)
 				// A preview writes nothing, but it is sat behind the writer gate with
 				// the save it belongs to: it is a drafting tool, and it reports the

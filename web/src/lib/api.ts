@@ -192,6 +192,50 @@ export interface AlertRule {
   clear_duration_sec: number
   severity: Severity
   selector: Selector
+
+  /** Which series the rule is evaluated over. An event rule compares the same way a
+   *  metric rule does -- a number against a threshold -- but the number is how many
+   *  matching events arrived inside its window, so it lives in the same table, is
+   *  listed beside the others, and raises an ordinary alert. */
+  kind: RuleKind
+  /** The event half. `occurrences` is the same number as `threshold`, published under
+   *  the name it has in this context; every one of these fields is returned even when
+   *  empty, so reading a rule and writing it back cannot drop any of them. */
+  occurrences: number
+  window_sec: number
+  clear_mode: ClearMode | ''
+  match: EventMatch | null
+  clear_match: EventMatch | null
+  /** Server-rendered one-line description, so every client says the same thing about
+   *  the same rule. Read-only. */
+  explains: string
+}
+
+export type RuleKind = 'metric' | 'event'
+
+/** How an alert raised by an event rule is allowed to end.
+ *
+ *  Nothing arrives to say a linkDown has stopped being true -- the absence of a trap
+ *  is not a linkUp -- so the ending has to be chosen rather than assumed, and these
+ *  are the three honest choices. */
+export type ClearMode = 'window' | 'match' | 'manual'
+
+/** What an event rule matches. Fields are ANDed; values inside a field are ORed. */
+export interface EventMatch {
+  kinds?: EventKind[]
+  /** Syslog severity, matched at or WORSE than this. The scale runs backwards: 0 is
+   *  emergency and 7 is debug, so "error or worse" is 3. */
+  min_severity_num?: number
+  facilities?: number[]
+  /** Exact OIDs, or a subtree when the entry ends in ".*". */
+  trap_oids?: string[]
+  /** The syslog tag. A Cisco mnemonic such as %SYS-5-CONFIG_I is the tag, not part of
+   *  the message -- so it is matched here and never with the pattern. */
+  app_names?: string[]
+  /** A PostgreSQL regular expression over the message. Its first capture group, if it
+   *  has one, becomes the grouping key -- which is how one alert per port is possible
+   *  from a log format the product has never seen. */
+  pattern?: string
 }
 
 /** What a rule may be written against. Served by the API rather than hard-coded here,
@@ -279,6 +323,39 @@ export interface RulePreview {
   warnings: RuleWarning[]
   overlaps: RuleOverlap[]
   metric: MetricInfo
+  /** Present instead of a backtest for an event rule. The questions are different
+   *  enough that sharing one shape would leave half its fields always zero with
+   *  nothing saying which half. */
+  event_impact?: EventRuleImpact
+}
+
+export interface EventRuleImpact {
+  matched_events: number
+  matched_devices: number
+  /** How many alert identities those events fall into: devices, or interfaces. */
+  groups: number
+  /** Episodes, not events. A port that flapped for an hour is one alert, not sixty. */
+  would_fire: number
+  window: string
+  /** True when nothing at all was received, which is a different problem from a rule
+   *  that matches nothing and looks identical in every number above. */
+  no_events_at_all: boolean
+  /** Matching events from an address no device claims. They cannot raise an alert. */
+  unattributed_matches: number
+  samples: EventRuleSample[]
+}
+
+export interface TrapInfo {
+  oid: string
+  name: string
+  help?: string
+}
+
+export interface EventRuleSample {
+  time: string
+  hostname: string
+  key?: string
+  text: string
 }
 
 export interface Selector {
@@ -857,6 +934,10 @@ export const api = {
     return get<{ alerts: Alert[]; total: number }>(`/alerts${qs ? `?${qs}` : ''}`)
   },
   ackAlert: (id: number) => post<{ status: string }>(`/alerts/${id}/ack`),
+  /** Resolve an alert because an operator says it is over. Distinct from
+   *  acknowledging, which says somebody has seen one that is still true. Needed for
+   *  event rules that clear manually: nothing will ever arrive to close those. */
+  closeAlert: (id: number) => post<{ closed: number }>(`/alerts/${id}/close`),
   setActioned: (id: number, actioned: boolean) =>
     post<{ actioned: boolean }>(`/alerts/${id}/actioned`, { actioned }),
   noiseStats: (window = '24h') => get<NoiseStats>(`/alerts/noise-stats?window=${window}`),
@@ -884,6 +965,15 @@ export const api = {
   rules: () => get<{ rules: AlertRule[] }>('/alert-rules'),
   metricCatalog: () =>
     get<{ metrics: MetricInfo[]; seen_window: string }>('/metrics/catalog'),
+  /** The notifications this build can name, plus the syslog vocabularies. Served so
+   *  the editor offers "linkDown" rather than asking for an OID from memory. */
+  eventCatalog: () =>
+    get<{
+      traps: TrapInfo[]
+      severities: { num: number; name: string }[]
+      facilities: { num: number; name: string }[]
+      severity_note: string
+    }>('/events/catalog'),
   previewRule: (draft: Record<string, unknown>, backtest?: string) =>
     post<RulePreview>(
       backtest ? `/alert-rules/preview?backtest=${encodeURIComponent(backtest)}`

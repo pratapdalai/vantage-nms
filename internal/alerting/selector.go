@@ -16,3 +16,9 @@ func matchesDevice(sel model.Selector, dev model.Device) bool {
 func matchesInterface(sel model.Selector, iface model.Interface) bool {
 	return sel.MatchesInterface(iface)
 }
+
+// matchesPushedInterface is the event path's equivalent of matchesInterface. The
+// reason the two differ is documented on the model method.
+func matchesPushedInterface(sel model.Selector, iface model.Interface) bool {
+	return sel.MatchesPushedInterface(iface)
+}

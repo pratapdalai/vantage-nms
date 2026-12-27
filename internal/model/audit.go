@@ -17,6 +17,7 @@ const (
 	AuditLogin          = "auth.login"
 	AuditLoginFailed    = "auth.login.failed"
 	AuditAlertAck       = "alert.ack"
+	AuditAlertClose     = "alert.close"
 	AuditRuleSave       = "alert_rule.save"
 	AuditRuleDelete     = "alert_rule.delete"
 	AuditMaintCreate    = "maintenance.create"
@@ -81,7 +82,13 @@ var auditActions = map[string]AuditActionInfo{
 	AuditLogin:       {AuditLogin, "Signed in", AuditCatAccess, true, false},
 	AuditLoginFailed: {AuditLoginFailed, "Sign-in failed", AuditCatAccess, true, false},
 
-	AuditAlertAck:   {AuditAlertAck, "Acknowledged an alert", AuditCatAlerting, false, false},
+	AuditAlertAck: {AuditAlertAck, "Acknowledged an alert", AuditCatAlerting, false, false},
+	// Closing is marked as silencing and acknowledging is not, and the difference is
+	// the point of having both. An acknowledged alert is still open and still counted;
+	// a closed one is gone from the list on one person's say-so. Event rules that
+	// clear manually exist precisely because nothing will arrive to contradict that
+	// person, so the only record that the condition was ever declared over is this row.
+	AuditAlertClose: {AuditAlertClose, "Closed an alert by hand", AuditCatAlerting, false, true},
 	AuditRuleSave:   {AuditRuleSave, "Saved an alert rule", AuditCatAlerting, false, false},
 	AuditRuleDelete: {AuditRuleDelete, "Deleted an alert rule", AuditCatAlerting, false, true},
 

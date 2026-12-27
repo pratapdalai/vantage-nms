@@ -12,18 +12,18 @@ never `down`, because what was lost was the view and not the device.
 ## Status
 
 **Phase 1 vertical slice — complete and building. Phase 2 in progress: syslog and SNMP
-trap ingestion is built and verified.**
+trap ingestion is built and verified, and an event can now raise an alert.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~20,900 lines across 65 files |
-| Schema | PostgreSQL, 11 migrations |
+| Backend | Go, ~22,900 lines across 67 files |
+| Schema | PostgreSQL, 12 migrations |
 | Device support | 7 declarative YAML drivers |
 | Frontend | React + TypeScript, 16 pages |
-| Tests | 25 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 478 checks across seven harnesses — 38 API, 85 rule editor, 84 push ingestion, 65 audit trail, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents |
+| Tests | 27 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 595 checks across eight harnesses — 38 API, 85 rule editor, 116 event rules, 84 push ingestion, 66 audit trail, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -48,7 +48,7 @@ Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
 
 ## Verification
 
-Seven harnesses, all against a real database — none of them mocks anything, and the
+Eight harnesses, all against a real database — none of them mocks anything, and the
 third does not mock the devices either:
 
 ```bash
@@ -57,10 +57,11 @@ export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmo
 scripts/verify-e2e.sh          # 38 checks: schema, auth, every endpoint, the UI bundle
 PSQL=psql scripts/verify-suppression.sh   # 72 checks: the suppression claims themselves
 PSQL=psql scripts/verify-devices.sh       # 57 checks: the pipeline against live SNMP agents
-PSQL=psql scripts/verify-audit.sh         # 65 checks: the trail, and who may read it
+PSQL=psql scripts/verify-audit.sh         # 66 checks: the trail, and who may read it
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
 PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
+PSQL=psql scripts/verify-event-rules.sh   # 116 checks: firing, grouping and clearing on events
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -195,6 +196,48 @@ been, and the UI would have shown that for every unattributed sender. The querie
 use `host()`, and a parse failure returns an error instead of the zero address, because
 a zero `netip.Addr` renders as text that looks like device data rather than like a bug.
 
+`verify-event-rules.sh` proves that an event can raise an alert, which is a harder
+claim than it sounds, because an event is not a measurement. A metric rule compares the
+latest sample against a number; an event has no current value to compare, so an event
+rule counts matching events inside a window and the count *is* the value. That is why
+both kinds live in one `alert_rules` table under a `kind` discriminator: an event rule's
+threshold really is its occurrence count and its comparison really is `>=`, so nothing is
+being abused, and in exchange there is one alert state machine, one suppression path,
+one notion of enabled, and one page to edit either kind. The harness asserts the count
+is the point — two flaps raise nothing, the third raises one alert, and fifteen more
+transitions are still that one alert — and that the window is counted in *event* time
+rather than in collector cycles, so a slow or restarted collector cannot change the
+verdict.
+
+The three harder questions each get a section. **An event never says it is over**: the
+absence of a `linkDown` is not a `linkUp`, so a rule declares how it clears, and the
+harness checks all three answers — `match` closes on a paired clearing event, which is
+the only mode that closes on evidence; `window` closes when the matching events stop
+arriving, and the UI says in those words that this is the noise stopping and not the
+fault being fixed; `manual` closes only when a person closes it, and that close is
+written to the audit trail as `alert.close`. **An event's identity may not exist**: a
+`linkDown` names an `ifIndex`, and the port may not be in inventory, so the harness
+sends a trap for an interface the build has never seen and requires the alert to be
+raised against the device with the key recorded — never dropped, and never attached to
+the nearest interface that happens to be there. It also covers the quieter version of
+the same bug: an interface that *is* in inventory but has not been polled yet carries
+`admin_status = 'unknown'`, and the metric-path selector requires `up`, so those ports
+were being treated worse than ports the product had never heard of. **An unattributed
+event cannot page anyone**: events from an address no device claims are stored and
+listed, but a rule may not fire on them, because otherwise anybody who can reach an
+unauthenticated UDP port could manufacture an alert against whatever they liked. The
+harness also checks the preview *says* so, since a rule whose matches can never name a
+device looks identical to a rule that simply has not fired yet.
+
+Two shipped defects came out of writing it. A starter rule for Cisco configuration
+changes matched `%SYS-5-CONFIG_I` in the message body, where it never appears — the
+mnemonic is the syslog *tag* — so the rule could never have fired on a single device;
+it is now split per platform, and the editor warns when a draft pattern looks like a
+mnemonic. And trap varbinds were effectively unwritable-against: a `linkDown` carries
+`1.3.6.1.2.1.2.2.1.1.7`, where the trailing `7` is both the instance and the value, so
+the listener now also records the well-known columns under readable names and a rule can
+group on `if_index` without anybody parsing an OID by hand.
+
 The rules harness pins a defect of its own. The API used to serialise a rule's hold-down
 as Go nanoseconds under `for_duration` while reading `for_duration_sec` on the way back
 in, so the UI — which reads a rule, changes one field and writes the whole thing back —
@@ -245,7 +288,7 @@ internal/drivers/      declarative platform definitions and the scoring engine
 internal/discovery/    seed expansion, breadth-first neighbour walk
 internal/topology/     link resolution and the dependency tree
 internal/poller/       scheduling, counter rates, status determination
-internal/alerting/     the state machine and dependency suppression
+internal/alerting/     the state machine, event rules and dependency suppression
 internal/pathtrace/    forwarding path from collected routing state
 internal/syslogd/      syslog listeners and the RFC 3164/5424/Cisco parser
 internal/trapd/        SNMP trap and inform receiver, v1 to v2c translation
@@ -259,17 +302,19 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Let a rule fire on an event. Events are received, attributed and queryable, but
-   nothing pages on one yet — turning an event into an alert is a decision about what
-   matters, and it belongs with the rule engine rather than the listener.
-2. Re-quote competitor pricing before committing to the pricing wedge.
-3. The rest of Phase 2: configuration backup and diff, notification channels,
-   reporting.
+1. Configuration backup and diff. The product can see a `%SYS-5-CONFIG_I` and tell you
+   somebody wrote the configuration; it cannot yet tell you *what they wrote*, which is
+   the question that follows.
+2. Notification channels, so an alert that is worth sending has somewhere to go other
+   than the incident list.
+3. Reporting: availability and capacity over a period, exportable.
+4. Re-quote competitor pricing before committing to the pricing wedge.
 
 Done since the first draft of this list: SNMP collection, driver identification and
 neighbour discovery are now proven against live agents rather than by unit test alone
 (`verify-devices.sh`, 57 checks); syslog and SNMP trap ingestion are built and proven
-against live sockets (`verify-events.sh`, 84 checks); and the module path is settled
+against live sockets (`verify-events.sh`, 84 checks); an event can now raise, group and
+clear an alert (`verify-event-rules.sh`, 116 checks); and the module path is settled
 at `github.com/pratapdalai/vantage-nms`.
 
 ## Licence

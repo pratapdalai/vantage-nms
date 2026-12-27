@@ -2,7 +2,9 @@ package api
 
 import (
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/model"
@@ -86,6 +88,11 @@ type rulePreviewResponse struct {
 	Warnings []ruleWarning       `json:"warnings"`
 	Overlaps []overlapView       `json:"overlaps"`
 	Metric   model.MetricInfo    `json:"metric"`
+
+	// EventImpact replaces Impact for an event rule: the questions are different
+	// enough that reusing one shape would mean half its fields were always zero and
+	// the reader could not tell which half.
+	EventImpact *store.EventRuleImpact `json:"event_impact,omitempty"`
 }
 
 type overlapView struct {
@@ -104,6 +111,11 @@ func (s *Server) handlePreviewRule(w http.ResponseWriter, r *http.Request) {
 	rule, err := req.toRule(tenantOf(r))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if rule.Kind == model.RuleEvent {
+		s.previewEventRule(w, r, rule)
 		return
 	}
 
@@ -156,6 +168,182 @@ func (s *Server) handlePreviewRule(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, resp)
 }
+
+// previewEventRule replays a draft event rule over recent history.
+//
+// The backtest is not optional here, the way it is for a metric rule. A threshold rule
+// can be judged from the current state of the estate -- how many devices are past it
+// right now -- but an event rule has no current state: a window with nothing in it
+// looks exactly like a rule that matches nothing, and both look exactly like a product
+// no device has been pointed at. The only way to tell those apart is to look at what
+// arrived, so the preview always does.
+func (s *Server) previewEventRule(w http.ResponseWriter, r *http.Request, rule model.AlertRule) {
+	window := queryDuration(r, "backtest", 24*time.Hour)
+	if window > 30*24*time.Hour {
+		window = 30 * 24 * time.Hour
+	}
+	if window < time.Hour {
+		window = time.Hour
+	}
+
+	// Asked of the engine that will run it, not of Go's. A pattern that compiles in
+	// one and not the other would otherwise be saved, enabled, and silently
+	// unevaluable -- failing once per cycle in a log line nobody reads.
+	if rule.Event != nil {
+		if err := s.d.Store.ValidateEventPattern(r.Context(), rule.Event.Match.Pattern); err != nil {
+			writeJSON(w, http.StatusOK, rulePreviewResponse{
+				Warnings: []ruleWarning{{Level: "blocker", Field: "pattern", Text: err.Error()}},
+				Overlaps: []overlapView{},
+			})
+			return
+		}
+	}
+
+	impact, err := s.d.Store.PreviewEventRule(r.Context(), tenantOf(r), rule, window, 8)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	// Scope impact comes from the same code the metric preview uses, so "this selector
+	// matches eleven devices" means the same thing on both forms.
+	scope, err := s.d.Store.PreviewRule(r.Context(), tenantOf(r), rule, 15*time.Minute, 20)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, rulePreviewResponse{
+		Impact:      scope,
+		EventImpact: &impact,
+		Overlaps:    []overlapView{},
+		Warnings:    eventRuleWarnings(rule, impact, scope, s.d.Ingest != nil),
+	})
+}
+
+// eventRuleWarnings is the editor's judgement about a draft event rule.
+//
+// Every sentence here answers a question an operator would otherwise find out the
+// answer to by being paged, or by not being paged.
+func eventRuleWarnings(rule model.AlertRule, imp store.EventRuleImpact, scope store.RuleImpact, listening bool) []ruleWarning {
+	var out []ruleWarning
+	warn := func(level, field, text string) {
+		out = append(out, ruleWarning{Level: level, Field: field, Text: text})
+	}
+
+	// The one that outranks the rest: a rule over an event stream nobody is feeding.
+	if !listening {
+		warn("blocker", "match",
+			"No listener is running, so this product receives no events and this rule "+
+				"can never fire. Enable syslog or trap reception first.")
+	}
+
+	switch {
+	case imp.NoEventsAtAll:
+		warn("warning", "match",
+			"No events at all were received in the last "+imp.Window+
+				", so there is nothing to judge this rule against yet.")
+	case imp.MatchedEvents == 0:
+		warn("warning", "match",
+			"This match selected none of the events received in the last "+imp.Window+
+				". A rule that matches nothing looks exactly like a healthy network.")
+	}
+
+	// Matching plenty and firing never is the failure this catches: the events are
+	// arriving from an address no device in inventory claims.
+	if imp.MatchedEvents > 0 && imp.UnattributedMatches == imp.MatchedEvents {
+		warn("blocker", "match",
+			count(imp.MatchedEvents, "matching event", "matching events")+" arrived, but "+
+				"every one came from an address no device claims. An event that cannot "+
+				"name a device cannot raise an alert — adopt the sender on the Events "+
+				"page first.")
+	} else if imp.UnattributedMatches > 0 {
+		warn("warning", "match",
+			count(imp.UnattributedMatches, "matching event", "matching events")+
+				" came from an address no device claims and could not have raised an "+
+				"alert. The rest could.")
+	}
+
+	if imp.WouldFire > 0 {
+		noun := "alert"
+		if imp.WouldFire != 1 {
+			noun = "alerts"
+		}
+		level := "info"
+		if imp.WouldFire > 20 {
+			level = "warning"
+		}
+		warn(level, "occurrences",
+			"Over the last "+imp.Window+" this rule would have opened "+
+				strconv.Itoa(imp.WouldFire)+" "+noun+", across "+
+				count(imp.Groups, "target", "targets")+".")
+	}
+
+	// A single occurrence over a long window is the shape that surprises people: it
+	// fires on the first event and then holds the alert open for the whole window.
+	if rule.Occurrences() == 1 && rule.Event != nil && rule.Event.Clear == model.ClearWindow &&
+		rule.Event.Window > time.Hour {
+		warn("warning", "window",
+			"One occurrence with a "+model.CompactDuration(rule.Event.Window)+
+				" window means the alert stays open for "+
+				model.CompactDuration(rule.Event.Window)+" after a single event, then "+
+				"closes itself. If the condition needs a person to close it, use "+
+				"manual clearing and say so.")
+	}
+
+	if rule.Event != nil && rule.Event.Clear == model.ClearWindow {
+		warn("info", "clear_mode",
+			"This alert closes when the matching events stop arriving. That is the "+
+				"noise stopping, not the fault being fixed — the alert list will say so.")
+	}
+	if rule.Event != nil && rule.Event.Clear == model.ClearManual {
+		warn("warning", "clear_mode",
+			"Nothing will close this alert but a person. That is right for something "+
+				"irreversible, and it fills the alert list if it is not.")
+	}
+
+	// Interface grouping with nothing to group on. This is the one mistake that
+	// produces a rule which fires, looks correct, and merges every port on a device
+	// into one alert.
+	if rule.GroupsByInterface() && rule.Event != nil {
+		trapOnly := len(rule.Event.Match.TrapOIDs) > 0
+		hasCapture := strings.Contains(rule.Event.Match.Pattern, "(")
+		if !trapOnly && !hasCapture {
+			warn("warning", "target_kind",
+				"Per-interface grouping needs the event to say which interface. A trap "+
+					"carries its ifIndex; a log line does not, so put a capture group "+
+					"round the port name in the pattern — otherwise every port on a "+
+					"device becomes one alert.")
+		}
+	}
+
+	// The mistake this product shipped in its own starter rules, so the editor now
+	// names it. A Cisco mnemonic is the syslog tag: the parser puts %SYS-5-CONFIG_I in
+	// app_name and the message begins after it. A pattern written over the message
+	// therefore cannot see the mnemonic, and the rule looks perfectly reasonable while
+	// being unable to fire on any IOS device in existence.
+	if rule.Event != nil && ciscoMnemonic.MatchString(rule.Event.Match.Pattern) {
+		warn("warning", "pattern",
+			"That looks like a Cisco mnemonic, and the mnemonic is the syslog tag "+
+				"rather than part of the message — the message text begins after it. "+
+				"Match it with the tag field instead, which is an exact comparison "+
+				"rather than a regular expression over every event in the window.")
+	}
+
+	if scope.Matched == 0 {
+		warn("warning", "selector",
+			"This scope matches no device right now, so the rule will never fire.")
+	} else if scope.MatchesEverything && rule.Severity == model.SevCritical {
+		warn("warning", "selector",
+			"A critical rule over the whole estate. Critical should mean somebody gets "+
+				"out of bed; check the scope is really that wide.")
+	}
+
+	return out
+}
+
+// ciscoMnemonic recognises the %FACILITY-SEVERITY-MNEMONIC form.
+var ciscoMnemonic = regexp.MustCompile(`%[A-Z][A-Z0-9_]*-[0-7]-[A-Z][A-Z0-9_]*`)
 
 // ruleWarnings is the editor's judgement, in one place so the same reasoning backs
 // the preview panel and anything else that later wants it.

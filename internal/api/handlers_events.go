@@ -346,6 +346,37 @@ func (s *Server) handleDecideEventSource(w http.ResponseWriter, r *http.Request)
 // An operator asking "are we receiving syslog" needs to be able to distinguish three
 // states that all look like an empty event list -- nothing is being sent, the
 // listener is not running, and everything being sent is refused.
+// handleTrapCatalog publishes the notifications this build can name, so the rule
+// editor can offer "linkDown" instead of asking for an OID from memory.
+//
+// The syslog facility and severity vocabularies ride along, for the same reason: the
+// syslog severity scale runs backwards, and an editor that shows a bare number invites
+// somebody to type 3 meaning "third worst" when 3 means error.
+func (s *Server) handleTrapCatalog(w http.ResponseWriter, r *http.Request) {
+	sevs := make([]map[string]any, 0, 8)
+	for n := 0; n <= 7; n++ {
+		sevs = append(sevs, map[string]any{
+			"num": n, "name": model.SyslogSeverityName(n),
+		})
+	}
+	facs := make([]map[string]any, 0, 24)
+	for n := 0; n <= 23; n++ {
+		facs = append(facs, map[string]any{
+			"num": n, "name": model.SyslogFacilityName(n),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"traps":      model.TrapCatalog(),
+		"severities": sevs,
+		"facilities": facs,
+		// Said here so no client has to rediscover it. The scale is inverted, which is
+		// the single most common way an event rule ends up meaning the opposite of
+		// what was intended.
+		"severity_note": "The syslog scale runs backwards: 0 is emergency and 7 is debug. " +
+			"A rule matches at or WORSE than the severity chosen.",
+	})
+}
+
 func (s *Server) handleIngestHealth(w http.ResponseWriter, r *http.Request) {
 	stats, err := s.d.Store.ListenerHealth(r.Context(), tenantOf(r))
 	if err != nil {

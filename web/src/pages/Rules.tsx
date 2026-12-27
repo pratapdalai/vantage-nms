@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
-  type AlertRule, type Comparison, type Device, type MetricInfo,
-  type RulePreview, type RuleQuality, type RuleWarning, type Selector, type Severity,
+  type AlertRule, type ClearMode, type Comparison, type Device, type EventKind,
+  type EventMatch, type MetricInfo, type RuleKind, type RulePreview, type RuleQuality,
+  type RuleWarning, type Selector, type Severity, type TrapInfo,
 } from '../lib/api'
 import { Banner, Card, Empty, Field, Spinner, Stat } from '../components/Primitives'
 import { SeverityBadge } from '../components/Status'
@@ -23,11 +24,40 @@ const COMPARISONS: { value: Comparison; label: string }[] = [
  *  still there for anything else; these are the answers that are usually right. */
 const HOLD_PRESETS = [0, 60, 180, 300, 600, 900, 1800]
 
+/** Counting windows for an event rule. The floor is a minute, because a window shorter
+ *  than one alerting cycle can hold events the next cycle has already dropped out of
+ *  it, so the rule fires or not on scheduling jitter. */
+const WINDOW_PRESETS = [60, 300, 600, 1800, 3600, 21600, 86400]
+
+const CLEAR_MODES: { value: ClearMode; label: string; help: string }[] = [
+  {
+    value: 'window',
+    label: 'when the events stop',
+    help: 'Closes once the window no longer holds enough matching events. That is the '
+      + 'noise stopping, not the fault being fixed — and the alert will say so.',
+  },
+  {
+    value: 'match',
+    label: 'when a clearing event arrives',
+    help: 'linkUp after linkDown, an adjacency coming back. The only mode that closes '
+      + 'on evidence rather than on silence, and the right one wherever the equipment '
+      + 'sends the paired event.',
+  },
+  {
+    value: 'manual',
+    label: 'only when a person closes it',
+    help: 'For something irreversible: a configuration was written, a device rebooted. '
+      + 'Nothing will ever arrive to say that is no longer the case, so an automatic '
+      + 'expiry would quietly close a record nobody had looked at.',
+  },
+]
+
 interface Draft {
   id?: number
   name: string
   description: string
   enabled: boolean
+  kind: RuleKind
   target_kind: 'device' | 'interface'
   metric: string
   comparison: Comparison
@@ -39,14 +69,25 @@ interface Draft {
   platforms: string[]
   deviceIDs: number[]
   physical_only: boolean
+
+  // The event half. Held alongside the metric half rather than in a separate draft
+  // type, so switching kind mid-edit keeps the name, description, scope and severity —
+  // which is what somebody who picked the wrong kind first actually wants.
+  occurrences: number
+  window_sec: number
+  clear_mode: ClearMode
+  match: EventMatch
+  clear_match: EventMatch
 }
 
 function emptyDraft(): Draft {
   return {
-    name: '', description: '', enabled: true, target_kind: 'device',
+    name: '', description: '', enabled: true, kind: 'metric', target_kind: 'device',
     metric: '', comparison: 'gt', threshold: 90,
     for_duration_sec: 300, clear_duration_sec: 300, severity: 'warning',
     roles: [], platforms: [], deviceIDs: [], physical_only: true,
+    occurrences: 1, window_sec: 600, clear_mode: 'window',
+    match: {}, clear_match: {},
   }
 }
 
@@ -68,6 +109,12 @@ function toDraft(r: AlertRule): Draft {
     platforms: sel.platforms ?? [],
     deviceIDs: sel.device_ids ?? [],
     physical_only: sel.physical_only === true,
+    kind: r.kind ?? 'metric',
+    occurrences: r.occurrences || 1,
+    window_sec: r.window_sec || 600,
+    clear_mode: (r.clear_mode || 'window') as ClearMode,
+    match: r.match ?? {},
+    clear_match: r.clear_match ?? {},
   }
 }
 
@@ -80,21 +127,68 @@ function selectorOf(d: Draft): Selector {
   return sel
 }
 
+/** Strips a match of the fields the operator left empty.
+ *
+ *  Sending `{"trap_oids": []}` and sending nothing mean the same thing to the server,
+ *  but an empty array in a stored rule reads as a deliberate choice to somebody
+ *  looking at the row later. */
+function cleanMatch(m: EventMatch): EventMatch {
+  const out: EventMatch = {}
+  if (m.kinds?.length) out.kinds = m.kinds
+  if (m.min_severity_num !== undefined && m.min_severity_num !== null) {
+    out.min_severity_num = m.min_severity_num
+  }
+  if (m.facilities?.length) out.facilities = m.facilities
+  if (m.trap_oids?.length) out.trap_oids = m.trap_oids
+  if (m.app_names?.length) out.app_names = m.app_names
+  if (m.pattern?.trim()) out.pattern = m.pattern.trim()
+  return out
+}
+
+/** True when a match says anything beyond which transport delivered the event.
+ *
+ *  "Every trap" is not a rule: it fires on the first one that arrives and never stops.
+ *  The server refuses it, and the editor should not let somebody get as far as pressing
+ *  Save to find that out. */
+function isNarrowed(m: EventMatch): boolean {
+  const c = cleanMatch(m)
+  return c.min_severity_num !== undefined || !!c.facilities?.length
+    || !!c.trap_oids?.length || !!c.app_names?.length || !!c.pattern
+}
+
 /** The wire form, used for both the save and the preview. One function so the thing
  *  previewed is byte-for-byte the thing saved. */
 function wireOf(d: Draft): Record<string, unknown> {
-  return {
+  const common = {
     name: d.name,
     description: d.description,
     enabled: d.enabled,
+    kind: d.kind,
     target_kind: d.target_kind,
+    severity: d.severity,
+    selector: selectorOf(d),
+  }
+  if (d.kind === 'event') {
+    // metric, comparison, threshold and the two durations are deliberately absent.
+    // The server sets the first three and refuses the last two, because
+    // occurrences-within-a-window already is a hold-down and two on one rule is a rule
+    // whose timing nobody can predict.
+    return {
+      ...common,
+      occurrences: Number(d.occurrences),
+      window_sec: Number(d.window_sec),
+      clear_mode: d.clear_mode,
+      match: cleanMatch(d.match),
+      clear_match: d.clear_mode === 'match' ? cleanMatch(d.clear_match) : {},
+    }
+  }
+  return {
+    ...common,
     metric: d.metric,
     comparison: d.comparison,
     threshold: Number(d.threshold),
     for_duration_sec: Number(d.for_duration_sec),
     clear_duration_sec: Number(d.clear_duration_sec),
-    severity: d.severity,
-    selector: selectorOf(d),
   }
 }
 
@@ -122,6 +216,9 @@ export function RulesPage() {
   const [notice, setNotice] = useState('')
   const [draft, setDraft] = useState<Draft | null>(null)
   const [saving, setSaving] = useState(false)
+  const [traps, setTraps] = useState<TrapInfo[]>([])
+  const [facilities, setFacilities] = useState<{ num: number; name: string }[]>([])
+  const [severities, setSeverities] = useState<{ num: number; name: string }[]>([])
 
   const load = () => {
     api.rules()
@@ -139,6 +236,13 @@ export function RulesPage() {
       .then((r) => setCatalog(r.metrics ?? []))
       .catch((e) => setError(e.message))
     api.devices({ limit: 1000 }).then((r) => setDevices(r.devices ?? [])).catch(() => {})
+    api.eventCatalog()
+      .then((r) => {
+        setTraps(r.traps ?? [])
+        setFacilities(r.facilities ?? [])
+        setSeverities(r.severities ?? [])
+      })
+      .catch(() => {})
   }, [])
 
   const roles = useMemo(
@@ -155,6 +259,39 @@ export function RulesPage() {
       ?? metricsFor('device').find((m) => m.thresholdable)
     if (first) applyMetric(d, first)
     setDraft(d)
+  }
+
+  const beginNewEvent = () => {
+    const d = emptyDraft()
+    d.kind = 'event'
+    // Seeded with linkDown rather than left blank: an empty match is refused, and the
+    // first thing almost everybody writes an event rule for is a port going down.
+    const linkDown = traps.find((t) => t.name === 'linkDown')
+    d.match = { kinds: ['trap'], trap_oids: linkDown ? [linkDown.oid] : [] }
+    d.target_kind = 'interface'
+    d.occurrences = 3
+    d.window_sec = 600
+    d.severity = 'major'
+    setDraft(d)
+  }
+
+  /** Switching kind keeps everything the two have in common. Somebody who picked the
+   *  wrong kind first has already typed a name, a description and a scope, and
+   *  throwing those away to punish the mistake is how a form gets abandoned. */
+  const chooseRuleKind = (kind: RuleKind) => {
+    if (!draft || draft.kind === kind) return
+    const next: Draft = { ...draft, kind }
+    if (kind === 'event') {
+      if (!isNarrowed(next.match)) {
+        const linkDown = traps.find((t) => t.name === 'linkDown')
+        next.match = { kinds: ['trap'], trap_oids: linkDown ? [linkDown.oid] : [] }
+      }
+    } else if (!next.metric) {
+      const first = metricsFor(next.target_kind).find((m) => m.thresholdable && m.seen)
+        ?? metricsFor(next.target_kind).find((m) => m.thresholdable)
+      if (first) applyMetric(next, first)
+    }
+    setDraft(next)
   }
 
   /** Choosing a metric reseeds the comparison and the threshold, because the
@@ -177,9 +314,11 @@ export function RulesPage() {
   const chooseKind = (kind: 'device' | 'interface') => {
     if (!draft) return
     const next = { ...draft, target_kind: kind }
-    const first = metricsFor(kind).find((m) => m.thresholdable && m.seen)
-      ?? metricsFor(kind).find((m) => m.thresholdable)
-    if (first) applyMetric(next, first)
+    if (next.kind === 'metric') {
+      const first = metricsFor(kind).find((m) => m.thresholdable && m.seen)
+        ?? metricsFor(kind).find((m) => m.thresholdable)
+      if (first) applyMetric(next, first)
+    }
     setDraft(next)
   }
 
@@ -233,13 +372,19 @@ export function RulesPage() {
         <div>
           <h1>Alert rules</h1>
           <div style={{ color: 'var(--text-secondary)', fontSize: 13, marginTop: 3 }}>
-            Every rule has a hold-down and a clear delay, because a threshold with neither
-            is a flap generator. Ten starter rules ship enabled.
+            Two kinds, one list. A <strong>threshold</strong> rule compares the latest
+            sample against a number. An <strong>event</strong> rule counts what a device
+            pushed — syslog and traps — inside a window. Both raise the same alerts and
+            obey the same suppression; what differs is that an event never says it is
+            over, so an event rule has to be told how it is allowed to end.
           </div>
         </div>
         <div className="spacer" />
         {!draft && (
-          <button className="btn btn-primary" onClick={beginNew}>New rule</button>
+          <div className="row" style={{ gap: 8 }}>
+            <button className="btn" onClick={beginNewEvent}>New event rule</button>
+            <button className="btn btn-primary" onClick={beginNew}>New threshold rule</button>
+          </div>
         )}
       </div>
 
@@ -254,6 +399,10 @@ export function RulesPage() {
           metricsFor={metricsFor}
           chooseMetric={chooseMetric}
           chooseKind={chooseKind}
+          chooseRuleKind={chooseRuleKind}
+          traps={traps}
+          facilities={facilities}
+          severities={severities}
           roles={roles}
           platforms={platforms}
           devices={devices}
@@ -329,8 +478,8 @@ export function RulesPage() {
                 <th>Rule</th>
                 <th>Severity</th>
                 <th>Condition</th>
-                <th className="num">Hold</th>
-                <th className="num">Clear</th>
+                <th className="num">Hold / window</th>
+                <th>Clears</th>
                 <th>Scope</th>
                 <th />
               </tr>
@@ -352,33 +501,54 @@ export function RulesPage() {
                     </td>
                     <td><SeverityBadge severity={r.severity} /></td>
                     <td style={{ fontSize: 12.5 }}>
-                      <div>
-                        {info?.label ?? <span className="mono">{r.metric}</span>} {cmp}{' '}
-                        <strong>{formatMetric(r.metric, r.threshold)}</strong>
-                      </div>
-                      {info && !info.seen && (
-                        <div style={{ fontSize: 11, color: 'var(--warning-ink)' }}>
-                          nothing has reported this metric lately
-                        </div>
-                      )}
-                      {info?.kind === 'counter' && (
-                        <div style={{ fontSize: 11, color: 'var(--critical-ink)' }}>
-                          lifetime counter — cannot clear once it fires
-                        </div>
+                      {r.kind === 'event' ? (
+                        <>
+                          <div>{r.explains}</div>
+                          {r.match?.min_severity_num !== undefined && (
+                            <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                              syslog severity {r.match.min_severity_num} or worse
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <div>
+                            {info?.label ?? <span className="mono">{r.metric}</span>} {cmp}{' '}
+                            <strong>{formatMetric(r.metric, r.threshold)}</strong>
+                          </div>
+                          {info && !info.seen && (
+                            <div style={{ fontSize: 11, color: 'var(--warning-ink)' }}>
+                              nothing has reported this metric lately
+                            </div>
+                          )}
+                          {info?.kind === 'counter' && (
+                            <div style={{ fontSize: 11, color: 'var(--critical-ink)' }}>
+                              lifetime counter — cannot clear once it fires
+                            </div>
+                          )}
+                        </>
                       )}
                     </td>
                     <td className="num">
-                      {r.for_duration_sec === 0
-                        ? <span style={{ color: 'var(--warning-ink)' }} title="One bad sample pages someone.">none</span>
-                        : formatDuration(r.for_duration_sec)}
-                    </td>
-                    <td className="num">
-                      {r.clear_duration_sec === 0
-                        ? <span style={{ color: 'var(--warning-ink)' }} title="A value on the threshold opens and closes an alert every cycle.">none</span>
-                        : formatDuration(r.clear_duration_sec)}
+                      {r.kind === 'event'
+                        ? formatDuration(r.window_sec)
+                        : r.for_duration_sec === 0
+                          ? <span style={{ color: 'var(--warning-ink)' }} title="One bad sample pages someone.">none</span>
+                          : formatDuration(r.for_duration_sec)}
                     </td>
                     <td style={{ fontSize: 12 }}>
-                      <span className="tag">{r.target_kind}</span>
+                      {r.kind === 'event'
+                        ? <ClearModeTag mode={r.clear_mode as ClearMode} />
+                        : r.clear_duration_sec === 0
+                          ? <span style={{ color: 'var(--warning-ink)' }} title="A value on the threshold opens and closes an alert every cycle.">none</span>
+                          : <span style={{ color: 'var(--text-secondary)' }}>
+                              after {formatDuration(r.clear_duration_sec)} below
+                            </span>}
+                    </td>
+                    <td style={{ fontSize: 12 }}>
+                      <span className={`tag${r.kind === 'event' ? ' tag-event' : ''}`}>
+                        {r.kind === 'event' ? `event · ${r.target_kind}` : r.target_kind}
+                      </span>
                       {scope
                         ? <> <span className="tag">{scope}</span></>
                         : <> <span style={{ color: 'var(--text-tertiary)' }}>everything</span></>}
@@ -411,8 +581,8 @@ export function RulesPage() {
  *  cannot be judged without — how many things this matches, and how many of them are
  *  already past the threshold. */
 function RuleEditor({
-  draft, setDraft, catalog, metricsFor, chooseMetric, chooseKind,
-  roles, platforms, devices, onSave, onCancel, saving,
+  draft, setDraft, catalog, metricsFor, chooseMetric, chooseKind, chooseRuleKind,
+  traps, facilities, severities, roles, platforms, devices, onSave, onCancel, saving,
 }: {
   draft: Draft
   setDraft: (d: Draft) => void
@@ -420,6 +590,10 @@ function RuleEditor({
   metricsFor: (k: 'device' | 'interface') => MetricInfo[]
   chooseMetric: (name: string) => void
   chooseKind: (k: 'device' | 'interface') => void
+  chooseRuleKind: (k: RuleKind) => void
+  traps: TrapInfo[]
+  facilities: { num: number; name: string }[]
+  severities: { num: number; name: string }[]
   roles: string[]
   platforms: string[]
   devices: Device[]
@@ -439,7 +613,13 @@ function RuleEditor({
   // Debounced, and guarded by a generation counter: a reply for a draft two
   // keystrokes old must not overwrite the current one.
   useEffect(() => {
-    if (!draft.metric) { setPreview(null); return }
+    // An event rule has no metric; a threshold rule with no metric has nothing to
+    // preview. Previewing an unnarrowed event match is pointless too -- the server
+    // refuses it -- and would spend a replay over the whole event stream to say so.
+    if (draft.kind === 'event' ? !isNarrowed(draft.match) : !draft.metric) {
+      setPreview(null)
+      return
+    }
     const gen = ++generation.current
     const timer = setTimeout(() => {
       setPreviewing(true)
@@ -481,64 +661,32 @@ function RuleEditor({
             </Field>
           </div>
 
-          <Field label="Applies to">
+          <div className="field-wide">
+            <label style={{ fontSize: 12.5, color: 'var(--text-secondary)', fontWeight: 600 }}>
+              What this rule watches
+            </label>
+            <div className="seg" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className={draft.kind === 'metric' ? 'active' : ''}
+                onClick={() => chooseRuleKind('metric')}
+              >A measured value</button>
+              <button
+                type="button"
+                className={draft.kind === 'event' ? 'active' : ''}
+                onClick={() => chooseRuleKind('event')}
+              >What a device pushed</button>
+            </div>
+          </div>
+
+          <Field label="One alert per">
             <select
               value={draft.target_kind}
               onChange={(e) => chooseKind(e.target.value as 'device' | 'interface')}
             >
-              <option value="device">Each device</option>
-              <option value="interface">Each interface</option>
+              <option value="device">Device</option>
+              <option value="interface">Interface</option>
             </select>
-          </Field>
-
-          <Field label="Metric" hint={info?.help}>
-            <select value={draft.metric} onChange={(e) => chooseMetric(e.target.value)}>
-              {!draft.metric && <option value="">Choose a metric…</option>}
-              <MetricOptions metrics={metricsFor(draft.target_kind)} />
-            </select>
-          </Field>
-
-          {info?.from_driver && (
-            <div className="field-wide field-hint">
-              Supplied by the {info.from_driver} device driver, so it exists only for
-              devices that driver matches.
-            </div>
-          )}
-
-          <Field label="Condition">
-            <select
-              value={draft.comparison}
-              onChange={(e) => setDraft({ ...draft, comparison: e.target.value as Comparison })}
-            >
-              {COMPARISONS.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
-            </select>
-          </Field>
-
-          <Field label={`Threshold${unit}`}>
-            <input
-              type="number" step="any" value={draft.threshold}
-              onChange={(e) => setDraft({ ...draft, threshold: Number(e.target.value) })}
-            />
-          </Field>
-
-          <Field
-            label="Must hold for"
-            hint="Zero means every transient spike pages someone."
-          >
-            <HoldPicker
-              value={draft.for_duration_sec}
-              onChange={(v) => setDraft({ ...draft, for_duration_sec: v })}
-            />
-          </Field>
-
-          <Field
-            label="Must clear for"
-            hint="Hysteresis. Without it a metric sitting on the threshold opens and closes an alert every cycle."
-          >
-            <HoldPicker
-              value={draft.clear_duration_sec}
-              onChange={(v) => setDraft({ ...draft, clear_duration_sec: v })}
-            />
           </Field>
 
           <Field label="Severity">
@@ -549,6 +697,69 @@ function RuleEditor({
               {SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
           </Field>
+
+          {draft.kind === 'metric' ? (
+            <>
+              <Field label="Metric" hint={info?.help}>
+                <select value={draft.metric} onChange={(e) => chooseMetric(e.target.value)}>
+                  {!draft.metric && <option value="">Choose a metric…</option>}
+                  <MetricOptions metrics={metricsFor(draft.target_kind)} />
+                </select>
+              </Field>
+
+              {info?.from_driver && (
+                <div className="field-wide field-hint">
+                  Supplied by the {info.from_driver} device driver, so it exists only for
+                  devices that driver matches.
+                </div>
+              )}
+
+              <Field label="Condition">
+                <select
+                  value={draft.comparison}
+                  onChange={(e) => setDraft({ ...draft, comparison: e.target.value as Comparison })}
+                >
+                  {COMPARISONS.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+                </select>
+              </Field>
+
+              <Field label={`Threshold${unit}`}>
+                <input
+                  type="number" step="any" value={draft.threshold}
+                  onChange={(e) => setDraft({ ...draft, threshold: Number(e.target.value) })}
+                />
+              </Field>
+
+              <Field
+                label="Must hold for"
+                hint="Zero means every transient spike pages someone."
+              >
+                <HoldPicker
+                  value={draft.for_duration_sec}
+                  onChange={(v) => setDraft({ ...draft, for_duration_sec: v })}
+                />
+              </Field>
+
+              <Field
+                label="Must clear for"
+                hint="Hysteresis. Without it a metric sitting on the threshold opens and closes an alert every cycle."
+              >
+                <HoldPicker
+                  value={draft.clear_duration_sec}
+                  onChange={(v) => setDraft({ ...draft, clear_duration_sec: v })}
+                />
+              </Field>
+            </>
+          ) : (
+            <EventConditionFields
+              draft={draft}
+              setDraft={setDraft}
+              traps={traps}
+              facilities={facilities}
+              severities={severities}
+              warnings={warnings}
+            />
+          )}
 
           <div className="field-wide">
             <label style={{ fontSize: 12.5, color: 'var(--text-secondary)', fontWeight: 600 }}>
@@ -634,7 +845,12 @@ function RuleEditor({
             <button
               className="btn btn-primary"
               onClick={onSave}
-              disabled={saving || !draft.name || !draft.metric || blockers.length > 0}
+              disabled={
+                saving || !draft.name || blockers.length > 0
+                || (draft.kind === 'metric' ? !draft.metric : !isNarrowed(draft.match))
+                || (draft.kind === 'event' && draft.clear_mode === 'match'
+                    && !isNarrowed(draft.clear_match))
+              }
               title={blockers.length > 0 ? blockers[0].text : undefined}
             >
               {saving ? 'Saving…' : draft.id ? 'Save rule' : 'Create rule'}
@@ -654,15 +870,27 @@ function RuleEditor({
           </div>
         </div>
 
-        <RulePreviewPanel
-          draft={draft}
-          preview={preview}
-          previewing={previewing}
-          error={previewError}
-          backtest={backtest}
-          setBacktest={setBacktest}
-          warnings={warnings.filter((w) => w.field === 'metric' || w.field === 'threshold')}
-        />
+        {draft.kind === 'event' ? (
+          <EventPreviewPanel
+            draft={draft}
+            preview={preview}
+            previewing={previewing}
+            error={previewError}
+            backtest={backtest}
+            setBacktest={setBacktest}
+            warnings={warnings}
+          />
+        ) : (
+          <RulePreviewPanel
+            draft={draft}
+            preview={preview}
+            previewing={previewing}
+            error={previewError}
+            backtest={backtest}
+            setBacktest={setBacktest}
+            warnings={warnings.filter((w) => w.field === 'metric' || w.field === 'threshold')}
+          />
+        )}
       </div>
     </Card>
   )
@@ -905,6 +1133,468 @@ function BacktestResult({ b, holdSec }: { b: NonNullable<RulePreview['backtest']
           the rule.
         </div>
       )}
+    </div>
+  )
+}
+
+/** A compact label for a clearing mode, for the rule table.
+ *
+ *  The word alone is not enough: "window" tells somebody nothing, and the difference
+ *  between closing on silence and closing on evidence is the whole reason the modes
+ *  exist. So the tag carries the explanation in its title. */
+function ClearModeTag({ mode }: { mode: ClearMode }) {
+  const m = CLEAR_MODES.find((x) => x.value === mode)
+  if (!m) return <span style={{ color: 'var(--text-tertiary)' }}>—</span>
+  return (
+    <span
+      className={`tag tag-clear-${mode}`}
+      title={m.help}
+    >{m.label}</span>
+  )
+}
+
+/** The event rule's condition: what to match, how many, how long, and how it ends.
+ *
+ *  Laid out in that order deliberately. An operator writing one of these is answering
+ *  four questions, and the fourth — how it ends — is the one no other product asks,
+ *  which is also why it is the one most likely to be got wrong by default. */
+function EventConditionFields({
+  draft, setDraft, traps, facilities, severities, warnings,
+}: {
+  draft: Draft
+  setDraft: (d: Draft) => void
+  traps: TrapInfo[]
+  facilities: { num: number; name: string }[]
+  severities: { num: number; name: string }[]
+  warnings: RuleWarning[]
+}) {
+  const m = draft.match
+  const setMatch = (patch: Partial<EventMatch>) =>
+    setDraft({ ...draft, match: { ...m, ...patch } })
+
+  const forField = (field: string) => warnings.filter((w) => w.field === field)
+  const trapName = (oid: string) => traps.find((t) => t.oid === oid)?.name ?? oid
+
+  return (
+    <>
+      <div className="field-wide">
+        <label style={{ fontSize: 12.5, color: 'var(--text-secondary)', fontWeight: 600 }}>
+          Match
+        </label>
+        <div className="field-hint" style={{ marginTop: 2, marginBottom: 8 }}>
+          Every criterion you add narrows the match; none of them widens another. An
+          empty match is refused, because it would select every event this product
+          receives and fire on the next datagram.
+        </div>
+
+        <div className="chip-row">
+          <span className="chip-label">Source</span>
+          {(['trap', 'syslog'] as EventKind[]).map((k) => (
+            <button
+              key={k} type="button"
+              className={`chip${m.kinds?.includes(k) ? ' chip-on' : ''}`}
+              onClick={() => setMatch({ kinds: toggleIn(m.kinds ?? [], k) })}
+            >{k === 'trap' ? 'SNMP traps' : 'syslog'}</button>
+          ))}
+          <span className="field-hint" style={{ marginLeft: 4 }}>
+            {m.kinds?.length ? '' : 'both'}
+          </span>
+        </div>
+
+        <div className="chip-row">
+          <span className="chip-label">Notification</span>
+          <select
+            value=""
+            onChange={(e) => {
+              const oid = e.target.value
+              if (oid && !m.trap_oids?.includes(oid)) {
+                setMatch({ trap_oids: [...(m.trap_oids ?? []), oid] })
+              }
+            }}
+          >
+            <option value="">Add a trap…</option>
+            {traps
+              .filter((t) => !m.trap_oids?.includes(t.oid))
+              .map((t) => <option key={t.oid} value={t.oid} title={t.help}>{t.name}</option>)}
+          </select>
+          {(m.trap_oids ?? []).map((oid) => (
+            <button
+              key={oid} type="button" className="chip chip-on"
+              title={traps.find((t) => t.oid === oid)?.help ?? oid}
+              onClick={() => setMatch({
+                trap_oids: (m.trap_oids ?? []).filter((x) => x !== oid),
+              })}
+            >{trapName(oid)} ✕</button>
+          ))}
+        </div>
+
+        {/* The OID box, for the notifications this build has no name for. Most
+            estates have at least one vendor trap that matters and no MIB loaded. */}
+        <Field
+          label="Other notification OIDs"
+          hint="Comma separated. End one in .* to match a whole subtree, such as 1.3.6.1.4.1.9.* for every Cisco notification."
+        >
+          <input
+            value={(m.trap_oids ?? []).filter((o) => !traps.some((t) => t.oid === o)).join(', ')}
+            placeholder="1.3.6.1.4.1.9.9.187.0.1"
+            onChange={(e) => {
+              const typed = e.target.value.split(',').map((x) => x.trim()).filter(Boolean)
+              const known = (m.trap_oids ?? []).filter((o) => traps.some((t) => t.oid === o))
+              setMatch({ trap_oids: [...known, ...typed] })
+            }}
+          />
+        </Field>
+
+        <Field
+          label="Syslog severity"
+          hint="Matched at or WORSE than this. The scale runs backwards: 0 is emergency, 7 is debug."
+        >
+          <select
+            value={m.min_severity_num ?? ''}
+            onChange={(e) => setMatch({
+              min_severity_num: e.target.value === '' ? undefined : Number(e.target.value),
+            })}
+          >
+            <option value="">any severity</option>
+            {severities.map((sv) => (
+              <option key={sv.num} value={sv.num}>{sv.name} ({sv.num}) or worse</option>
+            ))}
+          </select>
+        </Field>
+
+        <Field
+          label="Syslog tag"
+          hint="Comma separated. A Cisco mnemonic is the tag — %SYS-5-CONFIG_I goes here, not in the pattern, because the message text begins after it."
+        >
+          <input
+            value={(m.app_names ?? []).join(', ')}
+            placeholder="%LINK-3-UPDOWN, %SYS-5-CONFIG_I"
+            onChange={(e) => setMatch({
+              app_names: e.target.value.split(',').map((x) => x.trim()).filter(Boolean),
+            })}
+          />
+        </Field>
+
+        <Field
+          label="Message pattern"
+          hint={
+            draft.target_kind === 'interface'
+              ? 'A regular expression over the message. Put a capture group round the port name — its first group becomes the grouping key, which is how one alert per port works for a log format nobody anticipated.'
+              : 'A regular expression over the message, evaluated in PostgreSQL.'
+          }
+        >
+          <input
+            className="mono"
+            value={m.pattern ?? ''}
+            placeholder={
+              draft.target_kind === 'interface'
+                ? 'Interface ([A-Za-z0-9/._-]+), changed state'
+                : 'Neighbor .* Down'
+            }
+            onChange={(e) => setMatch({ pattern: e.target.value })}
+          />
+        </Field>
+
+        <div className="chip-row">
+          <span className="chip-label">Facility</span>
+          <select
+            value=""
+            onChange={(e) => {
+              const n = Number(e.target.value)
+              if (e.target.value !== '' && !m.facilities?.includes(n)) {
+                setMatch({ facilities: [...(m.facilities ?? []), n] })
+              }
+            }}
+          >
+            <option value="">Add a facility…</option>
+            {facilities
+              .filter((f) => !m.facilities?.includes(f.num))
+              .map((f) => <option key={f.num} value={f.num}>{f.name} ({f.num})</option>)}
+          </select>
+          {(m.facilities ?? []).map((n) => (
+            <button
+              key={n} type="button" className="chip chip-on"
+              onClick={() => setMatch({
+                facilities: (m.facilities ?? []).filter((x) => x !== n),
+              })}
+            >{facilities.find((f) => f.num === n)?.name ?? n} ✕</button>
+          ))}
+        </div>
+
+        {forField('match').map((w, i) => <WarningLine key={`m${i}`} w={w} />)}
+        {forField('pattern').map((w, i) => <WarningLine key={`p${i}`} w={w} />)}
+        {forField('target_kind').map((w, i) => <WarningLine key={`t${i}`} w={w} />)}
+      </div>
+
+      <Field
+        label="Fire after"
+        hint="A single event is often enough. More than one turns a rule into a rate, which is what catches a flapping port without paging on a single transition."
+      >
+        <div className="row" style={{ gap: 6 }}>
+          <input
+            type="number" min={1} step={1} value={draft.occurrences}
+            style={{ width: 80 }}
+            onChange={(e) => setDraft({ ...draft, occurrences: Number(e.target.value) })}
+          />
+          <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+            {draft.occurrences === 1 ? 'occurrence' : 'occurrences'}
+          </span>
+        </div>
+      </Field>
+
+      <Field
+        label="Within"
+        hint="The counting window, and — in the first clearing mode below — also how long the alert survives after the events stop."
+      >
+        <WindowPicker
+          value={draft.window_sec}
+          onChange={(v) => setDraft({ ...draft, window_sec: v })}
+        />
+      </Field>
+
+      <div className="field-wide">
+        <label style={{ fontSize: 12.5, color: 'var(--text-secondary)', fontWeight: 600 }}>
+          This alert closes
+        </label>
+        <div className="field-hint" style={{ marginTop: 2, marginBottom: 8 }}>
+          Nothing arrives to say a fault is over — the absence of a linkDown is not a
+          linkUp — so an event rule has to be told how it is allowed to end. No other
+          choice on this form matters as much.
+        </div>
+        <div className="clear-modes">
+          {CLEAR_MODES.map((cm) => (
+            <label
+              key={cm.value}
+              className={`clear-mode${draft.clear_mode === cm.value ? ' clear-mode-on' : ''}`}
+            >
+              <input
+                type="radio" name="clear_mode" value={cm.value}
+                checked={draft.clear_mode === cm.value}
+                onChange={() => setDraft({ ...draft, clear_mode: cm.value })}
+              />
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>{cm.label}</div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{cm.help}</div>
+              </div>
+            </label>
+          ))}
+        </div>
+        {forField('clear_mode').map((w, i) => <WarningLine key={`c${i}`} w={w} />)}
+        {forField('window').map((w, i) => <WarningLine key={`w${i}`} w={w} />)}
+      </div>
+
+      {draft.clear_mode === 'match' && (
+        <div className="field-wide">
+          <label style={{ fontSize: 12.5, color: 'var(--text-secondary)', fontWeight: 600 }}>
+            Clearing event
+          </label>
+          <div className="field-hint" style={{ marginTop: 2, marginBottom: 8 }}>
+            Scoped to the same target as the alert, so a linkUp on one port does not
+            close the alert for another. Without one the alert would never close, so
+            this rule cannot be saved until it is set.
+          </div>
+          <div className="chip-row">
+            <span className="chip-label">Notification</span>
+            <select
+              value=""
+              onChange={(e) => {
+                const oid = e.target.value
+                if (oid && !draft.clear_match.trap_oids?.includes(oid)) {
+                  setDraft({
+                    ...draft,
+                    clear_match: {
+                      ...draft.clear_match,
+                      kinds: ['trap'],
+                      trap_oids: [...(draft.clear_match.trap_oids ?? []), oid],
+                    },
+                  })
+                }
+              }}
+            >
+              <option value="">Add a trap…</option>
+              {traps
+                .filter((t) => !draft.clear_match.trap_oids?.includes(t.oid))
+                .map((t) => <option key={t.oid} value={t.oid}>{t.name}</option>)}
+            </select>
+            {(draft.clear_match.trap_oids ?? []).map((oid) => (
+              <button
+                key={oid} type="button" className="chip chip-on"
+                onClick={() => setDraft({
+                  ...draft,
+                  clear_match: {
+                    ...draft.clear_match,
+                    trap_oids: (draft.clear_match.trap_oids ?? []).filter((x) => x !== oid),
+                  },
+                })}
+              >{trapName(oid)} ✕</button>
+            ))}
+          </div>
+          <Field label="Or a message pattern" hint="For equipment that reports recovery in syslog rather than a trap.">
+            <input
+              className="mono"
+              value={draft.clear_match.pattern ?? ''}
+              placeholder="changed state to up"
+              onChange={(e) => setDraft({
+                ...draft,
+                clear_match: { ...draft.clear_match, pattern: e.target.value },
+              })}
+            />
+          </Field>
+          {!isNarrowed(draft.clear_match) && (
+            <WarningLine w={{
+              level: 'blocker', field: 'clear_match',
+              text: 'Pick the event that closes this alert. Without one it would stay '
+                + 'open for ever.',
+            }} />
+          )}
+        </div>
+      )}
+    </>
+  )
+}
+
+/** The window picker, same shape as the hold-down picker so the two forms feel alike. */
+function WindowPicker({ value, onChange }: { value: number; onChange: (v: number) => void }) {
+  return (
+    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+      {WINDOW_PRESETS.map((p) => (
+        <button
+          key={p} type="button"
+          className={`chip${value === p ? ' chip-on' : ''}`}
+          onClick={() => onChange(p)}
+        >{formatDuration(p)}</button>
+      ))}
+      <input
+        type="number" min={60} max={86400} step={60} value={value}
+        style={{ width: 92 }}
+        onChange={(e) => onChange(Number(e.target.value))}
+        aria-label="window in seconds"
+      />
+    </div>
+  )
+}
+
+/** What the draft event rule would have done, over real history.
+ *
+ *  A threshold rule can be judged from the estate's current state — how many devices
+ *  are past the number right now. An event rule has no current state: an empty window
+ *  looks identical whether the rule matches nothing, nothing has arrived, or no
+ *  listener is running. Those three mean completely different things, so this panel
+ *  names which one it is instead of showing three zeroes. */
+function EventPreviewPanel({
+  draft, preview, previewing, error, backtest, setBacktest, warnings,
+}: {
+  draft: Draft
+  preview: RulePreview | null
+  previewing: boolean
+  error: string
+  backtest: string
+  setBacktest: (v: string) => void
+  warnings: RuleWarning[]
+}) {
+  const imp = preview?.event_impact
+  const blockers = warnings.filter((w) => w.level === 'blocker')
+  const rest = warnings.filter((w) => w.level !== 'blocker')
+
+  return (
+    <div className="rule-preview">
+      <div className="row" style={{ marginBottom: 10 }}>
+        <strong style={{ fontSize: 13 }}>What this rule would have done</strong>
+        <div className="spacer" />
+        {previewing && <span className="field-hint">checking…</span>}
+      </div>
+
+      {!isNarrowed(draft.match) && (
+        <Banner tone="warn">
+          Add something to match. An empty match selects every event this product
+          receives, which is not a rule — it is the event stream with a severity
+          stapled to it.
+        </Banner>
+      )}
+
+      {error && <Banner tone="error">{error}</Banner>}
+      {blockers.map((w, i) => <WarningLine key={`b${i}`} w={w} />)}
+
+      {imp && (
+        <>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+            <label className="field-hint">Replay over</label>
+            <select value={backtest} onChange={(e) => setBacktest(e.target.value)}>
+              <option value="">24h</option>
+              <option value="168h">7 days</option>
+              <option value="720h">30 days</option>
+            </select>
+          </div>
+
+          <div className="rule-preview-stats">
+            <Stat label="Matching events" value={imp.matched_events} />
+            <Stat
+              label="Would have fired"
+              value={imp.would_fire}
+              sub="episodes, not events"
+            />
+            <Stat
+              label={draft.target_kind === 'interface' ? 'Interfaces' : 'Devices'}
+              value={imp.groups}
+              sub="one alert each"
+            />
+          </div>
+
+          {/* The three ways an empty result happens, told apart. Showing a bare zero
+              for all of them is how somebody concludes their rule is wrong when their
+              listener is off, or that their listener is off when the rule is wrong. */}
+          {imp.no_events_at_all ? (
+            <Banner tone="warn">
+              No events at all arrived in the last {imp.window}. There is nothing to
+              judge this rule against yet — check a listener is running and that the
+              devices are configured to send to it.
+            </Banner>
+          ) : imp.matched_events === 0 ? (
+            <Banner tone="warn">
+              Events arrived, but none of them matched. A rule that matches nothing
+              looks exactly like a healthy network.
+            </Banner>
+          ) : imp.would_fire === 0 ? (
+            <Banner tone="info">
+              {imp.matched_events} matched, but never {draft.occurrences} inside{' '}
+              {formatDuration(draft.window_sec)} on one target — so this rule would not
+              have fired. Lower the occurrence target or widen the window if that is
+              not what you meant.
+            </Banner>
+          ) : null}
+
+          {imp.unattributed_matches > 0 && (
+            <Banner tone={imp.unattributed_matches === imp.matched_events ? 'error' : 'warn'}>
+              {imp.unattributed_matches} of them came from an address no device claims.
+              An event that cannot name a device cannot raise an alert — adopt the
+              sender on the Events page first.
+            </Banner>
+          )}
+
+          {imp.samples.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <div className="field-hint" style={{ marginBottom: 6 }}>
+                What it is selecting, most recent first. Read these before saving: this
+                is the rule's own evidence that it matches what you think it does.
+              </div>
+              <div className="sample-list">
+                {imp.samples.map((sm, i) => (
+                  <div key={i} className="sample">
+                    <div className="sample-meta">
+                      <span className="mono">{new Date(sm.time).toLocaleTimeString()}</span>
+                      <span>{sm.hostname}</span>
+                      {sm.key && <span className="tag">key {sm.key}</span>}
+                    </div>
+                    <div className="sample-text mono">{sm.text}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {rest.map((w, i) => <WarningLine key={`r${i}`} w={w} />)}
     </div>
   )
 }

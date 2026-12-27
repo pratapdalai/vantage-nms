@@ -564,7 +564,8 @@ say "10. Leaving the database as it was found"
 restore_durations
 eq "rule hold-downs restored" 0 \
    "SELECT count(*) FROM alert_rules
-    WHERE for_duration_sec = 0 AND metric NOT IN ('sys.uptime_sec')"
+    WHERE kind = 'metric' AND for_duration_sec = 0
+      AND metric NOT IN ('sys.uptime_sec')"
 
 # ---------------------------------------------------------------------------
 printf '\n\033[1m%d passed, %d failed\033[0m\n' "$pass" "$fail"

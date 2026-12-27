@@ -2,6 +2,7 @@ package model
 
 import (
 	"net/netip"
+	"sort"
 	"strconv"
 	"time"
 )
@@ -382,6 +383,47 @@ var wellKnownTraps = map[string]string{
 
 	"1.3.6.1.2.1.47.2.0.1": "entConfigChange",
 	"1.3.6.1.6.3.1.1.5.0":  "snmpTraps",
+}
+
+// TrapInfo is one entry in the published catalog of notifications this build can name.
+type TrapInfo struct {
+	OID  string `json:"oid"`
+	Name string `json:"name"`
+	// Help says what the notification means, for an operator choosing one in a rule
+	// editor who should not have to know the MIB.
+	Help string `json:"help,omitempty"`
+}
+
+// trapHelp explains the notifications worth writing a rule against. Entries without
+// one are still offered; they just have nothing useful to add beyond the name.
+var trapHelp = map[string]string{
+	"1.3.6.1.6.3.1.1.5.1":       "The device restarted and reinitialised itself. Polling sees this as an uptime that went backwards, minutes later; the device says so at once.",
+	"1.3.6.1.6.3.1.1.5.2":       "The device restarted without reinitialising. Usually a process restart rather than a reboot.",
+	"1.3.6.1.6.3.1.1.5.3":       "A link went down. Carries the ifIndex, so a rule can raise one alert per port.",
+	"1.3.6.1.6.3.1.1.5.4":       "A link came back up. This is the clearing event for linkDown.",
+	"1.3.6.1.6.3.1.1.5.5":       "An SNMP request arrived with a community or user the device rejected. Read backwards, a run of these is somebody scanning.",
+	"1.3.6.1.2.1.15.7.1":        "A BGP session reached Established. This is the clearing event for a backward transition.",
+	"1.3.6.1.2.1.15.7.2":        "A BGP session left Established. The adjacency is down.",
+	"1.3.6.1.2.1.14.16.2.2":     "An OSPF neighbour changed state.",
+	"1.3.6.1.4.1.9.9.43.2.0.1":  "A configuration was changed on a Cisco device.",
+	"1.3.6.1.4.1.2636.4.5.0.1":  "A configuration was changed on a Junos device.",
+	"1.3.6.1.4.1.30065.3.1.0.1": "A configuration was changed on an Arista device.",
+	"1.3.6.1.2.1.47.2.0.1":      "The physical inventory changed: a module was inserted or removed.",
+}
+
+// TrapCatalog publishes the notifications this build can name, sorted by name.
+//
+// It is served rather than hard-coded in the UI for the same reason the metric catalog
+// is: an operator writing "alert me on linkDown" should pick the notification by name.
+// Asking them to type 1.3.6.1.6.3.1.1.5.3 from memory is asking them not to write the
+// rule, and a mistyped OID produces a rule that matches nothing and looks healthy.
+func TrapCatalog() []TrapInfo {
+	out := make([]TrapInfo, 0, len(wellKnownTraps))
+	for oid, name := range wellKnownTraps {
+		out = append(out, TrapInfo{OID: oid, Name: name, Help: trapHelp[oid]})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 // TrapSeverity is the syslog-scale severity given to a trap.

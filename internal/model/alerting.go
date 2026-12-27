@@ -87,10 +87,21 @@ type AlertRule struct {
 	Description string `json:"description,omitempty"`
 	Enabled     bool   `json:"enabled"`
 
+	// Kind says which series the rule is evaluated over: collected metrics, or
+	// received events. The columns below mean the same thing in both cases -- an
+	// event rule's "value" is how many matching events arrived in its window, its
+	// threshold is the occurrence target, and its comparison is >= -- which is why
+	// there is one rule table and one alert state machine rather than two of each.
+	Kind RuleKind `json:"kind"`
+
 	TargetKind TargetKind `json:"target_kind"`
 	Metric     string     `json:"metric"`
 	Comparison Comparison `json:"comparison"`
 	Threshold  float64    `json:"threshold"`
+
+	// Event carries the matching and clearing half of an event rule. Nil for a
+	// metric rule.
+	Event *EventSpec `json:"event,omitempty"`
 
 	// ForDuration requires the condition to hold this long before firing.
 	ForDuration time.Duration `json:"for_duration"`

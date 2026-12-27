@@ -56,6 +56,34 @@ func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "acknowledged"})
 }
 
+// handleCloseAlert resolves an alert because an operator says it is over.
+//
+// It exists for the event rules that clear manually. A "configuration was written"
+// alert is true forever: nothing will arrive to say the configuration is no longer
+// changed, and the product must not invent an expiry for it, because an expiry would
+// close the record of an unannounced change at 3am with nobody having looked.
+//
+// So the alert waits for a person, and the person's decision is audited as an action
+// that reduced what the product reports -- which is what it is. Acknowledging is the
+// other thing: it says somebody has seen an alert that is still true.
+func (s *Server) handleCloseAlert(w http.ResponseWriter, r *http.Request) {
+	id, err := pathInt64(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid alert id")
+		return
+	}
+	if err := s.d.Store.CloseAlert(r.Context(), tenantOf(r), id, actorOf(r)); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	_ = s.d.Store.Audit(r.Context(), store.AuditEntry{
+		TenantID: tenantOf(r), Actor: actorOf(r), Action: model.AuditAlertClose,
+		ObjectKind: "alert", ObjectID: strconv.FormatInt(id, 10),
+		SourceIP: clientIP(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"closed": id})
+}
+
 type actionedRequest struct {
 	Actioned bool `json:"actioned"`
 }
@@ -145,6 +173,7 @@ type ruleView struct {
 	Description string `json:"description"`
 	Enabled     bool   `json:"enabled"`
 
+	Kind       string  `json:"kind"`
 	TargetKind string  `json:"target_kind"`
 	Metric     string  `json:"metric"`
 	Comparison string  `json:"comparison"`
@@ -156,17 +185,37 @@ type ruleView struct {
 	Severity string         `json:"severity"`
 	Selector model.Selector `json:"selector"`
 
+	// The event half, present only for an event rule. Occurrences is the same number
+	// as Threshold, published under the name it has in that context -- a client
+	// writing an event rule should not have to know that a count of occurrences is
+	// stored in a column called threshold.
+	//
+	// None of them is omitempty, and that is deliberate. A client that reads a rule,
+	// changes one field and writes it back must send every field it was given; a
+	// field that vanishes from the read when it happens to be empty is a field the
+	// next write silently resets. That defect has already been shipped once here, in
+	// the hold-down, and the test beside this type exists because of it.
+	Occurrences int               `json:"occurrences"`
+	WindowSec   int               `json:"window_sec"`
+	ClearMode   string            `json:"clear_mode"`
+	Match       *model.EventMatch `json:"match"`
+	ClearMatch  *model.EventMatch `json:"clear_match"`
+	// Explains renders the rule as the sentence the table shows, so every client
+	// shows the same words for the same rule. Derived, and not writable.
+	Explains string `json:"explains"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
 func ruleViewOf(r model.AlertRule) ruleView {
-	return ruleView{
+	v := ruleView{
 		ID:               r.ID,
 		TenantID:         r.TenantID,
 		Name:             r.Name,
 		Description:      r.Description,
 		Enabled:          r.Enabled,
+		Kind:             string(r.Kind),
 		TargetKind:       string(r.TargetKind),
 		Metric:           r.Metric,
 		Comparison:       string(r.Comparison),
@@ -178,14 +227,30 @@ func ruleViewOf(r model.AlertRule) ruleView {
 		CreatedAt:        r.CreatedAt,
 		UpdatedAt:        r.UpdatedAt,
 	}
+	if v.Kind == "" {
+		v.Kind = string(model.RuleMetric)
+	}
+	if r.Kind == model.RuleEvent && r.Event != nil {
+		match := r.Event.Match
+		v.Occurrences = r.Occurrences()
+		v.WindowSec = int(r.Event.Window / time.Second)
+		v.ClearMode = string(r.Event.Clear)
+		v.Match = &match
+		v.ClearMatch = r.Event.ClearMatch
+		v.Explains = r.EventRuleSummary()
+	}
+	return v
 }
 
 // ruleRequest is the wire form of a rule. Durations are seconds rather than Go
 // duration strings so the API is natural from any language.
 type ruleRequest struct {
-	Name             string         `json:"name"`
-	Description      string         `json:"description"`
-	Enabled          *bool          `json:"enabled"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Enabled     *bool  `json:"enabled"`
+	// Kind is "metric" or "event". Absent means metric, so every client written
+	// against the previous shape keeps working unchanged.
+	Kind             string         `json:"kind"`
 	TargetKind       string         `json:"target_kind"`
 	Metric           string         `json:"metric"`
 	Comparison       string         `json:"comparison"`
@@ -194,6 +259,30 @@ type ruleRequest struct {
 	ClearDurationSec int            `json:"clear_duration_sec"`
 	Severity         string         `json:"severity"`
 	Selector         model.Selector `json:"selector"`
+
+	// The event half. Metric, Comparison and Threshold are ignored for an event rule
+	// and set by the server; see toEventRule for why that is a refusal and not a
+	// convenience.
+	Occurrences int               `json:"occurrences"`
+	WindowSec   int               `json:"window_sec"`
+	ClearMode   string            `json:"clear_mode"`
+	Match       *model.EventMatch `json:"match"`
+	ClearMatch  *model.EventMatch `json:"clear_match"`
+
+	// Accepted and ignored, so that a client can send back exactly what it was given.
+	//
+	// The decoder rejects unknown fields -- deliberately, because that is what catches
+	// "occurences" before it becomes a rule that silently kept its old threshold. The
+	// cost is that every field the API emits must also be a field it will accept, or
+	// the most ordinary thing a client ever does, read a rule and write it back with
+	// one value changed, fails with "malformed request body" and no indication which
+	// field was at fault. These five are the server's to set; they are read here only
+	// so they can be thrown away.
+	IgnoredID        int64     `json:"id"`
+	IgnoredTenantID  int64     `json:"tenant_id"`
+	IgnoredExplains  string    `json:"explains"`
+	IgnoredCreatedAt time.Time `json:"created_at"`
+	IgnoredUpdatedAt time.Time `json:"updated_at"`
 }
 
 // toRule validates the wire form and builds the rule.
@@ -203,11 +292,21 @@ type ruleRequest struct {
 // rule other than the one about to be stored -- which is worse than showing nothing,
 // because it would be believed.
 func (req ruleRequest) toRule(tenantID int64) (model.AlertRule, error) {
+	kind := model.RuleKind(req.Kind)
+	if req.Kind == "" {
+		kind = model.RuleMetric
+	}
+	if !kind.Valid() {
+		return model.AlertRule{}, errors.New(`kind must be "metric" or "event"`)
+	}
+	if kind == model.RuleEvent {
+		return req.toEventRule(tenantID)
+	}
 	if strings.TrimSpace(req.Name) == "" || req.Metric == "" {
 		return model.AlertRule{}, errors.New("name and metric are required")
 	}
-	kind := model.TargetKind(req.TargetKind)
-	if kind != model.TargetDevice && kind != model.TargetInterface {
+	target := model.TargetKind(req.TargetKind)
+	if target != model.TargetDevice && target != model.TargetInterface {
 		return model.AlertRule{}, errors.New(`target_kind must be "device" or "interface"`)
 	}
 	cmp := model.Comparison(req.Comparison)
@@ -243,7 +342,8 @@ func (req ruleRequest) toRule(tenantID int64) (model.AlertRule, error) {
 		Name:          strings.TrimSpace(req.Name),
 		Description:   strings.TrimSpace(req.Description),
 		Enabled:       enabled,
-		TargetKind:    kind,
+		Kind:          model.RuleMetric,
+		TargetKind:    target,
 		Metric:        req.Metric,
 		Comparison:    cmp,
 		Threshold:     req.Threshold,
@@ -251,6 +351,111 @@ func (req ruleRequest) toRule(tenantID int64) (model.AlertRule, error) {
 		ClearDuration: time.Duration(req.ClearDurationSec) * time.Second,
 		Severity:      sev,
 		Selector:      req.Selector,
+	}, nil
+}
+
+// toEventRule validates and builds an event rule.
+//
+// Three fields a metric rule carries are set here rather than read from the request,
+// and refused if the client tries to set them:
+//
+//   - metric. An event rule's series is the count of matching events, which the
+//     product derives; letting a client name one would let it write a rule against a
+//     series nothing produces.
+//
+//   - comparison. It is >=, always. The interesting alternative -- "fewer than N in
+//     the window", a dead-man's switch on an expected heartbeat -- is a different
+//     feature with a different failure mode, because it fires for every device in
+//     scope the moment the listener is stopped, including the devices that are
+//     perfectly healthy. It is not supported rather than half-supported.
+//
+//   - a hold-down and a clear delay. Occurrences-within-a-window already is a
+//     hold-down. A second one on top produces a rule whose timing nobody can predict,
+//     and the database refuses the combination as well.
+func (req ruleRequest) toEventRule(tenantID int64) (model.AlertRule, error) {
+	if strings.TrimSpace(req.Name) == "" {
+		return model.AlertRule{}, errors.New("name is required")
+	}
+	if req.Metric != "" && req.Metric != model.MetricEventCount {
+		return model.AlertRule{}, errors.New(
+			"an event rule has no metric: its value is how many matching events arrived")
+	}
+	if req.Comparison != "" && model.Comparison(req.Comparison) != model.CmpGTE {
+		return model.AlertRule{}, errors.New(
+			`an event rule's comparison is always "gte": it fires at or above its ` +
+				"occurrence target. Alerting on the absence of expected events is a " +
+				"different feature and is not supported")
+	}
+	if req.ForDurationSec != 0 || req.ClearDurationSec != 0 {
+		return model.AlertRule{}, errors.New(
+			"an event rule has no hold-down or clear delay: its window and occurrence " +
+				"target are the hold-down")
+	}
+	if req.Threshold != 0 && int(req.Threshold) != req.Occurrences {
+		return model.AlertRule{}, errors.New(
+			"set occurrences rather than threshold on an event rule; they are the " +
+				"same number and disagreeing about it is how a rule gets saved as " +
+				"something other than what was typed")
+	}
+
+	target := model.TargetKind(req.TargetKind)
+	if target != model.TargetDevice && target != model.TargetInterface {
+		return model.AlertRule{}, errors.New(`target_kind must be "device" or "interface"`)
+	}
+	sev := model.Severity(req.Severity)
+	if sev.Rank() == 0 {
+		return model.AlertRule{}, errors.New(
+			"severity must be one of info, warning, minor, major, critical")
+	}
+	if req.Match == nil {
+		return model.AlertRule{}, errors.New("an event rule needs a match")
+	}
+	if req.WindowSec < 0 {
+		return model.AlertRule{}, errors.New("window cannot be negative")
+	}
+
+	clear := model.ClearMode(req.ClearMode)
+	if req.ClearMode == "" {
+		clear = model.ClearWindow
+	}
+	spec := model.EventSpec{
+		Match:      req.Match.Normalise(),
+		Window:     time.Duration(req.WindowSec) * time.Second,
+		Clear:      clear,
+		ClearMatch: req.ClearMatch,
+	}
+	if clear == model.ClearMatch && req.ClearMatch != nil {
+		cm := req.ClearMatch.Normalise()
+		spec.ClearMatch = &cm
+	} else if clear != model.ClearMatch {
+		spec.ClearMatch = nil
+	}
+
+	occurrences := req.Occurrences
+	if occurrences == 0 {
+		occurrences = 1
+	}
+	if err := spec.Validate(occurrences); err != nil {
+		return model.AlertRule{}, err
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	return model.AlertRule{
+		TenantID:    tenantID,
+		Name:        strings.TrimSpace(req.Name),
+		Description: strings.TrimSpace(req.Description),
+		Enabled:     enabled,
+		Kind:        model.RuleEvent,
+		TargetKind:  target,
+		Metric:      model.MetricEventCount,
+		Comparison:  model.CmpGTE,
+		Threshold:   float64(occurrences),
+		Severity:    sev,
+		Selector:    req.Selector,
+		Event:       &spec,
 	}, nil
 }
 
@@ -269,6 +474,23 @@ func (s *Server) handleSaveRule(w http.ResponseWriter, r *http.Request) {
 	// A PUT carries the id in the path; a POST creates.
 	if id, err := pathInt64(r, "id"); err == nil && id > 0 {
 		rule.ID = id
+	}
+
+	// The pattern is checked in the engine that will evaluate it, before the rule is
+	// stored. PostgreSQL's regular expressions are not Go's, and a rule saved with a
+	// pattern only Go accepts is a rule that looks enabled and fails once per cycle,
+	// in a log line, forever.
+	if rule.Kind == model.RuleEvent && rule.Event != nil {
+		if err := s.d.Store.ValidateEventPattern(r.Context(), rule.Event.Match.Pattern); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if rule.Event.ClearMatch != nil {
+			if err := s.d.Store.ValidateEventPattern(r.Context(), rule.Event.ClearMatch.Pattern); err != nil {
+				writeError(w, http.StatusBadRequest, "clearing match: "+err.Error())
+				return
+			}
+		}
 	}
 
 	saved, err := s.d.Store.SaveAlertRule(r.Context(), rule)

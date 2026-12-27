@@ -370,6 +370,46 @@ func (r *Receiver) readV2c(p *gosnmp.SnmpPacket, n *Notification) {
 	}
 }
 
+// wellKnownColumns maps the IF-MIB columns that matter for alerting onto names a
+// human can type. The raw binding is kept as well, under its OID, so nothing is lost
+// -- these are an addition, not a translation.
+//
+// This exists because of what a trap's varbinds look like without it. A linkDown
+// carries 1.3.6.1.2.1.2.2.1.1.7, where the trailing 7 is the ifIndex and is also the
+// value. An event rule that wants "one alert per port" has to find that binding, and
+// asking an operator to write an OID with an unknown instance suffix on the end is
+// asking them not to write the rule. With the alias, the rule groups on if_index and
+// the Events drawer prints "if_index 7" instead of a column OID.
+var wellKnownColumns = map[string]string{
+	"1.3.6.1.2.1.2.2.1.1":     "if_index",
+	"1.3.6.1.2.1.2.2.1.2":     "if_descr",
+	"1.3.6.1.2.1.2.2.1.7":     "if_admin_status",
+	"1.3.6.1.2.1.2.2.1.8":     "if_oper_status",
+	"1.3.6.1.2.1.31.1.1.1.1":  "if_name",
+	"1.3.6.1.2.1.31.1.1.1.18": "if_alias",
+}
+
+// columnAlias returns the friendly name for a columnar OID, by stripping instance
+// suffixes one label at a time. A column is identified by prefix because the instance
+// part is arbitrary: ifIndex.7 and ifIndex.1.3 are both ifIndex.
+func columnAlias(oid string) (string, bool) {
+	for rest := oid; ; {
+		cut := strings.LastIndexByte(rest, '.')
+		if cut <= 0 {
+			return "", false
+		}
+		rest = rest[:cut]
+		if name, ok := wellKnownColumns[rest]; ok {
+			return name, true
+		}
+		// Nothing in IF-MIB is shallower than this, so stop rather than walking the
+		// whole OID back to the root on every binding of every trap.
+		if strings.Count(rest, ".") < 6 {
+			return "", false
+		}
+	}
+}
+
 // addVarbind renders one binding into the map.
 func addVarbind(dst map[string]any, v gosnmp.SnmpPDU) {
 	name := strings.TrimPrefix(v.Name, ".")
@@ -377,6 +417,20 @@ func addVarbind(dst map[string]any, v gosnmp.SnmpPDU) {
 		return
 	}
 	val := snmpx.NewValue(v)
+
+	// The alias is written first so the raw binding below cannot be shadowed by it,
+	// and only when it is not already present: a trap carrying two ifIndex bindings
+	// is carrying two instances of one column, and the first is the one the
+	// notification is about.
+	if alias, ok := columnAlias(name); ok {
+		if _, taken := dst[alias]; !taken {
+			if i, ok := val.Int(); ok {
+				dst[alias] = i
+			} else {
+				dst[alias] = val.String()
+			}
+		}
+	}
 
 	// Numbers stay numbers so a rule can compare them; everything else is rendered
 	// to text through the same sanitiser the pollers use, which strips the NUL

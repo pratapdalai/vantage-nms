@@ -151,15 +151,58 @@ Four things are worth knowing before you point an estate at them:
   back rather than a year ahead. A claim more than 48 hours out is abandoned in favour
   of the receipt time, but the skew is recorded and shown next to the event — a device
   whose clock is wrong is itself a finding.
-- **Events are stored and queryable, but no rule fires on one yet.** Turning an event
-  into an alert is a judgement about what matters, and it belongs with the rule engine.
-  Until then, treat the Events page as the place you look after an alert, not the thing
-  that raises it.
+- **An event can raise an alert, but only an attributed one.** Events from an address
+  no device claims are still stored and still listed — they are how you find the device
+  somebody forgot to add — but a rule will not fire on them, because otherwise anybody
+  who could reach the port could manufacture an alert. See section 6.
 
 Retention is `retention.event_days` (180 by default) and drops whole partitions, like
 metrics. Plan disk from the volume on the page: a chatty estate at `debug` can produce
 more rows in a day than polling produces in a month, which is itself an argument for
 configuring the devices to send `informational` and above.
+
+## 6. Turning an event into an alert
+
+Alert rules → **New event rule**. An event rule lives beside the metric rules and has
+the same scope, severity, suppression and maintenance behaviour; what differs is that
+there is nothing to compare. A metric rule asks *is the latest value above 80?* An event
+has no latest value, so an event rule asks *did this happen N times in a window?* — and
+the count is the whole condition.
+
+Six starter rules ship already written, per tenant: interface flapping, interface down,
+BGP adjacency lost, configuration written on IOS, configuration committed on Junos, and
+a device reporting a restart. They are enabled, like the metric rules, and cost nothing
+until a listener is on — with no syslog and no trap port there are no events to count.
+Open one before writing your own; they are there to be read.
+
+Three decisions that have no default worth guessing:
+
+- **How it clears.** An event never says it is over — the absence of a `linkDown` is not
+  a `linkUp`. *Paired event* closes the alert when the matching clearing event arrives,
+  and is the only mode that closes on evidence; prefer it wherever the device sends one.
+  *Window* closes when the matching events simply stop arriving, which is the noise
+  stopping and not the fault being fixed. *Manual* closes only when a person closes it,
+  from the alert itself, and that close is written to the audit trail under
+  `alert.close`.
+- **What it groups by.** *Per device* raises one alert for the device. *Per interface*
+  raises one per port, taken from the `if_index` varbind on a trap or from a capture
+  group in the message pattern on syslog. If the port is not in inventory the alert is
+  still raised against the device with the key recorded — a trap for a port nobody
+  discovered is a finding, not something to discard.
+- **How wide the window is.** Between one minute and twenty-four hours. Counting is in
+  *event* time, not in collector cycles, so a slow or restarted collector does not change
+  the verdict.
+
+**Preview before you save.** The editor replays the window you chose over the events
+already stored and tells you how many times the rule would have fired and on which
+devices, with the matching messages. It warns rather than refuses when a draft looks
+wrong — a pattern that looks like a Cisco mnemonic (`%SYS-5-CONFIG_I`) is matched
+against the message body, where the mnemonic never appears; it is the syslog tag, and
+belongs in the tag field instead. An operator writing a deliberately unusual rule is
+usually right about their own network, so the editor says so and gets out of the way.
+
+One thing the preview cannot tell you: if the relevant listener is off, there are no
+events to count and the rule will sit at zero forever. It says that too.
 
 ## Scaling out
 

@@ -98,3 +98,33 @@ func (sel Selector) MatchesInterface(iface Interface) bool {
 	}
 	return true
 }
+
+// MatchesPushedInterface applies a selector to an interface that an event named, as
+// opposed to one the collector sampled.
+//
+// It differs from MatchesInterface in one place, and the difference is a hole this
+// product had: the test above excludes anything whose admin status is not known to be
+// up. For a metric rule that is right -- the sample arrived by polling, so the status
+// was polled alongside it, and "not up" means somebody shut the port.
+//
+// For an event it is wrong, and wrong in the worst direction. A device that has just
+// sent a linkDown about one of its ports is telling us something regardless of
+// whether we have got round to polling that port's admin status. Requiring a known-up
+// status meant an interface this product had in inventory but had not yet polled was
+// silently skipped, while an interface it had never heard of raised an alert against
+// the device. The port the collector knows a little about was treated worse than the
+// one it knows nothing about, and nothing anywhere said so.
+//
+// So only a known admin-down excludes. Unknown is not a decision anybody made.
+func (sel Selector) MatchesPushedInterface(iface Interface) bool {
+	if sel.PhysicalOnly && !iface.IsPhysical() {
+		return false
+	}
+	if !iface.Monitored {
+		return false
+	}
+	if iface.AdminStatus == IfDown {
+		return false
+	}
+	return true
+}

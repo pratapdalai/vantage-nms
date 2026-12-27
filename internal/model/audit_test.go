@@ -10,7 +10,7 @@ func TestAuditCatalogIsComplete(t *testing.T) {
 		AuditDiscoveryStart, AuditCredCreate, AuditCredDelete,
 		AuditUserCreate, AuditUserUpdate, AuditUserDisable, AuditUserEnable,
 		AuditUserDelete, AuditUserPwReset, AuditUserPwChange,
-		AuditEventSourceDecide,
+		AuditEventSourceDecide, AuditAlertClose,
 	}
 	for _, c := range codes {
 		info, ok := LookupAuditAction(c)
@@ -71,6 +71,10 @@ func TestSilencingActionsAreMarked(t *testing.T) {
 		// That is suppression, whatever it is filed under, and a reader asking why a
 		// night was quiet must find it beside the maintenance windows.
 		AuditEventSourceDecide,
+		// Closing an alert by hand removes it from the list with nothing to
+		// contradict it, which is the only way an event rule that clears manually
+		// ever ends.
+		AuditAlertClose,
 	}
 	for _, c := range mustSilence {
 		info, _ := LookupAuditAction(c)

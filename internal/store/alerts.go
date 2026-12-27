@@ -20,15 +20,17 @@ import (
 const ruleCols = `
 	id, tenant_id, name, description, enabled, target_kind, metric, comparison,
 	threshold, for_duration_sec, clear_duration_sec, severity, selector,
-	created_at, updated_at`
+	created_at, updated_at, kind, event_match, clear_match, window_sec, clear_mode`
 
 func scanRule(row pgx.Row) (model.AlertRule, error) {
 	var r model.AlertRule
-	var forSec, clearSec int
-	var sel []byte
+	var forSec, clearSec, windowSec int
+	var sel, match, clearMatch []byte
+	var clearMode string
 	err := row.Scan(&r.ID, &r.TenantID, &r.Name, &r.Description, &r.Enabled,
 		&r.TargetKind, &r.Metric, &r.Comparison, &r.Threshold,
-		&forSec, &clearSec, &r.Severity, &sel, &r.CreatedAt, &r.UpdatedAt)
+		&forSec, &clearSec, &r.Severity, &sel, &r.CreatedAt, &r.UpdatedAt,
+		&r.Kind, &match, &clearMatch, &windowSec, &clearMode)
 	if err != nil {
 		return r, err
 	}
@@ -37,7 +39,51 @@ func scanRule(row pgx.Row) (model.AlertRule, error) {
 	if len(sel) > 0 {
 		_ = json.Unmarshal(sel, &r.Selector)
 	}
+	// A rule stored before this column existed is a metric rule; the column defaults
+	// say so, but a row written by hand might not.
+	if r.Kind == "" {
+		r.Kind = model.RuleMetric
+	}
+	if r.Kind == model.RuleEvent {
+		spec := model.EventSpec{
+			Window: time.Duration(windowSec) * time.Second,
+			Clear:  model.ClearMode(clearMode),
+		}
+		// A failed unmarshal here must not silently yield a rule that matches
+		// everything: an EventSpec with an empty match is refused by the engine, which
+		// skips the rule and says so, rather than firing on every event received.
+		if err := json.Unmarshal(match, &spec.Match); err != nil {
+			return r, fmt.Errorf("rule %d: event_match is not readable: %w", r.ID, err)
+		}
+		if spec.Clear == model.ClearMatch {
+			var cm model.EventMatch
+			if err := json.Unmarshal(clearMatch, &cm); err != nil {
+				return r, fmt.Errorf("rule %d: clear_match is not readable: %w", r.ID, err)
+			}
+			spec.ClearMatch = &cm
+		}
+		r.Event = &spec
+	}
 	return r, nil
+}
+
+// ruleStorage flattens a rule's event half into the columns it is stored in. A metric
+// rule stores the inert values the CHECK constraint requires of it.
+func ruleStorage(r model.AlertRule) (match, clearMatch []byte, windowSec int, clearMode string, err error) {
+	match, clearMatch = []byte(`{}`), []byte(`{}`)
+	if r.Kind != model.RuleEvent || r.Event == nil {
+		return match, clearMatch, 0, "", nil
+	}
+	spec := r.Event.Normalise()
+	if match, err = json.Marshal(spec.Match); err != nil {
+		return nil, nil, 0, "", err
+	}
+	if spec.Clear == model.ClearMatch && spec.ClearMatch != nil {
+		if clearMatch, err = json.Marshal(spec.ClearMatch); err != nil {
+			return nil, nil, 0, "", err
+		}
+	}
+	return match, clearMatch, int(spec.Window / time.Second), string(spec.Clear), nil
 }
 
 // ListAlertRules returns rules for a tenant, optionally only the enabled ones.
@@ -82,18 +128,29 @@ func (s *Store) SaveAlertRule(ctx context.Context, r model.AlertRule) (model.Ale
 	if err != nil {
 		return r, err
 	}
+	match, clearMatch, windowSec, clearMode, err := ruleStorage(r)
+	if err != nil {
+		return r, err
+	}
+	kind := r.Kind
+	if kind == "" {
+		kind = model.RuleMetric
+	}
+
 	if r.ID > 0 {
 		row := s.pool.QueryRow(ctx, `
 			UPDATE alert_rules SET
 				name=$3, description=$4, enabled=$5, target_kind=$6, metric=$7,
 				comparison=$8, threshold=$9, for_duration_sec=$10,
-				clear_duration_sec=$11, severity=$12, selector=$13, updated_at=now()
+				clear_duration_sec=$11, severity=$12, selector=$13, kind=$14,
+				event_match=$15, clear_match=$16, window_sec=$17, clear_mode=$18,
+				updated_at=now()
 			WHERE tenant_id=$1 AND id=$2
 			RETURNING `+ruleCols,
 			r.TenantID, r.ID, r.Name, r.Description, r.Enabled, string(r.TargetKind),
 			r.Metric, string(r.Comparison), r.Threshold,
 			int(r.ForDuration.Seconds()), int(r.ClearDuration.Seconds()),
-			string(r.Severity), sel)
+			string(r.Severity), sel, string(kind), match, clearMatch, windowSec, clearMode)
 		out, err := scanRule(row)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return out, ErrNotFound
@@ -104,13 +161,13 @@ func (s *Store) SaveAlertRule(ctx context.Context, r model.AlertRule) (model.Ale
 	row := s.pool.QueryRow(ctx, `
 		INSERT INTO alert_rules (tenant_id, name, description, enabled, target_kind,
 			metric, comparison, threshold, for_duration_sec, clear_duration_sec,
-			severity, selector)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			severity, selector, kind, event_match, clear_match, window_sec, clear_mode)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 		RETURNING `+ruleCols,
 		r.TenantID, r.Name, r.Description, r.Enabled, string(r.TargetKind),
 		r.Metric, string(r.Comparison), r.Threshold,
 		int(r.ForDuration.Seconds()), int(r.ClearDuration.Seconds()),
-		string(r.Severity), sel)
+		string(r.Severity), sel, string(kind), match, clearMatch, windowSec, clearMode)
 	return scanRule(row)
 }
 

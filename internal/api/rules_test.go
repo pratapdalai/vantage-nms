@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -404,7 +405,36 @@ func TestRuleReadAndWriteShapesAgree(t *testing.T) {
 	// are the server's to set -- but only for those.
 	serverOwned := map[string]bool{
 		"id": true, "tenant_id": true, "created_at": true, "updated_at": true,
+		// Derived from the rule for display. A client cannot set it, and writing one
+		// back is harmless because nothing reads it on the way in.
+		"explains": true,
 	}
+	// The same property at the level a client actually meets it. The decoder rejects
+	// unknown fields, so a rule read from the API and written straight back must not
+	// be refused as malformed -- which is what happened the first time event rules
+	// added a derived field to the read shape, and the only symptom was "malformed
+	// request body" with nothing saying which field.
+	t.Run("the write side accepts the read side verbatim", func(t *testing.T) {
+		emitted, err := json.Marshal(ruleViewOf(model.AlertRule{
+			Kind: model.RuleEvent, TargetKind: model.TargetInterface,
+			Metric: model.MetricEventCount, Comparison: model.CmpGTE, Threshold: 3,
+			Severity: model.SevMajor,
+			Event: &model.EventSpec{
+				Match:  model.EventMatch{TrapOIDs: []string{"1.3.6.1.6.3.1.1.5.3"}},
+				Window: 10 * time.Minute, Clear: model.ClearWindow,
+			},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec := json.NewDecoder(bytes.NewReader(emitted))
+		dec.DisallowUnknownFields()
+		var back ruleRequest
+		if err := dec.Decode(&back); err != nil {
+			t.Fatalf("the API will not accept its own output: %v\n%s", err, emitted)
+		}
+	})
+
 	for key := range readable {
 		if !writable[key] && !serverOwned[key] {
 			t.Errorf("%q is returned but cannot be written; either expose it for writing "+

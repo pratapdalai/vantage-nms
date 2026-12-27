@@ -25,6 +25,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,6 +118,74 @@ type evalContext struct {
 	// visible rather than stopped working. Computed once per cycle, because it is a
 	// property of the whole estate and every per-device decision has to agree with it.
 	collectorScope collectorScopeAssessment
+
+	// byIfIndex and byIfName resolve an event's grouping key onto an interface row.
+	// Built once, lazily, from the interfaces already loaded for the cycle: an event
+	// rule that groups per port does this lookup for every group it finds, and doing
+	// it as a query would put one round trip per port on an estate-wide link storm --
+	// exactly when the cycle has least time to spare.
+	byIfIndex map[ifKey]int64
+	byIfName  map[ifNameKey]int64
+}
+
+// ifKey and ifNameKey are the two ways an event names an interface: the ifIndex a trap
+// carried, and the name a log line printed.
+type ifKey struct {
+	deviceID int64
+	ifIndex  int
+}
+
+type ifNameKey struct {
+	deviceID int64
+	name     string
+}
+
+// indexInterfaces builds the lookups on first use.
+func (ec *evalContext) indexInterfaces() {
+	if ec.byIfIndex != nil {
+		return
+	}
+	ec.byIfIndex = make(map[ifKey]int64, len(ec.interfaces))
+	ec.byIfName = make(map[ifNameKey]int64, len(ec.interfaces))
+	for id, iface := range ec.interfaces {
+		ec.byIfIndex[ifKey{iface.DeviceID, iface.IfIndex}] = id
+		ec.byIfName[ifNameKey{iface.DeviceID, strings.ToLower(iface.Name)}] = id
+	}
+}
+
+// interfaceForKey resolves an event group's key onto an interface of that device.
+//
+// The key is whatever the event carried: an ifIndex from a trap, or the first capture
+// group of the rule's pattern from a log line. Both are matched exactly -- an index
+// against the collected ifIndex, a name against the collected name, case-insensitively
+// because equipment is inconsistent about it and nothing else.
+//
+// Returning nil is a normal outcome, not a failure. A trap can name an interface this
+// product has never collected -- a port added since the last discovery, or one on a
+// line card the driver does not walk -- and the honest response is an alert against
+// the device that says which index it was about, rather than either dropping the event
+// or attaching it to whichever interface looks closest.
+func (ec *evalContext) interfaceForKey(deviceID int64, key string) *model.Interface {
+	if key == "" {
+		return nil
+	}
+	ec.indexInterfaces()
+
+	if idx, err := strconv.Atoi(key); err == nil {
+		if id, ok := ec.byIfIndex[ifKey{deviceID, idx}]; ok {
+			iface := ec.interfaces[id]
+			return &iface
+		}
+		// A numeric key that matches no ifIndex is not then tried as a name: an
+		// interface literally called "7" would otherwise capture every trap about
+		// index 7 on a device that has no such port.
+		return nil
+	}
+	if id, ok := ec.byIfName[ifNameKey{deviceID, strings.ToLower(key)}]; ok {
+		iface := ec.interfaces[id]
+		return &iface
+	}
+	return nil
 }
 
 // collectorScopeAssessment is the per-cycle verdict on estate-wide loss of visibility.
@@ -365,6 +434,9 @@ func (e *Engine) reconcileCollectorScope(ctx context.Context, ec *evalContext, r
 
 // evaluateRule evaluates one rule across all of its targets.
 func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.AlertRule, rep *Report) error {
+	if rule.Kind == model.RuleEvent {
+		return e.evaluateEventRule(ctx, ec, rule, rep)
+	}
 	switch rule.TargetKind {
 	case model.TargetDevice:
 		samples, err := e.st.LatestDeviceMetricAll(ctx, ec.tenantID, rule.Metric, e.cfg.DataWindow)
@@ -379,7 +451,8 @@ func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.A
 			}
 			seen[s.DeviceID] = true
 			rep.TargetsEvaluated++
-			if err := e.applyCondition(ctx, ec, rule, dev, nil, s.Value, rep); err != nil {
+			obs := metricObservation(rule, dev, nil, s.Value)
+			if err := e.applyCondition(ctx, ec, rule, dev, nil, obs, rep); err != nil {
 				return err
 			}
 		}
@@ -394,7 +467,8 @@ func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.A
 				}
 				if dev.Status == model.StatusDown || dev.Status == model.StatusUnreachable {
 					rep.TargetsEvaluated++
-					if err := e.applyCondition(ctx, ec, rule, dev, nil, 0, rep); err != nil {
+					obs := metricObservation(rule, dev, nil, 0)
+					if err := e.applyCondition(ctx, ec, rule, dev, nil, obs, rep); err != nil {
 						return err
 					}
 				}
@@ -422,7 +496,8 @@ func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.A
 				continue
 			}
 			rep.TargetsEvaluated++
-			if err := e.applyCondition(ctx, ec, rule, dev, &iface, s.Value, rep); err != nil {
+			obs := metricObservation(rule, dev, &iface, s.Value)
+			if err := e.applyCondition(ctx, ec, rule, dev, &iface, obs, rep); err != nil {
 				return err
 			}
 		}
@@ -430,10 +505,279 @@ func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.A
 	return nil
 }
 
+// observation is one evaluated condition on one target: the number, the verdict, and
+// the identity of the alert it belongs to.
+//
+// It exists so that there is exactly one alert state machine. A metric rule's verdict
+// comes from comparing the latest sample against a threshold; an event rule's comes
+// from counting matching events in a window and, depending on the clearing mode,
+// holding that verdict past the window. Those are different questions, and everything
+// after them -- deduplication, hold-down, hysteresis, suppression, enrichment, how a
+// device's status is reflected -- is identical, and should be identically implemented
+// or it will drift.
+type observation struct {
+	// value is what gets stored on the alert, and what the summary quotes.
+	value float64
+	// breaching is the verdict. The state machine does not recompute it.
+	breaching bool
+	// fingerprint identifies the (rule, target) pair.
+	fingerprint string
+	// summary is the line an operator reads first.
+	summary string
+	// extra is merged into the alert's enrichment at open time.
+	extra map[string]any
+}
+
+// metricObservation evaluates a threshold rule against one sample.
+func metricObservation(rule model.AlertRule, dev model.Device, iface *model.Interface, value float64) observation {
+	return observation{
+		value:       value,
+		breaching:   rule.Comparison.Eval(value, rule.Threshold),
+		fingerprint: Fingerprint(rule.ID, dev.ID, iface),
+		summary:     summarise(rule, dev, iface, value),
+	}
+}
+
+// evaluateEventRule counts matching events and advances the same state machine.
+//
+// Three things here are not shared with the metric path, and each is a consequence of
+// what an event is:
+//
+//   - The verdict can outlive the evidence. A metric rule's condition is false as soon
+//     as a sample says so. An event rule in "match" or "manual" clearing mode holds
+//     its alert open after the window has emptied, because nothing in an empty window
+//     says the fault is over -- only a clearing event or a person does.
+//
+//   - The target can be a port this product has never collected. A trap names an
+//     ifIndex, and the alert is raised against the device with the index recorded on
+//     it when nothing in inventory matches, rather than being dropped or attached to
+//     the wrong port.
+//
+//   - A rule that cannot be evaluated is reported, not skipped quietly. A pattern
+//     PostgreSQL rejects would otherwise turn into a rule that looks enabled, looks
+//     healthy, and has never once fired.
+func (e *Engine) evaluateEventRule(ctx context.Context, ec *evalContext, rule model.AlertRule, rep *Report) error {
+	if rule.Event == nil {
+		return fmt.Errorf("rule %q is an event rule with nothing to match", rule.Name)
+	}
+	if rule.Event.Match.Empty() {
+		// Refused rather than evaluated. An empty match selects every event received,
+		// so this rule would raise an alert for every device that has ever sent
+		// anything -- and it is cheaper to say so than to let the engine prove it.
+		return fmt.Errorf("rule %q has an empty match and was not evaluated", rule.Name)
+	}
+
+	// How far back to look for a clearing event: from the oldest alert this rule
+	// still has open, since one that arrived before that cannot be about it.
+	var oldestOpen *time.Time
+	if rule.Event.Clear == model.ClearMatch {
+		t, err := e.st.OldestOpenAlertFor(ctx, ec.tenantID, rule.ID)
+		if err != nil {
+			return fmt.Errorf("oldest open alert: %w", err)
+		}
+		oldestOpen = t
+	}
+
+	win := store.EventWindowFor(rule, ec.now, oldestOpen)
+	groups, err := e.st.EvaluateEventRule(ctx, ec.tenantID, rule, win)
+	if err != nil {
+		return err
+	}
+
+	// The alerts this rule already holds open, for every clearing mode.
+	//
+	// A group only exists where at least one matching event is still inside the
+	// window, so an alert whose window has emptied entirely has no group to drive the
+	// state machine from. It was tempting to load these only for the modes that
+	// outlive their window -- and wrong: without them a rule that closes on its window
+	// never closes at all, because the moment the last event ages out, the alert stops
+	// being visited. The harness caught exactly that.
+	open, err := e.st.OpenAlertsForRule(ctx, ec.tenantID, rule.ID)
+	if err != nil {
+		return fmt.Errorf("open alerts: %w", err)
+	}
+
+	occurrences := rule.Occurrences()
+	seen := make(map[string]bool, len(groups))
+
+	for _, g := range groups {
+		dev, ok := ec.devices[g.DeviceID]
+		if !ok || !matchesDevice(rule.Selector, dev) {
+			continue
+		}
+
+		var iface *model.Interface
+		if rule.GroupsByInterface() {
+			iface = ec.interfaceForKey(g.DeviceID, g.Key)
+			// A scope that names interfaces can only be applied to one that was
+			// resolved. An unresolved key is let through: refusing it would silently
+			// drop every event about a port the collector has not walked yet, which
+			// is the opposite of what an interface-scoped rule is for.
+			//
+			// The pushed variant of the test is used deliberately -- see the model
+			// method for what it does differently and why the ordinary one was wrong
+			// here.
+			if iface != nil && !matchesPushedInterface(rule.Selector, *iface) {
+				continue
+			}
+		}
+
+		fp := EventFingerprint(rule.ID, g.DeviceID, g.Key)
+		seen[fp] = true
+		rep.TargetsEvaluated++
+
+		breaching := g.Count >= occurrences
+		switch rule.Event.Clear {
+		case model.ClearMatch:
+			switch {
+			case g.Cleared():
+				// A clearing event arrived after the last matching one. This is the
+				// only path in the whole engine that resolves an alert on evidence
+				// that the fault ended, rather than on the absence of evidence that
+				// it continues.
+				breaching = false
+			case openHas(open, fp):
+				breaching = true
+			}
+		case model.ClearManual:
+			if openHas(open, fp) {
+				breaching = true
+			}
+		}
+
+		obs := observation{
+			value:       float64(g.Count),
+			breaching:   breaching,
+			fingerprint: fp,
+			summary:     eventSummary(rule, dev, iface, g),
+			extra:       eventEnrichment(rule, g, iface),
+		}
+		if err := e.applyCondition(ctx, ec, rule, dev, iface, obs, rep); err != nil {
+			return err
+		}
+	}
+
+	// Alerts with no group at all this cycle: every matching event has aged out of the
+	// window, so there is nothing left to count.
+	//
+	// What that means depends entirely on the clearing mode, and getting it wrong is
+	// invisible in both directions. Resolving a paired or manual alert here would make
+	// the product close a linkDown because the network went quiet, which is the exact
+	// mistake those modes exist to avoid; not resolving a window-mode alert leaves it
+	// open for ever, and within a week the alert list is useless.
+	if rule.Event.Clear == model.ClearWindow {
+		for fp, a := range open {
+			if seen[fp] {
+				continue
+			}
+			if err := e.st.ResolveAlert(ctx, a.ID); err != nil {
+				return err
+			}
+			rep.Resolved++
+		}
+	}
+	return nil
+}
+
+// openHas reports whether a rule already holds an alert under this fingerprint.
+func openHas(open map[string]model.Alert, fp string) bool {
+	_, ok := open[fp]
+	return ok
+}
+
+// eventSummary writes the line an operator reads first about an event alert.
+//
+// It quotes the event rather than only counting it. "6 matching events" tells somebody
+// to go and look; "6 × linkDown on Gi0/3, most recently: <the message>" is usually
+// enough to act on without looking at anything.
+func eventSummary(rule model.AlertRule, dev model.Device, iface *model.Interface, g store.EventRuleGroup) string {
+	target := dev.Hostname
+	switch {
+	case iface != nil:
+		target = dev.Hostname + " " + iface.Name
+		if iface.Alias != "" {
+			target += " (" + iface.Alias + ")"
+		}
+	case rule.GroupsByInterface() && g.Key != "":
+		// The port could not be resolved, so the key is reported as the key it is
+		// rather than dressed up as an interface name.
+		target = dev.Hostname + " ifIndex " + g.Key
+	}
+
+	var b strings.Builder
+	b.WriteString(target)
+	b.WriteString(": ")
+	if g.Count == 1 {
+		b.WriteString(rule.Event.Match.Describe())
+	} else {
+		fmt.Fprintf(&b, "%d × %s in %s", g.Count, rule.Event.Match.Describe(),
+			model.CompactDuration(rule.Event.Window))
+	}
+	if g.SampleText != "" {
+		b.WriteString(" — ")
+		b.WriteString(trimForSummary(g.SampleText))
+	}
+	return b.String()
+}
+
+// maxSummaryQuote bounds how much of an event the summary quotes. A syslog message can
+// run to kilobytes, and a summary is read in a list.
+const maxSummaryQuote = 160
+
+func trimForSummary(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= maxSummaryQuote {
+		return s
+	}
+	return s[:maxSummaryQuote] + "…"
+}
+
+// eventEnrichment records what the alert was raised on, in terms a responder can act
+// on without having to reconstruct the query themselves.
+func eventEnrichment(rule model.AlertRule, g store.EventRuleGroup, iface *model.Interface) map[string]any {
+	enr := map[string]any{
+		"kind":              "event_rule",
+		"matched":           g.Count,
+		"occurrence_target": rule.Occurrences(),
+		"window":            model.CompactDuration(rule.Event.Window),
+		"matches":           rule.Event.Match.Describe(),
+		// Said plainly, because the three clearing modes mean three different things
+		// about what a resolution is evidence of, and a responder reading this alert
+		// in a week has no other way to know which one applied.
+		"closes":           string(rule.Event.Clear),
+		"closes_explained": rule.Event.Clear.Describe(),
+	}
+	if !g.First.IsZero() {
+		enr["first_event"] = g.First.UTC().Format(time.RFC3339)
+	}
+	if !g.Last.IsZero() {
+		enr["last_event"] = g.Last.UTC().Format(time.RFC3339)
+	}
+	if g.SampleText != "" {
+		enr["sample"] = g.SampleText
+	}
+	if g.SampleID != 0 {
+		enr["sample_event_id"] = g.SampleID
+	}
+	if g.Key != "" {
+		enr["group_key"] = g.Key
+		if rule.GroupsByInterface() && iface == nil {
+			// The honest version of "we do not know which port this is". Without it
+			// the alert would name a device and silently lose the only identifying
+			// detail the device sent.
+			enr["interface_unresolved"] = true
+			enr["interface_note"] = "No interface with that index or name is in " +
+				"inventory for this device. Run discovery if the port is new."
+		}
+	}
+	return enr
+}
+
 // applyCondition advances the alert state machine for one target.
-func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device, iface *model.Interface, value float64, rep *Report) error {
-	breaching := rule.Comparison.Eval(value, rule.Threshold)
-	fp := Fingerprint(rule.ID, dev.ID, iface)
+func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device, iface *model.Interface, obs observation, rep *Report) error {
+	breaching := obs.breaching
+	value := obs.value
+	fp := obs.fingerprint
 
 	existing, err := e.st.GetOpenAlertByFingerprint(ctx, ec.tenantID, fp)
 	hasExisting := err == nil
@@ -510,7 +854,7 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 		Metric:            rule.Metric,
 		Value:             value,
 		Threshold:         rule.Threshold,
-		Summary:           summarise(rule, dev, iface, value),
+		Summary:           obs.summary,
 		SuppressReason:    reason,
 		SuppressedBy:      suppressedBy,
 		RootCauseDeviceID: rootCause,
@@ -526,6 +870,9 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 		alert.FiredAt = &t
 	}
 	alert.Enrichment = e.enrich(ctx, ec, dev, iface, reason, rootCause)
+	for k, v := range obs.extra {
+		alert.Enrichment[k] = v
+	}
 
 	if _, err := e.st.InsertAlert(ctx, alert); err != nil {
 		// A concurrent evaluator may have inserted the same fingerprint; the unique
@@ -723,6 +1070,19 @@ func Fingerprint(ruleID, deviceID int64, iface *model.Interface) string {
 		return fmt.Sprintf("r%d:d%d:i%d", ruleID, deviceID, iface.ID)
 	}
 	return fmt.Sprintf("r%d:d%d", ruleID, deviceID)
+}
+
+// EventFingerprint identifies an event rule's alert.
+//
+// The grouping key is part of the identity rather than the interface id, because a key
+// can be about a port that is not in inventory. Keying on the resolved interface would
+// merge every unresolved port on a device into one alert, so a switch reporting four
+// unknown indexes would produce one alert that counted all four and named none.
+func EventFingerprint(ruleID, deviceID int64, key string) string {
+	if key == "" {
+		return fmt.Sprintf("r%d:d%d", ruleID, deviceID)
+	}
+	return fmt.Sprintf("r%d:d%d:k%s", ruleID, deviceID, key)
 }
 
 // summarise writes the one-line description an operator reads first.
