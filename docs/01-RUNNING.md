@@ -47,6 +47,9 @@ On start it will:
 4. Create the bootstrap admin if the users table is empty.
 5. Start the poller, the alerting engine, the discovery worker, the HTTP server, and
    the syslog and trap listeners if they are enabled — they are not, by default.
+6. Start the configuration backup scheduler if it is enabled — it is not, by default.
+   When it is, it logs the host-key policy it is running under, and warns loudly if
+   that policy is `insecure` or the legacy SSH algorithms are on.
 
 Then open `http://localhost:8080`.
 
@@ -204,6 +207,72 @@ usually right about their own network, so the editor says so and gets out of the
 One thing the preview cannot tell you: if the relevant listener is off, there are no
 events to count and the rule will sit at zero forever. It says that too.
 
+## 7. Keeping the configurations
+
+Configuration backup is **off by default**, and for a sharper reason than the listeners
+above: turning it on makes the collector log in to every device with a privileged
+account and store what it reads. One running configuration carries the enable secret,
+every local account's hash, the SNMP communities and the RADIUS and TACACS keys, so an
+estate's worth of them in one table is the most valuable object this product will ever
+hold. Creating it is the operator's decision.
+
+```
+VANTAGE_BACKUP_ENABLED=1
+VANTAGE_BACKUP_INTERVAL=24h          # per device; the floor is 5m and the server refuses less
+VANTAGE_BACKUP_HOST_KEY_POLICY=tofu  # tofu | strict | insecure
+```
+
+Then attach an **SSH credential** — Settings → Credentials, kind `ssh`, with a username
+and either a password or a private key, plus an enable password where the platform needs
+one — and set it on the devices. A device with no SSH credential is reported as
+**skipped**, never as failed. That distinction runs through the whole subsystem: an
+estate where two hundred devices have no credential is a setup problem, and reporting it
+as two hundred failures buries the three devices that are actually broken. The same is
+true of a platform this build has no configuration commands for; it is a gap in the
+product, and it says so.
+
+What is stored, and what you are shown, are deliberately not the same thing:
+
+- **The stored artifact is the device's raw configuration**, sealed with the same
+  envelope encryption as the credentials themselves. A backup you normalised is not a
+  backup you can restore.
+- **Every screen serves a redacted rendering**, in which each secret is replaced by a
+  keyed fingerprint — `[secret:password:a19f3c]`. It is keyed, per tenant, so that the
+  common strings cannot be recognised from a wordlist, and it is a fingerprint rather
+  than a constant mask so that a *rotation is still visible*: an unchanged secret renders
+  identically between two versions and a rotated one does not, without the value ever
+  reaching the page. Configuration search runs over this copy too, so searching for a
+  community string finds the mask and never the value.
+- **The real bytes are an administrator-only download**, from the version viewer on the
+  device page. The audit row is written *before* the body is read, and the read is
+  refused if that write fails.
+
+Three behaviours worth knowing before the first capture:
+
+- **Volatile lines are stripped before anything is compared.** Cisco rewrites
+  `! Last configuration change at …`, the byte count and `ntp clock-period`
+  continuously; a product that compared raw text would report a change on every device
+  on every cycle, and within a week nobody would open the page. The content hash is
+  taken over the normalised, redacted text — exactly what a diff is computed from — so
+  "the hash differs" and "the diff is non-empty" are one statement, never two.
+- **Running versus startup is a finding.** Where a platform has both, a mismatch is
+  reported as unsaved work, because the difference is what a reload will throw away. On
+  a platform with no separate startup configuration it is reported as *nothing to
+  compare* rather than as saved.
+- **The SSH host key is recorded on first contact and pinned after that.** Under `tofu`
+  a device that later presents a different key has its backup refused until an
+  administrator clears the record from the device page, and the refusal names both
+  fingerprints. That is what a replaced switch looks like — and also what an
+  interception looks like, which is why the product will not guess. `strict` refuses
+  first contact too, for an estate that provisions keys in advance.
+
+With `follow_change_events` on, a device that logs a configuration change (the
+`%SYS-5-CONFIG_I` the syslog listener is already receiving) is captured shortly
+afterwards instead of at its next interval, and the author named in that message is
+what the change list attributes the version to. Where no message arrives the change is
+recorded with **nobody named** rather than with the product's own name, because a trail
+that invents an author is worse than one that admits a gap.
+
 ## Scaling out
 
 The binary is stateless. Run more of it against the same database:
@@ -260,6 +329,19 @@ The binary is stateless. Run more of it against the same database:
   removing a tenant does not cascade that tenant's history away. Plan disk for it, and
   take it in a database dump rather than through the CSV export, which is a bounded
   report rather than a backup.
+- **A configuration backup is one SSH login per device per interval.** Raise
+  `backup.workers` before shortening the interval. Equipment that logs every login will
+  log every capture, which is worth knowing before pointing this at a thousand devices
+  with a five-minute interval — the server refuses anything under five minutes for that
+  reason.
+- **Configuration retention is counted, not aged.** `retention.config_versions` keeps
+  the last N per device and kind; the newest version and version 1 are never dropped,
+  and `retention.config_days` adds an age limit only if you set one. Backup *attempt*
+  records are aged instead, at `retention.backup_run_days`, because an old attempt
+  answers no question once the device's standing position has moved on.
+- **Losing the key file loses the configurations too.** They are sealed under the same
+  key-encryption key as the device credentials. The redacted copy survives, which means
+  search and diff keep working, but the restorable bytes do not.
 - **Device support is data.** Point `-driver-dir` at a directory of YAML definitions to
   add a platform without a release. Settings lists what is loaded and where each
   driver came from.

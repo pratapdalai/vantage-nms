@@ -1119,3 +1119,191 @@ tbody tr.clickable:hover { background: var(--surface-2); }
     border: 1px solid CanvasText; color: CanvasText;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Configuration backup and diff
+   ---------------------------------------------------------------------------
+   Two rules shape everything below.
+
+   A diff must be readable without colour. The tinted row is a convenience; the
+   +/- in the gutter is the statement, which is what survives a colour-blind
+   reader, a printout and forced-colors mode. Text in a changed line keeps the
+   normal ink -- it is configuration, and configuration has to be legible before
+   it is decorated.
+
+   A masked credential must look masked. [secret:password:a19f3c] is drawn as a
+   token rather than left to pass for a value, because the one failure that
+   matters here is somebody reading a redacted configuration as if it were the
+   real thing and pasting it into a device. */
+
+.card-note-inset { padding: 12px 16px 0; margin-top: 0; }
+
+/* Written against `input`, not the class alone: the base control rule is
+   `input:not([type])`, which is one specificity point higher than a bare class, so a
+   class-only width is simply ignored and the box stretches to the full row. */
+input.cfg-search { width: 240px; }
+input.cfg-pattern { flex: 1; width: auto; min-width: 220px; }
+
+.cfg-note {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  border-left: 2px solid var(--accent);
+  padding: 2px 0 2px 10px;
+}
+
+.cfg-error {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cfg-match { font-size: 12px; overflow-wrap: anywhere; }
+
+/* A text control that reads as a link: used where the page offers an example to
+   try rather than an action to take. */
+.link-btn {
+  font: inherit; padding: 0; border: 0; background: none;
+  color: var(--accent); cursor: pointer; text-decoration: underline;
+}
+
+.cfg-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px 16px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+.cfg-fact-label {
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--text-tertiary); margin-bottom: 4px;
+}
+
+.cfg-subhead {
+  font-size: 12.5px; font-weight: 600; color: var(--text-secondary);
+  text-transform: uppercase; letter-spacing: 0.05em;
+  margin: 20px 0 8px;
+}
+
+.cfg-viewer {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.cfg-text {
+  margin: 0;
+  max-height: 460px;
+  overflow: auto;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.cfg-text-line { display: flex; gap: 10px; padding: 0 10px; white-space: pre-wrap; }
+.cfg-text-no {
+  flex: none; width: 44px; text-align: right;
+  color: var(--text-tertiary); font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+/* The product's own masking, drawn so it cannot be mistaken for a value. The
+   fingerprint is keyed, so an unchanged secret renders identically between two
+   versions and a rotated one does not -- which is how a diff reports a rotation
+   without ever carrying the credential. */
+.secret-token {
+  font-family: var(--mono);
+  font-size: 0.95em;
+  padding: 0 3px;
+  border-radius: 3px;
+  border: 1px dashed var(--accent);
+  background: var(--accent-wash);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.diff-summary {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  font-size: 12.5px;
+}
+.diff-count { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+.diff-count-add { color: var(--good-ink); }
+.diff-count-del { color: var(--critical-ink); }
+
+.diff-clipped {
+  font-size: 12px; line-height: 1.5; color: var(--text-secondary);
+  border: 1px solid var(--warning); border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  padding: 8px 11px;
+}
+
+.diff {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: auto;
+  max-height: 560px;
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.diff-hunk + .diff-hunk { border-top: 1px solid var(--border); }
+
+/* The block a change sits in -- "interface GigabitEthernet1/0/3", "router bgp
+   65001". Without it a reader has to count context lines to find out which of
+   48 identical-looking ports they are looking at. */
+.diff-section {
+  display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap;
+  padding: 5px 10px;
+  background: var(--surface-3);
+  border-bottom: 1px solid var(--border);
+}
+.diff-range { color: var(--text-tertiary); font-size: 11px; }
+.diff-section-name { color: var(--text-primary); font-weight: 600; font-size: 11.5px; }
+.diff-section-top {
+  color: var(--text-tertiary); font-weight: 400; font-size: 11.5px;
+  font-family: var(--font);
+}
+
+.diff-line { display: flex; padding: 0 10px 0 0; white-space: pre-wrap; }
+.diff-no {
+  flex: none; width: 46px; padding-left: 6px;
+  text-align: right; color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums; user-select: none;
+}
+.diff-op {
+  flex: none; width: 18px; text-align: center;
+  user-select: none; font-weight: 700;
+}
+.diff-text { overflow-wrap: anywhere; }
+
+.diff-ctx { color: var(--text-secondary); }
+.diff-add {
+  background: color-mix(in srgb, var(--good) 12%, transparent);
+  box-shadow: inset 2px 0 0 var(--good);
+  color: var(--text-primary);
+}
+.diff-del {
+  background: color-mix(in srgb, var(--critical) 10%, transparent);
+  box-shadow: inset 2px 0 0 var(--critical);
+  color: var(--text-primary);
+}
+.diff-add .diff-op { color: var(--good-ink); }
+.diff-del .diff-op { color: var(--critical-ink); }
+
+@media (forced-colors: active) {
+  /* The tints disappear here, which is exactly why the gutter mark is the real
+     encoding and not an ornament. */
+  .diff-add, .diff-del { border-left: 3px solid CanvasText; }
+  .secret-token { border: 1px dashed CanvasText; color: CanvasText; }
+  .diff-section { border-bottom: 1px solid CanvasText; }
+}

@@ -17,7 +17,15 @@ export function Card({
           {actions}
         </header>
       )}
-      {bodyless ? children : (
+      {bodyless ? (
+        <>
+          {/* A note belongs on screen whether or not the card wraps its body in
+              padding. It used to be dropped on a bodyless card, which silently lost
+              the one sentence that told the reader what the table was for. */}
+          {note && <div className="card-note card-note-inset">{note}</div>}
+          {children}
+        </>
+      ) : (
         <div className="card-body">
           {note && <div className="card-note" style={{ marginTop: 0, marginBottom: 12 }}>{note}</div>}
           {children}

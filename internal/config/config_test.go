@@ -63,6 +63,40 @@ func TestTheShippedExampleActuallyLoads(t *testing.T) {
 	if got := cfg.Retention.EventDays; got != 180 {
 		t.Errorf("retention.event_days = %d, want 180", got)
 	}
+	if got := cfg.Retention.ConfigVersions; got != 50 {
+		t.Errorf("retention.config_versions = %d, want 50", got)
+	}
+	if got := cfg.Retention.BackupRunDays; got != 30 {
+		t.Errorf("retention.backup_run_days = %d, want 30", got)
+	}
+
+	// The backup section, whose nested ssh block is the one place in this file where
+	// the keys did NOT bind: SSHOptions shipped without yaml tags, so yaml.v3 matched
+	// the lowercased field names and a file setting host_key_policy was parsed,
+	// ignored, and left the collector trusting a key it had been told to pin. The
+	// loader validates that key by name and refuses to start on a value it does not
+	// recognise, which made the silence worse: the setting looked validated.
+	if got := cfg.Backup.Interval; got != 24*time.Hour {
+		t.Errorf("backup.interval = %v, want 24h as the example says", got)
+	}
+	if got := cfg.Backup.Workers; got != 4 {
+		t.Errorf("backup.workers = %d, want 4", got)
+	}
+	if got := cfg.Backup.AfterChangeDelay; got != 5*time.Minute {
+		t.Errorf("backup.after_change_delay = %v, want 5m", got)
+	}
+	if got := cfg.Backup.SSH.Port; got != 22 {
+		t.Errorf("backup.ssh.port = %d, want 22", got)
+	}
+	if got := cfg.Backup.SSH.CommandTimeout; got != 180*time.Second {
+		t.Errorf("backup.ssh.command_timeout = %v, want 180s", got)
+	}
+	if got := cfg.Backup.SSH.IdleTimeout; got != 1500*time.Millisecond {
+		t.Errorf("backup.ssh.idle_timeout = %v, want 1500ms", got)
+	}
+	if got := cfg.Backup.SSH.HostKeyPolicy; got != "tofu" {
+		t.Errorf("backup.ssh.host_key_policy = %q, want tofu", got)
+	}
 }
 
 // TestTheExampleDoesNotOpenAnUnauthenticatedPort guards the default that matters.
@@ -95,6 +129,20 @@ func TestTheExampleDoesNotOpenAnUnauthenticatedPort(t *testing.T) {
 	}
 	if len(cfg.Trap.Communities) != 0 {
 		t.Error("the example ships a working trap community; it must be blank")
+	}
+
+	// Configuration backup is the same decision one step further on: it logs in to
+	// every device with a privileged account and stores what it reads, and one running
+	// configuration carries the enable secret, every local account's hash and every
+	// community and key on the box. Creating that table is the operator's decision.
+	if cfg.Backup.Enabled {
+		t.Error("the example enables configuration backup; it must be opt-in")
+	}
+	if cfg.Backup.SSH.LegacyAlgorithms {
+		t.Error("the example turns on the legacy SSH algorithms; they weaken the collector's own connections")
+	}
+	if cfg.Backup.SSH.HostKeyPolicy == "insecure" {
+		t.Error("the example turns off host key checking")
 	}
 }
 
@@ -145,5 +193,101 @@ func TestEnvironmentOverridesTheFile(t *testing.T) {
 	}
 	if cfg.Ingest.PerSourceRate != 7.5 {
 		t.Errorf("per_source_rate = %v, want 7.5", cfg.Ingest.PerSourceRate)
+	}
+}
+
+// TestTheBackupSSHKeysBind pins the keys of the one block whose example values all
+// happen to equal the defaults, which is why the example-loads test above cannot see
+// whether they bound at all.
+//
+// SSHOptions shipped without yaml tags. yaml.v3 then matches the lowercased field name
+// -- "hostkeypolicy" -- so a file saying `host_key_policy: strict` parsed cleanly, was
+// ignored, and left the collector recording whatever key a device presented. The
+// loader validates that key by its documented name and refuses to start on a value it
+// does not recognise, so the setting looked more checked than it was. Every value here
+// differs from the default on purpose.
+func TestTheBackupSSHKeysBind(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vantage.yaml")
+	body := `
+database_url: "postgres://localhost/test"
+backup:
+  enabled: true
+  interval: 6h
+  workers: 9
+  batch_size: 33
+  after_change_delay: 90s
+  follow_change_events: false
+  ssh:
+    port: 2222
+    connect_timeout: 7s
+    command_timeout: 42s
+    idle_timeout: 250ms
+    host_key_policy: strict
+    legacy_algorithms: true
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("a file setting every backup key does not load: %v", err)
+	}
+
+	checks := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"backup.enabled", cfg.Backup.Enabled, true},
+		{"backup.interval", cfg.Backup.Interval, 6 * time.Hour},
+		{"backup.workers", cfg.Backup.Workers, 9},
+		{"backup.batch_size", cfg.Backup.BatchSize, 33},
+		{"backup.after_change_delay", cfg.Backup.AfterChangeDelay, 90 * time.Second},
+		{"backup.follow_change_events", cfg.Backup.FollowChangeEvents, false},
+		{"backup.ssh.port", cfg.Backup.SSH.Port, 2222},
+		{"backup.ssh.connect_timeout", cfg.Backup.SSH.ConnectTimeout, 7 * time.Second},
+		{"backup.ssh.command_timeout", cfg.Backup.SSH.CommandTimeout, 42 * time.Second},
+		{"backup.ssh.idle_timeout", cfg.Backup.SSH.IdleTimeout, 250 * time.Millisecond},
+		{"backup.ssh.host_key_policy", cfg.Backup.SSH.HostKeyPolicy, "strict"},
+		{"backup.ssh.legacy_algorithms", cfg.Backup.SSH.LegacyAlgorithms, true},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %v -- the key did not bind", c.name, c.got, c.want)
+		}
+	}
+}
+
+// TestAMistypedHostKeyPolicyRefusesToStart is the other half of the same concern. A
+// policy the server does not recognise must stop it, not fall back to a default: an
+// operator who wrote "pin" or "struct" asked for key checking and would otherwise get
+// trust-on-first-use while believing otherwise.
+func TestAMistypedHostKeyPolicyRefusesToStart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vantage.yaml")
+	body := "database_url: \"postgres://localhost/test\"\nbackup:\n  ssh:\n    host_key_policy: pinned\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("a host key policy of \"pinned\" was accepted; it must refuse to start")
+	}
+}
+
+// TestABackupIntervalBelowTheFloorRefusesToStart guards the other direction. Every
+// capture is an SSH login to a device, and a five-minute floor is already generous;
+// an interval of seconds would mean the collector spends its life logging in, and on
+// equipment that logs each login it would also fill the device's own log.
+func TestABackupIntervalBelowTheFloorRefusesToStart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vantage.yaml")
+	body := "database_url: \"postgres://localhost/test\"\nbackup:\n  enabled: true\n  interval: 30s\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("a 30s backup interval was accepted; the floor is 5m")
 	}
 }

@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import {
-  api, type Dependency, type Device, type Interface, type SeriesPoint,
+  api, type Dependency, type Device, type Interface, type SeriesPoint, type User,
 } from '../lib/api'
 import { Banner, Card, Spinner } from '../components/Primitives'
 import { DeviceStatusBadge, InterfaceStatusBadge } from '../components/Status'
 import { TimeSeriesChart, type Series } from '../components/Chart'
+import { DeviceConfigPanel } from '../components/DeviceConfigPanel'
 import { formatDateTime, formatRelative, formatSpeed, titleCase } from '../lib/format'
 
 const RANGES = [
@@ -15,7 +16,7 @@ const RANGES = [
   { label: '7d', value: '168h' },
 ]
 
-export function DeviceDetailPage() {
+export function DeviceDetailPage({ user }: { user: User }) {
   const { id } = useParams()
   const deviceId = Number(id)
 
@@ -196,6 +197,8 @@ export function DeviceDetailPage() {
           <TimeSeriesChart series={ifSeries} metric="if.util_in_pct" percentScale height={210} />
         </Card>
       )}
+
+      <DeviceConfigPanel deviceId={deviceId} user={user} />
 
       <Card
         title={`Interfaces (${interfaces.length})`}

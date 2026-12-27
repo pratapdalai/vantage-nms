@@ -46,3 +46,20 @@ discovery:
     Lo: Loopback
     Ma: Management
     Vx: Vxlan
+
+config:
+  setup: ["terminal length 0"]
+  running: "show running-config"
+  startup: "show startup-config"
+  volatile:
+    - "^! Command: "
+    - "^! Startup-config last modified at "
+    - "^! Time: "
+    # The device banner carries the running EOS version. An operating-system upgrade is
+    # a real change and it is recorded as one -- on the device record, where a version
+    # belongs -- but it is not a configuration change, and leaving this line in makes
+    # every upgrade look like one.
+    - "^! device: "
+  change_event:
+    tags: ["%SYS-5-CONFIG_E", "%SYS-5-CONFIG_I", "Aaa"]
+    pattern: "by (?P<who>\\S+) on (?P<from>[^ )]+)"

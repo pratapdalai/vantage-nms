@@ -22,6 +22,7 @@ import (
 
 	"github.com/pratapdalai/vantage-nms/internal/alerting"
 	"github.com/pratapdalai/vantage-nms/internal/auth"
+	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/ingest"
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
@@ -44,6 +45,10 @@ type Deps struct {
 	// is the default; the health endpoint reports that rather than pretending to be
 	// receiving.
 	Ingest *ingest.Pipeline
+	// Backup captures device configurations. Present even when the scheduler is off,
+	// so that "back up now" works on an install that has not turned the schedule on --
+	// which is how most operators will try it for the first time.
+	Backup *devconf.Service
 	Signer *auth.Signer
 	Log    *slog.Logger
 
@@ -136,6 +141,17 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/events/health", s.handleIngestHealth)
 			priv.Get("/events/catalog", s.handleTrapCatalog)
 
+			// Configuration backup. Everything readable here serves the REDACTED
+			// rendering, in which every credential is a keyed fingerprint; the real
+			// bytes are an administrator action below.
+			priv.Get("/config/summary", s.handleConfigSummary)
+			priv.Get("/config/state", s.handleConfigState)
+			priv.Get("/config/changes", s.handleConfigChanges)
+			priv.Get("/config/search", s.handleConfigSearch)
+			priv.Get("/config/diff", s.handleConfigDiff)
+			priv.Get("/config/versions/{id}", s.handleConfigVersion)
+			priv.Get("/devices/{id}/config", s.handleDeviceConfig)
+
 			priv.Get("/discovery/jobs", s.handleListDiscoveryJobs)
 			priv.Get("/discovery/jobs/{id}", s.handleGetDiscoveryJob)
 
@@ -174,6 +190,11 @@ func (s *Server) routes() chi.Router {
 				// Adopting or ignoring a sender changes what the product will store
 				// in future, so it is a write even though it stores nothing itself.
 				wr.Post("/events/sources/decide", s.handleDecideEventSource)
+
+				// Asking for a backup logs in to a device, so it is a write even
+				// though it only reads the device.
+				wr.Post("/devices/{id}/config/backup", s.handleBackupNow)
+				wr.Post("/devices/{id}/config/enabled", s.handleSetBackupEnabled)
 			})
 
 			// Credential and user management require admin.
@@ -186,6 +207,16 @@ func (s *Server) routes() chi.Router {
 				ad.Patch("/users/{id}", s.handleUpdateUser)
 				ad.Delete("/users/{id}", s.handleDeleteUser)
 				ad.Post("/users/{id}/password", s.handleResetPassword)
+
+				// The unredacted configuration is every password, community and key on
+				// the device. It is the most sensitive read in the product, which is
+				// why it sits here beside credential management rather than with the
+				// other configuration routes, and why it writes its audit row before
+				// it answers.
+				ad.Get("/config/versions/{id}/raw", s.handleConfigRaw)
+				// Clearing a recorded host key is what somebody interposing themselves
+				// between the collector and a device would need done.
+				ad.Delete("/devices/{id}/config/host-key", s.handleForgetHostKey)
 
 				// The audit trail is admin-only. It was previously readable by any
 				// authenticated session while the UI hid it from non-admins, which is
@@ -501,4 +532,14 @@ func queryDuration(r *http.Request, key string, def time.Duration) time.Duration
 		}
 	}
 	return def
+}
+
+// contextWithoutCancel detaches a background action from the request that asked for it.
+//
+// An on-demand configuration backup outlives its HTTP request: the browser gets an
+// accepted response straight away, and cancelling it -- by navigating away, or by a
+// proxy timing out -- must not abandon a capture halfway through. The tenant and actor
+// have already been read off the request by the time this is called.
+func contextWithoutCancel(r *http.Request) context.Context {
+	return context.WithoutCancel(r.Context())
 }

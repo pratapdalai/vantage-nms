@@ -35,11 +35,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/snmpsim"
+	"github.com/pratapdalai/vantage-nms/internal/sshsim"
 )
 
 func main() {
@@ -50,8 +52,18 @@ func main() {
 		dists     = flag.Int("dist", 2, "distribution switches")
 		access    = flag.Int("access", 3, "access switches per distribution switch")
 		control   = flag.String("control", "", "HTTP address for outage injection, e.g. :9900")
-		dumpDir   = flag.String("dump-snmprec", "", "write each device's MIB as .snmprec here and exit")
-		quiet     = flag.Bool("quiet", false, "only log errors")
+
+		// SSH, for the configuration-backup path. An estate that answers SNMP but
+		// cannot be logged in to exercises only half the collector, and the half it
+		// leaves out is the one holding a privileged credential.
+		withSSH     = flag.Bool("ssh", false, "also serve a simulated CLI over SSH on each device")
+		sshPort     = flag.Int("ssh-port", 22, "TCP port each simulated CLI listens on")
+		sshUser     = flag.String("ssh-user", "svc-vantage", "username the simulated devices accept")
+		sshPassword = flag.String("ssh-password", "simulated-device-password", "password the simulated devices accept")
+		sshEnable   = flag.String("ssh-enable", "simulated-enable-password", "enable password; empty means no enable step")
+		sshPager    = flag.Bool("ssh-pager", false, "leave the pager on, so output arrives interrupted by --More--")
+		dumpDir     = flag.String("dump-snmprec", "", "write each device's MIB as .snmprec here and exit")
+		quiet       = flag.Bool("quiet", false, "only log errors")
 
 		// Trap sending. A simulated estate that can answer a poll but cannot push a
 		// notification only exercises half the collector, and the half it leaves out
@@ -123,9 +135,25 @@ func main() {
 		describe(campus, opts)
 	}
 
+	var clis *cliEstate
+	if *withSSH {
+		var err error
+		clis, err = startCLIs(campus, cliOptions{
+			Port: *sshPort, Username: *sshUser, Password: *sshPassword,
+			EnablePassword: *sshEnable, Pager: *sshPager, Quiet: *quiet,
+		})
+		if err != nil {
+			fatal("%v\n\nIf this is an address-in-use error, something is already "+
+				"bound to port %d — on Linux a system sshd usually is. Re-run with "+
+				"-ssh-port 12022 and set backup.ssh.port to match.", err, *sshPort)
+		}
+		defer clis.Stop()
+	}
+
 	if *control != "" {
-		go serveControl(campus, opts, *control, *quiet)
-		log.Printf("control api on http://%s (POST /outage?host=, /restore?host=, GET /state)", *control)
+		go serveControl(campus, opts, *control, *quiet, clis)
+		log.Printf("control api on http://%s (POST /outage?host=, /restore?host=, "+
+			"/config-edit?host=&find=&replace=, /config-save?host=, GET /state)", *control)
 	}
 
 	stop := make(chan os.Signal, 1)
@@ -174,8 +202,131 @@ func dump(c *snmpsim.Campus, dir string) error {
 	return nil
 }
 
-func serveControl(c *snmpsim.Campus, opts snmpsim.CampusOptions, addr string, quiet bool) {
+// cliOptions configures the simulated CLIs.
+type cliOptions struct {
+	Port           int
+	Username       string
+	Password       string
+	EnablePassword string
+	Pager          bool
+	Quiet          bool
+}
+
+// cliEstate is one simulated CLI per simulated device.
+type cliEstate struct {
+	servers map[string]*sshsim.Server
+	devices map[string]*sshsim.Device
+}
+
+// Stop closes every CLI.
+func (e *cliEstate) Stop() {
+	if e == nil {
+		return
+	}
+	for _, s := range e.servers {
+		s.Close()
+	}
+}
+
+// Device returns one device's CLI by hostname.
+func (e *cliEstate) Device(host string) *sshsim.Device {
+	if e == nil {
+		return nil
+	}
+	return e.devices[host]
+}
+
+// startCLIs serves a CLI on each device's own management address, so the collector
+// reaches the same address for SNMP and for SSH -- which is what a real estate looks
+// like, and what makes the backup path testable without any special configuration.
+func startCLIs(c *snmpsim.Campus, o cliOptions) (*cliEstate, error) {
+	e := &cliEstate{
+		servers: make(map[string]*sshsim.Server, len(c.Devices)),
+		devices: make(map[string]*sshsim.Device, len(c.Devices)),
+	}
+	for _, d := range c.Devices {
+		dev := &sshsim.Device{
+			Hostname:       strings.TrimSuffix(d.Hostname, ".sim.local"),
+			Platform:       string(d.Platform),
+			Username:       o.Username,
+			Password:       o.Password,
+			EnablePassword: o.EnablePassword,
+			Behaviour: sshsim.Behaviour{
+				Pager: o.Pager,
+				// Only the platforms that have one. Junos and FortiOS have no enable
+				// step at all, and a simulator that asked for an enable password on a
+				// Juniper device would be testing the collector against equipment that
+				// does not exist.
+				RequireEnable: o.EnablePassword != "" && hasEnableMode(d.Platform),
+			},
+		}
+		addr := net.JoinHostPort(d.MgmtIP.String(), strconv.Itoa(o.Port))
+		srv, err := sshsim.Listen(addr, dev, nil)
+		if err != nil {
+			e.Stop()
+			return nil, fmt.Errorf("serve a CLI on %s: %w", addr, err)
+		}
+		e.servers[d.Hostname] = srv
+		e.devices[d.Hostname] = dev
+	}
+	if !o.Quiet {
+		log.Printf("%d simulated CLIs on port %d, user %q", len(e.servers), o.Port, o.Username)
+	}
+	return e, nil
+}
+
+// hasEnableMode reports whether the platform has a privileged mode to enter.
+func hasEnableMode(p snmpsim.Platform) bool {
+	switch p {
+	case snmpsim.PlatformIOS, snmpsim.PlatformIOSXE, snmpsim.PlatformNXOS, snmpsim.PlatformEOS:
+		return true
+	}
+	return false
+}
+
+func serveControl(c *snmpsim.Campus, opts snmpsim.CampusOptions, addr string, quiet bool, clis *cliEstate) {
 	mux := http.NewServeMux()
+
+	// Editing a configuration from outside is what lets a harness make a change happen
+	// between two captures, which is the only way to test that a change is detected
+	// without waiting for a human to type one.
+	mux.HandleFunc("/config-edit", func(w http.ResponseWriter, r *http.Request) {
+		host := r.URL.Query().Get("host")
+		dev := clis.Device(host)
+		if dev == nil {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"error": "no simulated CLI for host " + host})
+			return
+		}
+		find := r.URL.Query().Get("find")
+		replace := r.URL.Query().Get("replace")
+		if find == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "find is required"})
+			return
+		}
+		dev.EditLine(find, replace)
+		if !quiet {
+			log.Printf("config-edit: %s replaced a line matching %q", host, find)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"host": host, "edited": true})
+	})
+
+	// Copying running over startup, as "write memory" does -- so a harness can create
+	// unsaved work and then clear it.
+	mux.HandleFunc("/config-save", func(w http.ResponseWriter, r *http.Request) {
+		host := r.URL.Query().Get("host")
+		dev := clis.Device(host)
+		if dev == nil {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"error": "no simulated CLI for host " + host})
+			return
+		}
+		dev.Save()
+		if !quiet {
+			log.Printf("config-save: %s wrote running to startup", host)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"host": host, "saved": true})
+	})
 
 	mux.HandleFunc("/outage", func(w http.ResponseWriter, r *http.Request) {
 		host := r.URL.Query().Get("host")

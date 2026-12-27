@@ -48,3 +48,18 @@ discovery:
     Vl: Vlan
     Lo: Loopback
     Tu: Tunnel
+
+config:
+  setup: ["terminal length 0"]
+  running: "show running-config"
+  startup: "show startup-config"
+  volatile:
+    - "^! Last configuration change at "
+    - "^! NVRAM config last updated at "
+    - "^Current configuration : [0-9]+ bytes"
+    - "^Using [0-9]+ out of [0-9]+ bytes"
+    - "^! Time: "
+    - "^ntp clock-period [0-9]+"
+  change_event:
+    tags: ["%SYS-5-CONFIG_I", "%SYS-6-CONFIG_I"]
+    pattern: "by (?P<who>\\S+) on (?P<from>[^ )]+)"

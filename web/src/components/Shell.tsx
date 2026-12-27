@@ -24,6 +24,7 @@ const nav: { group: string; items: NavItem[] }[] = [
   ]},
   { group: 'Configure', items: [
     { to: '/discovery', label: 'Discovery', glyph: '◎' },
+    { to: '/configuration', label: 'Configuration', glyph: '❏' },
     { to: '/rules', label: 'Alert rules', glyph: '☰' },
     { to: '/maintenance', label: 'Maintenance', glyph: '⚒' },
     // The trail names who signed in and who stopped the product reporting, so it is

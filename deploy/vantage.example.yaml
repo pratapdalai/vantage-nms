@@ -63,6 +63,60 @@ retention:
   # answers — "what did this device say just before it failed" — is usually asked
   # weeks later.
   event_days: 180
+  # Configuration versions are kept by COUNT, not by age: the question a history
+  # answers is "what did this look like before the last few changes", and on a stable
+  # device the last fifty changes may span years. config_days: 0 means no age limit,
+  # which is the default — a configuration is small, and the one from before last
+  # winter's outage is exactly the one somebody will want. The newest version and
+  # version 1 are never dropped.
+  config_versions: 50
+  config_days: 0
+  # Backup ATTEMPT records are a different matter: one per device per day whether
+  # anything changed or not, and an old attempt answers no question once the device's
+  # standing position has moved on.
+  backup_run_days: 30
+
+# --- Configuration backup -----------------------------------------------------
+#
+# OFF by default, and for a sharper reason than the listeners above. Turning this on
+# makes the collector log in to every device with a privileged account and store what
+# it reads — and one running configuration carries the enable secret, every local
+# account's hash, the SNMP communities and the RADIUS and TACACS keys. The stored body
+# is sealed with the same key as the device credentials, and every screen in the
+# product serves a redacted rendering in which each secret is replaced by a keyed
+# fingerprint; the real bytes are an administrator-only, audited download. Even so, an
+# estate's worth of configurations in one table is the most valuable object this
+# product will ever hold, and deciding to create it belongs to the operator.
+#
+# A device also needs an SSH credential attached before anything is attempted. Devices
+# without one are reported as "skipped", never as "failed" — an estate where two
+# hundred devices have no credential is a setup problem, and reporting it as two
+# hundred failures buries the three devices that are actually broken.
+
+backup:
+  enabled: false
+  interval: 24h             # per device; the floor is 5m and the server refuses less
+  workers: 4                # concurrent SSH sessions
+  batch_size: 20
+  tick: 30s                 # how often the scheduler looks for due devices
+  # When a device logs that somebody wrote its configuration, capture shortly after
+  # rather than waiting for the next interval. The delay lets a long edit finish.
+  follow_change_events: true
+  after_change_delay: 5m
+  retry_backoff: 30m
+  ssh:
+    port: 22
+    connect_timeout: 15s
+    command_timeout: 180s   # a configuration read on a large chassis is not a round trip
+    idle_timeout: 1500ms
+    # tofu   — record the key presented on first contact, refuse any change afterwards
+    # strict — refuse a device whose key is not already recorded
+    # insecure — accept anything, warned about on every start
+    host_key_policy: tofu
+    # Adds the key exchanges, host-key algorithms and ciphers Go removed as unsafe and
+    # that a great deal of deployed equipment still only speaks. Weakens the
+    # collector's own connections, so it is the operator's decision and it is logged.
+    legacy_algorithms: false
 
 # --- Push ingestion -----------------------------------------------------------
 #

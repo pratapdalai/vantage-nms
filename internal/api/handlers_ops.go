@@ -128,6 +128,13 @@ type credentialRequest struct {
 	PrivProto string `json:"priv_proto"`
 	PrivPass  string `json:"priv_pass"`
 	Password  string `json:"password"`
+
+	// SSH. PrivateKey is a PEM body; Password doubles as its passphrase when one is
+	// set, which is how every SSH client behaves and therefore what an operator
+	// expects. EnablePassword is separate because on IOS it is a different secret from
+	// the login password and a device will refuse to show a configuration without it.
+	PrivateKey     string `json:"private_key"`
+	EnablePassword string `json:"enable_password"`
 }
 
 func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
@@ -157,12 +164,14 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 
 	kind := model.CredentialKind(req.Kind)
 	secret := vault.Secret{
-		Community: req.Community,
-		Password:  req.Password,
-		AuthProto: req.AuthProto,
-		AuthPass:  req.AuthPass,
-		PrivProto: req.PrivProto,
-		PrivPass:  req.PrivPass,
+		Community:      req.Community,
+		Password:       req.Password,
+		AuthProto:      req.AuthProto,
+		AuthPass:       req.AuthPass,
+		PrivProto:      req.PrivProto,
+		PrivPass:       req.PrivPass,
+		PrivateKey:     req.PrivateKey,
+		EnablePassword: req.EnablePassword,
 	}
 
 	switch kind {
@@ -181,8 +190,22 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 				"SNMPv3 privacy requires authentication: set auth_pass as well")
 			return
 		}
-	case model.CredSSH, model.CredAPIKey:
-		// Accepted for storage; the P1 collector only uses SNMP.
+	case model.CredSSH:
+		// Used by configuration backup. A username is required because an SSH session
+		// has to log in as somebody, and a credential with neither a password nor a
+		// key cannot authenticate at all -- stored, it would present as a device that
+		// fails every night for a reason nobody can see from the page.
+		if req.Username == "" {
+			writeError(w, http.StatusBadRequest, "username is required for ssh")
+			return
+		}
+		if req.Password == "" && req.PrivateKey == "" {
+			writeError(w, http.StatusBadRequest,
+				"an ssh credential needs a password or a private key")
+			return
+		}
+	case model.CredAPIKey:
+		// Accepted for storage; nothing uses it yet.
 	default:
 		writeError(w, http.StatusBadRequest,
 			"kind must be one of snmp_v2c, snmp_v3, ssh, api_key")

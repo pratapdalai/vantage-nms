@@ -45,3 +45,31 @@ discovery:
     lo: lo
     irb: irb
     fxp: fxp
+
+config:
+  setup: ["set cli screen-length 0"]
+  running: "show configuration"
+  # Junos has no separate startup configuration: the committed configuration is what
+  # runs and what survives a reboot. Leaving this empty is what tells the product to
+  # say "this platform has no startup configuration" rather than reporting every
+  # Juniper device as having unsaved changes, or as saved, neither of which is a fact.
+  startup: ""
+  volatile:
+    - "^## Last commit: "
+    - "^## Last changed: "
+  redact:
+    # Junos marks its own hashes with $1$/$5$/$6$/$9$. The $9$ form is reversible --
+    # it is obfuscation, not encryption -- which is exactly why it must not be shown.
+    - pattern: 'encrypted-password "([^"]*)"'
+      class: hash
+    - pattern: 'authentication-key "([^"]*)"'
+      class: key
+    - pattern: 'pre-shared-key ascii-text "([^"]*)"'
+      class: psk
+    - pattern: 'hmac-sha1-96 "([^"]*)"'
+      class: key
+  change_event:
+    # Junos announces a commit through mgd, naming the user who asked for it. The
+    # syslog tag is the process name; the pid is parsed off separately.
+    tags: ["mgd"]
+    pattern: "UI_COMMIT.*User '(?P<who>[^']+)'"

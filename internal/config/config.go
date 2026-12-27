@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/pratapdalai/vantage-nms/internal/devconf"
 )
 
 // Config is the server's full configuration.
@@ -37,6 +39,11 @@ type Config struct {
 	Discovery DiscoveryConfig `yaml:"discovery"`
 	Alerting  AlertingConfig  `yaml:"alerting"`
 	Retention RetentionConfig `yaml:"retention"`
+
+	// Backup retrieves device configurations over SSH. Off by default: it needs a
+	// privileged credential on every device, and a product that starts logging in to
+	// an operator's estate because it was installed has made that decision for them.
+	Backup devconf.Config `yaml:"backup"`
 
 	// Syslog and Trap are the push listeners; Ingest is the shared pipeline behind
 	// both. They are off by default: binding 514 and 162 is a decision with security
@@ -233,6 +240,21 @@ type RetentionConfig struct {
 	// rolled up, whereas an event is evidence and the question it answers -- "what
 	// did this device say before it failed" -- is usually asked long afterwards.
 	EventDays int `yaml:"event_days"`
+
+	// ConfigVersions is how many configuration versions to keep per device and kind.
+	// Counted rather than aged because the question a history answers is "what did this
+	// look like before the last few changes", and on a stable device the last fifty
+	// changes may span years.
+	ConfigVersions int `yaml:"config_versions"`
+	// ConfigDays additionally drops versions older than this. Zero means no age limit,
+	// which is the default: a configuration is small, and the one from before the
+	// outage last winter is exactly the one somebody will want.
+	ConfigDays int `yaml:"config_days"`
+	// BackupRunDays is the retention of backup ATTEMPT records -- one per device per
+	// day whether anything changed or not. These are the noisiest table in the product
+	// and, unlike a version, an old attempt answers no question once the device's
+	// standing position has moved on.
+	BackupRunDays int `yaml:"backup_run_days"`
 }
 
 // Default returns a configuration that is safe and useful out of the box.
@@ -275,7 +297,11 @@ func Default() Config {
 			RawDays:         90,
 			PartitionsAhead: 3,
 			EventDays:       180,
+			ConfigVersions:  50,
+			ConfigDays:      0,
+			BackupRunDays:   30,
 		},
+		Backup: devconf.DefaultConfig(),
 		Syslog: SyslogConfig{
 			Listen: ":514",
 			// 8 MiB: enough to ride out a multi-second burst at tens of thousands of
@@ -349,6 +375,16 @@ func Load(path string) (Config, error) {
 
 	envInt("VANTAGE_RETENTION_RAW_DAYS", &cfg.Retention.RawDays)
 	envInt("VANTAGE_RETENTION_EVENT_DAYS", &cfg.Retention.EventDays)
+	envInt("VANTAGE_RETENTION_CONFIG_VERSIONS", &cfg.Retention.ConfigVersions)
+	envInt("VANTAGE_RETENTION_CONFIG_DAYS", &cfg.Retention.ConfigDays)
+
+	envBool("VANTAGE_BACKUP_ENABLED", &cfg.Backup.Enabled)
+	envDur("VANTAGE_BACKUP_INTERVAL", &cfg.Backup.Interval)
+	envInt("VANTAGE_BACKUP_WORKERS", &cfg.Backup.Workers)
+	envInt("VANTAGE_BACKUP_SSH_PORT", &cfg.Backup.SSH.Port)
+	envStr("VANTAGE_BACKUP_HOST_KEY_POLICY", &cfg.Backup.SSH.HostKeyPolicy)
+	envBool("VANTAGE_BACKUP_LEGACY_SSH", &cfg.Backup.SSH.LegacyAlgorithms)
+	envBool("VANTAGE_BACKUP_FOLLOW_CHANGE_EVENTS", &cfg.Backup.FollowChangeEvents)
 
 	envBool("VANTAGE_SYSLOG_ENABLED", &cfg.Syslog.Enabled)
 	envStr("VANTAGE_SYSLOG_LISTEN", &cfg.Syslog.Listen)
@@ -376,6 +412,25 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.Discovery.Workers <= 0 {
 		cfg.Discovery.Workers = 1
+	}
+	// A mistyped host-key policy falls through to trust-on-first-use, which is the safe
+	// direction, but silently: an operator who wrote "insecure " with a trailing space
+	// to reach some old equipment would find it still refusing and no reason given. So
+	// this is refused at start rather than defaulted.
+	switch cfg.Backup.SSH.HostKeyPolicy {
+	case "", devconf.HostKeyTOFU, devconf.HostKeyStrict, devconf.HostKeyInsecure:
+	default:
+		return cfg, fmt.Errorf("backup.ssh.host_key_policy is %q; it must be %s, %s or %s",
+			cfg.Backup.SSH.HostKeyPolicy,
+			devconf.HostKeyTOFU, devconf.HostKeyStrict, devconf.HostKeyInsecure)
+	}
+	if cfg.Backup.SSH.HostKeyPolicy == "" {
+		cfg.Backup.SSH.HostKeyPolicy = devconf.HostKeyTOFU
+	}
+	if cfg.Backup.Interval > 0 && cfg.Backup.Interval < 5*time.Minute {
+		return cfg, fmt.Errorf("backup.interval is %s; the floor is 5m, because a "+
+			"configuration read holds an interactive session open on the device",
+			cfg.Backup.Interval)
 	}
 	return cfg, nil
 }

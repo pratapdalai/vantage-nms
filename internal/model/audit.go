@@ -44,6 +44,11 @@ const (
 	// product storing anything that address says, which is suppression by another
 	// name and belongs in the same part of the trail.
 	AuditEventSourceDecide = "event_source.decide"
+
+	AuditConfigBackup     = "config.backup"
+	AuditConfigToggle     = "config.toggle"
+	AuditConfigViewRaw    = "config.view_raw"
+	AuditConfigHostKeyNew = "config.host_key_forget"
 )
 
 // Audit categories group actions the way an operator asks for them.
@@ -57,6 +62,7 @@ const (
 	AuditCatCredentials = "credentials"
 	AuditCatAccounts    = "accounts"
 	AuditCatEvents      = "events"
+	AuditCatConfig      = "configuration"
 )
 
 // AuditActionInfo describes one action for readers: a label a human can act on, the
@@ -91,6 +97,20 @@ var auditActions = map[string]AuditActionInfo{
 	AuditAlertClose: {AuditAlertClose, "Closed an alert by hand", AuditCatAlerting, false, true},
 	AuditRuleSave:   {AuditRuleSave, "Saved an alert rule", AuditCatAlerting, false, false},
 	AuditRuleDelete: {AuditRuleDelete, "Deleted an alert rule", AuditCatAlerting, false, true},
+
+	AuditConfigBackup: {AuditConfigBackup, "Asked for a configuration backup", AuditCatConfig, false, false},
+	AuditConfigToggle: {AuditConfigToggle, "Turned configuration backup on or off", AuditCatConfig, false, true},
+	// The break-glass read. Everywhere else the product serves a redacted rendering
+	// with every credential replaced by a fingerprint; this one hands over the real
+	// bytes, which is every password, community and key on the device. It is the
+	// single most sensitive read in the product, so it is an administrator-only action
+	// and the row is written BEFORE the body is returned -- a trail written afterwards
+	// is a trail that a crash, or a cancelled request, can omit.
+	AuditConfigViewRaw: {AuditConfigViewRaw, "Read a stored configuration unredacted", AuditCatConfig, true, false},
+	// Forgetting a host key returns the device to trust-on-first-use, which is exactly
+	// what somebody interposing themselves would need done. Marked as security, and
+	// as silencing, because it clears a refusal the product was making on purpose.
+	AuditConfigHostKeyNew: {AuditConfigHostKeyNew, "Cleared a device's recorded SSH host key", AuditCatConfig, true, true},
 
 	AuditMaintCreate: {AuditMaintCreate, "Opened a maintenance window", AuditCatSuppression, false, true},
 	AuditMaintUpdate: {AuditMaintUpdate, "Changed a maintenance window", AuditCatSuppression, false, true},

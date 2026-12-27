@@ -835,6 +835,167 @@ function eventQuery(f: EventFilters): string {
   return s ? `?${s}` : ''
 }
 
+// --- Configuration backup -----------------------------------------------------
+//
+// Two shapes matter here and they are deliberately not interchangeable. Everything the
+// UI draws comes from the REDACTED rendering, in which each credential is a keyed
+// fingerprint of the form [secret:class:abc123]; the device's real bytes are reachable
+// only through configRaw, which is administrator-only and audited server-side.
+
+export type ConfigKind = 'running' | 'startup'
+
+export type BackupOutcome = 'stored' | 'unchanged' | 'failed' | 'skipped'
+
+export type ConfigHealth = 'ok' | 'never' | 'failing' | 'failed' | 'skipped' | 'off' | 'empty'
+
+export interface ConfigVersion {
+  id: number
+  device_id: number
+  hostname?: string
+  platform?: string
+  kind: ConfigKind
+  version_no: number
+  content_hash: string
+  lines: number
+  bytes: number
+  secret_count: number
+  captured_at: string
+  changed_by: string
+  changed_from: string
+  change_event_id?: number
+  attributed: boolean
+  lines_added: number
+  lines_removed: number
+  summary: string
+}
+
+export interface ConfigState {
+  device_id: number
+  hostname: string
+  platform: string
+  enabled: boolean
+  health: ConfigHealth
+  last_checked_at?: string
+  last_changed_at?: string
+  last_outcome?: string
+  last_error?: string
+  consec_failures: number
+  running_versions: number
+  startup_versions: number
+  // null means the platform has no separate startup configuration, which is neither
+  // saved nor unsaved. Rendering it as "saved" would be an invention.
+  unsaved: boolean | null
+  next_due_at?: string
+  supported: boolean
+  has_startup: boolean
+  has_credential: boolean
+}
+
+export interface BackupRun {
+  id: number
+  device_id: number
+  started_at: string
+  finished_at: string
+  duration_ms: number
+  outcome: BackupOutcome
+  trigger: string
+  error?: string
+  running_version_id?: number
+  startup_version_id?: number
+  unsaved?: boolean | null
+}
+
+export interface HostKeyInfo {
+  fingerprint: string
+  key_type: string
+  first_seen: string
+  last_seen: string
+  rejected_fingerprint?: string
+  rejected_at?: string
+}
+
+export interface ConfigCapability {
+  supported: boolean
+  has_startup: boolean
+  running_command: string
+  startup_command: string
+  volatile_rules: number
+  attributable: boolean
+}
+
+export interface DeviceConfig {
+  device_id: number
+  hostname: string
+  platform: string
+  running: ConfigVersion[] | null
+  startup: ConfigVersion[] | null
+  runs: BackupRun[] | null
+  host_key: HostKeyInfo | null
+  state?: ConfigState
+  capability?: ConfigCapability
+}
+
+export interface ConfigSummary {
+  devices: number
+  enabled: number
+  with_backup: number
+  never_run: number
+  failing: number
+  skipped: number
+  unsaved: number
+  versions: number
+  changes_24h: number
+  changes_7d: number
+  unattributed_24h: number
+  host_key_alerts: number
+}
+
+export type DiffOp = '=' | '+' | '-'
+
+export interface DiffLine {
+  op: DiffOp
+  old_no: number
+  new_no: number
+  text: string
+  secret?: boolean
+}
+
+export interface DiffHunk {
+  old_start: number
+  old_count: number
+  new_start: number
+  new_count: number
+  lines: DiffLine[]
+  section?: string
+}
+
+export interface ConfigDiff {
+  from_version: number
+  to_version: number
+  from_id: number
+  to_id: number
+  from_captured_at: string
+  to_captured_at: string
+  added: number
+  removed: number
+  hunks: DiffHunk[] | null
+  truncated?: boolean
+  secrets_changed: number
+  identical: boolean
+}
+
+export interface ConfigMatch {
+  device_id: number
+  hostname: string
+  platform: string
+  version_id: number
+  version_no: number
+  kind: string
+  captured_at: string
+  line_no: number
+  line: string
+}
+
 export const api = {
   login: (email: string, password: string) =>
     post<{ token: string; expires_at: string; user: User }>('/auth/login', { email, password }),
@@ -998,6 +1159,52 @@ export const api = {
   createCredential: (body: Record<string, unknown>) =>
     post<{ credential: Credential }>('/credentials', body),
   deleteCredential: (id: number) => del<{ status: string }>(`/credentials/${id}`),
+
+  configSummary: () => get<{
+    summary: ConfigSummary
+    redaction_baseline_rules: number
+    secret_classes: string[]
+    scheduler_enabled: boolean
+  }>('/config/summary'),
+  configState: (f: { health?: string; platform?: string; q?: string } = {}) => {
+    const p = new URLSearchParams()
+    if (f.health) p.set('health', f.health)
+    if (f.platform) p.set('platform', f.platform)
+    if (f.q) p.set('q', f.q)
+    const q = p.toString()
+    return get<{ devices: ConfigState[] | null; count: number }>(`/config/state${q ? `?${q}` : ''}`)
+  },
+  configChanges: (f: { since?: string; device_id?: number; attributed?: boolean; limit?: number } = {}) => {
+    const p = new URLSearchParams()
+    if (f.since) p.set('since', f.since)
+    if (f.device_id) p.set('device_id', String(f.device_id))
+    if (f.attributed) p.set('attributed', 'true')
+    if (f.limit) p.set('limit', String(f.limit))
+    const q = p.toString()
+    return get<{ changes: ConfigVersion[] | null; count: number }>(`/config/changes${q ? `?${q}` : ''}`)
+  },
+  deviceConfig: (id: number) => get<DeviceConfig>(`/devices/${id}/config`),
+  configVersion: (id: number) =>
+    get<{ version: ConfigVersion; text: string; redacted: boolean; note: string }>(
+      `/config/versions/${id}`),
+  configDiff: (to: number, from?: number) =>
+    get<{ diff: ConfigDiff; device: { id: number; hostname: string }; kind: ConfigKind }>(
+      `/config/diff?to=${to}${from ? `&from=${from}` : ''}`),
+  configSearch: (pattern: string, kind: ConfigKind = 'running') =>
+    get<{ matches: ConfigMatch[] | null; count: number; devices: number; note: string }>(
+      `/config/search?pattern=${encodeURIComponent(pattern)}&kind=${kind}`),
+  backupNow: (id: number) =>
+    post<{ device_id: number; outcome?: BackupOutcome; ran?: boolean; queued?: boolean }>(
+      `/devices/${id}/config/backup?wait=1`, {}),
+  setBackupEnabled: (id: number, enabled: boolean) =>
+    post<{ device_id: number; enabled: boolean }>(`/devices/${id}/config/enabled`, { enabled }),
+  forgetHostKey: (id: number) =>
+    del<{ device_id: number; forgotten: string; note: string }>(`/devices/${id}/config/host-key`),
+  // Not a JSON call: the unredacted body is served as a file download, and it is the
+  // one response in the product that must not pass through the shared fetch helper --
+  // which would put the estate's credentials into a promise chain and, on an error
+  // path, into a logged message.
+  configRawURL: (id: number) => `/api/v1/config/versions/${id}/raw`,
 
   pathTrace: (src: string, dst: string, startDeviceId?: number) => {
     const q = new URLSearchParams({ src, dst })

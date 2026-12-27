@@ -121,9 +121,110 @@ type Driver struct {
 	Identity    IdentitySpec  `yaml:"identity"`
 	Metrics     []MetricSpec  `yaml:"metrics,omitempty"`
 	Discovery   DiscoverySpec `yaml:"discovery"`
+	Config      ConfigSpec    `yaml:"config"`
 	// Source records where the definition came from, for support purposes.
 	Source string `yaml:"-"`
 }
+
+// ConfigSpec describes how to retrieve and interpret a platform's configuration.
+//
+// This is data for the same reason the rest of a driver is (see the package comment):
+// the person who knows that NX-OS writes "!Time: " into every "show running-config" is
+// a network engineer, and requiring a Go release to teach the product that is how a
+// driver library stops growing.
+type ConfigSpec struct {
+	// Setup runs before anything is read. In practice this is the pager: a device that
+	// stops every 24 lines with "--More--" will hang a reader that is not expecting it,
+	// and turning the pager off is more reliable than parsing around it.
+	Setup []string `yaml:"setup,omitempty"`
+
+	// Running and Startup are the retrieval commands. An empty Startup means the
+	// platform has no separate startup configuration -- Junos commits, FortiOS saves
+	// as it goes -- and is not the same as a startup config that could not be read.
+	Running string `yaml:"running,omitempty"`
+	Startup string `yaml:"startup,omitempty"`
+
+	// Prompt overrides the generic prompt detection for a platform whose prompt does
+	// not end in one of the usual characters.
+	Prompt string `yaml:"prompt,omitempty"`
+
+	// Volatile lines are removed before the configuration is hashed, compared or
+	// shown as a diff. Everything here is something a device rewrites on its own: a
+	// timestamp, a byte count, an NTP drift figure. Each pattern is anchored by the
+	// author, not by this code, so a pattern can match mid-line where it needs to.
+	Volatile []string `yaml:"volatile,omitempty"`
+
+	// Redact adds platform-specific secret patterns to the built-in baseline. It can
+	// only ever add: the baseline is in Go precisely so that no edit to a YAML file can
+	// stop a password being masked.
+	Redact []RedactSpec `yaml:"redact,omitempty"`
+
+	// ChangeEvent says which syslog message announces a configuration change on this
+	// platform, and how to read the author out of it. This is what lets a stored
+	// version name a person instead of appearing from nowhere.
+	ChangeEvent ChangeEventSpec `yaml:"change_event,omitempty"`
+
+	compiledVolatile []*regexp.Regexp
+}
+
+// RedactSpec masks a secret in one line, or a block of them.
+type RedactSpec struct {
+	// Pattern matches the line. Group is the capture holding the secret; 1 by default.
+	Pattern string `yaml:"pattern"`
+	Group   int    `yaml:"group,omitempty"`
+	// Class is one of model.SecretClass; it is shown in place of the value.
+	Class string `yaml:"class,omitempty"`
+
+	// BlockEnd turns the rule into a block: Pattern opens it, BlockEnd closes it, and
+	// everything between is replaced by a single token. Private keys and certificates
+	// are several hundred lines of base64 and a line rule cannot see them.
+	BlockEnd string `yaml:"block_end,omitempty"`
+
+	re    *regexp.Regexp
+	endRe *regexp.Regexp
+}
+
+// Compiled exposes the compiled pattern to the redactor.
+func (r *RedactSpec) Compiled() *regexp.Regexp { return r.re }
+
+// CompiledEnd exposes the compiled block terminator, nil for a line rule.
+func (r *RedactSpec) CompiledEnd() *regexp.Regexp { return r.endRe }
+
+// ChangeEventSpec reads the author out of a configuration-change notification.
+type ChangeEventSpec struct {
+	// Tags are the syslog tags that announce a change -- on IOS the mnemonic
+	// %SYS-5-CONFIG_I, which is the tag and not part of the message body.
+	Tags []string `yaml:"tags,omitempty"`
+	// Pattern is matched against the message with named groups "who" and "from".
+	Pattern string `yaml:"pattern,omitempty"`
+
+	re *regexp.Regexp
+}
+
+// Compiled exposes the compiled attribution pattern.
+func (c *ChangeEventSpec) Compiled() *regexp.Regexp { return c.re }
+
+// SupportsConfig reports whether a configuration can be retrieved at all.
+func (d *Driver) SupportsConfig() bool { return strings.TrimSpace(d.Config.Running) != "" }
+
+// HasStartupConfig reports whether the platform holds a separate startup
+// configuration. False means "there is nothing to compare", which the product must say
+// rather than reporting the device as saved.
+func (d *Driver) HasStartupConfig() bool { return strings.TrimSpace(d.Config.Startup) != "" }
+
+// IsVolatile reports whether a configuration line is one the device rewrites by itself
+// and should therefore not count as a change.
+func (d *Driver) IsVolatile(line string) bool {
+	for _, re := range d.Config.compiledVolatile {
+		if re.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// VolatileCount is how many patterns the driver declares, for the UI to show.
+func (d *Driver) VolatileCount() int { return len(d.Config.compiledVolatile) }
 
 // SupportsCDP reports whether CDP collection should be attempted.
 func (d *Driver) SupportsCDP() bool { return hasProto(d.Discovery.NeighborProtocols, "cdp") }
@@ -317,7 +418,71 @@ func (r *Registry) add(body []byte, source string) error {
 		d.Identity.Model[i].re = re
 	}
 
+	if err := compileConfigSpec(&d); err != nil {
+		return err
+	}
+
 	r.drivers[d.Key] = &d
+	return nil
+}
+
+// compileConfigSpec validates the configuration-management patterns at load time.
+//
+// Every one of these is refused rather than skipped on a compile error. A redaction
+// pattern that silently failed to compile would mask nothing and the only evidence
+// would be a secret in a stored config, discovered by whoever reads it next; a
+// volatile pattern that silently failed would report a change on every cycle. Both are
+// worth refusing to start for.
+func compileConfigSpec(d *Driver) error {
+	c := &d.Config
+	for _, p := range c.Volatile {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return fmt.Errorf("driver %s: bad volatile pattern %q: %w", d.Key, p, err)
+		}
+		c.compiledVolatile = append(c.compiledVolatile, re)
+	}
+	for i := range c.Redact {
+		r := &c.Redact[i]
+		re, err := regexp.Compile(r.Pattern)
+		if err != nil {
+			return fmt.Errorf("driver %s: bad redact pattern %q: %w", d.Key, r.Pattern, err)
+		}
+		if r.Group < 0 {
+			return fmt.Errorf("driver %s: redact pattern %q has a negative group", d.Key, r.Pattern)
+		}
+		if r.Group == 0 {
+			r.Group = 1
+		}
+		if r.BlockEnd == "" && re.NumSubexp() < r.Group {
+			// A line rule whose group does not exist would mask the whole line, which
+			// looks like redaction working and is in fact redaction destroying the
+			// config. Refuse it at load.
+			return fmt.Errorf("driver %s: redact pattern %q has no capture group %d",
+				d.Key, r.Pattern, r.Group)
+		}
+		r.re = re
+		if r.BlockEnd != "" {
+			endRe, err := regexp.Compile(r.BlockEnd)
+			if err != nil {
+				return fmt.Errorf("driver %s: bad block_end pattern %q: %w", d.Key, r.BlockEnd, err)
+			}
+			r.endRe = endRe
+		}
+	}
+	if p := c.ChangeEvent.Pattern; p != "" {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return fmt.Errorf("driver %s: bad change_event pattern %q: %w", d.Key, p, err)
+		}
+		c.ChangeEvent.re = re
+	}
+	if c.Running == "" && (len(c.Volatile) > 0 || len(c.Redact) > 0) {
+		// A driver that describes how to clean a configuration but not how to fetch one
+		// is almost certainly a half-finished edit, and it would present as "this
+		// platform has no configuration support" with no clue why.
+		return fmt.Errorf("driver %s: config patterns are defined but no running command is", d.Key)
+	}
 	return nil
 }
 

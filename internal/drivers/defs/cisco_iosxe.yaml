@@ -59,3 +59,31 @@ discovery:
     Vl: Vlan
     Lo: Loopback
     Tu: Tunnel
+
+config:
+  # The pager is the single most common cause of a hung configuration read: a device
+  # that stops every 24 lines with "--More--" will block a reader that is waiting for a
+  # prompt. Turning it off is more reliable than parsing around it.
+  setup: ["terminal length 0"]
+  running: "show running-config"
+  startup: "show startup-config"
+
+  # Every pattern here matches something the device rewrites by itself. Without them
+  # the product reports a configuration change on every device on every cycle, which
+  # is how a change log becomes something nobody opens.
+  volatile:
+    - "^! Last configuration change at "
+    - "^! NVRAM config last updated at "
+    - "^Current configuration : [0-9]+ bytes"
+    - "^Using [0-9]+ out of [0-9]+ bytes"
+    - "^! Time: "
+    # The NTP drift figure is recalculated continuously and written back into the
+    # running config, so on an NTP-synchronised estate it alone would make every
+    # device appear to change every few minutes.
+    - "^ntp clock-period [0-9]+"
+  change_event:
+    # IOS announces every configuration change: "Configured from console by admin on
+    # vty0 (10.1.1.5)". The mnemonic is the syslog TAG, not part of the message, which
+    # is where this product got it wrong once already.
+    tags: ["%SYS-5-CONFIG_I", "%SYS-6-CONFIG_I"]
+    pattern: "by (?P<who>\\S+) on (?P<from>[^ )]+)"

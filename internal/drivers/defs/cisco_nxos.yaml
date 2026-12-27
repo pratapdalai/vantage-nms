@@ -45,3 +45,19 @@ discovery:
     Vlan: Vlan
     Lo: loopback
     mgmt: mgmt
+
+config:
+  setup: ["terminal length 0"]
+  running: "show running-config"
+  startup: "show startup-config"
+  volatile:
+    # NX-OS stamps the time and the command into the head of every show, so a raw diff
+    # of two identical configurations is never empty.
+    - "^!Time: "
+    - "^!Command: "
+    - "^!Running configuration last done at: "
+    - "^!Startup config saved at: "
+    - "^!No configuration change since last restart"
+  change_event:
+    tags: ["%VSHD-5-VSHD_SYSLOG_CONFIG_I"]
+    pattern: "by (?P<who>\\S+) on (?P<from>[^ )]+)"

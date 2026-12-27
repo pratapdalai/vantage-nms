@@ -24,6 +24,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/api"
 	"github.com/pratapdalai/vantage-nms/internal/auth"
 	"github.com/pratapdalai/vantage-nms/internal/config"
+	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/discovery"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/icmpx"
@@ -183,6 +184,16 @@ func run() error {
 	}
 	go runMaintenanceWorker(ctx, st, cfg, log.With("subsystem", "maintenance"))
 
+	// --- Configuration backup -----------------------------------------------
+	backupSvc := devconf.New(st, vlt, reg, tenantID, cfg.Backup,
+		log.With("subsystem", "backup"))
+	if cfg.Backup.Enabled {
+		go backupSvc.Run(ctx)
+	} else {
+		log.Info("configuration backup is off",
+			"enable", "set backup.enabled and attach an ssh credential to each device")
+	}
+
 	// --- Event ingestion ---------------------------------------------------
 	pipeline := startEventIngestion(ctx, st, tenantID, cfg, log)
 
@@ -196,6 +207,7 @@ func run() error {
 		Store: st, Vault: vlt, Drivers: reg, Topology: topoBuilder,
 		Tracer: tracer, Poller: pollerSvc, Alerting: alertSvc, Signer: signer,
 		Ingest:                 pipeline,
+		Backup:                 backupSvc,
 		Log:                    log.With("subsystem", "api"),
 		WebFS:                  web.Handler(cfg.WebRoot),
 		MaxDiscoveryTargets:    cfg.Discovery.MaxTargets,
@@ -448,6 +460,26 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 				} else if n > 0 {
 					log.Info("dropped expired event partitions",
 						"count", n, "retention_days", cfg.Retention.EventDays)
+				}
+			}
+			// Configurations are not partitioned: they are small, they are read by
+			// device rather than by time, and the sweep has to keep the newest of each
+			// whatever its age, which a partition drop cannot express.
+			if cfg.Retention.ConfigVersions > 0 {
+				age := time.Duration(cfg.Retention.ConfigDays) * 24 * time.Hour
+				if n, err := st.PruneConfigVersions(ctx, cfg.Retention.ConfigVersions, age); err != nil {
+					log.Error("configuration retention cleanup failed", "error", err)
+				} else if n > 0 {
+					log.Info("pruned old configuration versions",
+						"count", n, "keep_per_device", cfg.Retention.ConfigVersions)
+				}
+			}
+			if cfg.Retention.BackupRunDays > 0 {
+				age := time.Duration(cfg.Retention.BackupRunDays) * 24 * time.Hour
+				if n, err := st.PruneBackupRuns(ctx, age); err != nil {
+					log.Error("backup-run cleanup failed", "error", err)
+				} else if n > 0 {
+					log.Info("pruned old backup attempt records", "count", n)
 				}
 			}
 		}

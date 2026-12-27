@@ -814,10 +814,16 @@ got="$(sql "SELECT state FROM alerts WHERE id=${alert_id}")"
 # Closing an alert removes it from the list on one person's say-so, with nothing able
 # to contradict them. That is the definition of an action that reduced what the product
 # reports, and it has to be findable beside the maintenance windows.
+#
+# Scoped to this run. The audit trail is never pruned -- that is the point of it -- while
+# the harness truncates `alerts` with RESTART IDENTITY, so the second run against the
+# same database closes an alert that reuses an earlier run's id and finds two rows under
+# it. Production never recycles an id; this is a property of resetting a database, and
+# an unscoped count turns it into a failure that looks like a missing audit row.
 got="$(sql "SELECT count(*) FROM audit_log WHERE action='alert.close'
-  AND object_id='${alert_id}'")"
+  AND object_id='${alert_id}' AND at > now() - interval '5 minutes'")"
 [ "${got:-0}" = "1" ] && ok "the closure is in the audit trail" \
-  || bad "closing an alert left no audit row"
+  || bad "closing an alert left no audit row (found ${got:-0})"
 
 req GET "/audit/catalog"
 has '"alert.close"' && ok "alert.close is in the published vocabulary" \

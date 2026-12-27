@@ -44,3 +44,31 @@ discovery:
     port: port
     wan: wan
     internal: internal
+
+config:
+  # FortiOS pages with its own pager and the only reliable way off it is the console
+  # setting, which is three commands rather than one.
+  setup:
+    - "config system console"
+    - "set output standard"
+    - "end"
+  # "show" returns the non-default configuration. "show full-configuration" returns
+  # tens of thousands of lines of vendor defaults, which buries every real change and
+  # makes the diff useless -- the opposite of why anyone reads one.
+  running: "show"
+  # FortiOS writes configuration changes to flash as they are entered; there is no
+  # separate startup configuration to diverge from.
+  startup: ""
+  volatile:
+    - "^#config-version="
+    - "^#conf_file_ver="
+    - "^#buildno="
+    - "^#global_vdom="
+  redact:
+    - pattern: 'set (?:password|passwd|psksecret|secondary-secret|key|auth-password-l1|auth-password-l2) ENC (\S+)'
+      class: password
+    - pattern: 'set private-key "([^"]*)"'
+      class: cert
+  change_event:
+    tags: ["system"]
+    pattern: "cfg_attr.*user=\"(?P<who>[^\"]+)\""

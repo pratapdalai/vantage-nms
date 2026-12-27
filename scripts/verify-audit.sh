@@ -176,14 +176,15 @@ sql "SELECT count(*) FROM audit_log WHERE action='auth.login' AND actor='${EMAIL
 say "3. The vocabulary is published, not inferred"
 fetch "/audit/catalog"
 for code in auth.login.failed maintenance.create credential.delete topology.set_roots \
-            user.create user.delete user.password_reset event_source.decide alert.close; do
+            user.create user.delete user.password_reset event_source.decide alert.close \
+            config.view_raw config.host_key_forget; do
   grep -q "\"$code\"" "$BODY" \
     && ok "catalog publishes ${code}" \
     || bad "catalog is missing ${code}"
 done
 n_actions="$(grep -o '"code":"[^"]*"' "$BODY" | wc -l | tr -d ' ')"
-[ "$n_actions" = "25" ] && ok "catalog lists all 25 actions" \
-  || bad "catalog lists ${n_actions} actions, expected 25"
+[ "$n_actions" = "29" ] && ok "catalog lists all 29 actions" \
+  || bad "catalog lists ${n_actions} actions, expected 29"
 grep -q '"suppression"' "$BODY" \
   && ok "catalog groups actions into areas" || bad "catalog has no categories"
 

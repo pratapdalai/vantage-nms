@@ -152,6 +152,12 @@ check "audit action catalog"   "/audit/catalog"            '"maintenance.create"
 check "audit activity"         "/audit/activity?days=7"    '"buckets"'
 check "accounts"               "/users"                    '"enabled_admins"'
 check "metric catalog"         "/metrics/catalog"          '"thresholdable"'
+# The configuration reads answer on an empty install too, which is the case that would
+# otherwise go unnoticed: the estate view, the change list and the summary all have to
+# return a shape the UI can render before a single device has been backed up.
+check "configuration summary"  "/config/summary"           '"redaction_baseline_rules"'
+check "configuration estate"   "/config/state"             '"devices"'
+check "configuration changes"  "/config/changes"           '"changes"'
 
 say "5. Seeded alert rules"
 rules="$(curl -s -b "$COOKIES" "${BASE}/alert-rules")"

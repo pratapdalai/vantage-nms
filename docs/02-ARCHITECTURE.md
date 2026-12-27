@@ -603,6 +603,53 @@ counted, and that "error and worse" means `severity_num <= 3` rather than the
 inversion half the products with that filter get wrong. `scripts/verify-e2e.sh` covers
 the rest of the surface. See the README.
 
+## What was written, not just that somebody wrote
+
+The event pipeline can report that a configuration was changed. `internal/devconf`
+answers the question that immediately follows, and three decisions shape all of it.
+
+**A configuration is credential material.** One running config carries the enable
+secret, every local account's hash, the SNMP communities, the RADIUS and TACACS keys and
+sometimes a private key in full. So the body is sealed with the same envelope encryption
+as the device credentials, and what the product *serves* is a redacted rendering in
+which every secret has been replaced by a keyed fingerprint — `[secret:password:a19f3c]`.
+Keyed, because an unkeyed hash of "public" or "private" is recognisable from a wordlist
+by anyone who can read the redacted copy. A fingerprint rather than a constant mask,
+because a secret blanked to a constant makes a rotation invisible: the fingerprint
+renders identically while the value is unchanged and differently once it is rotated, so
+a diff can report "a credential rotated here" without the value ever reaching the page.
+The nineteen baseline redaction rules live in Go, not in the driver YAML, so that no
+edit to a data file can stop a password being masked; a driver may only add to them.
+
+**A diff is worthless if it is noisy.** Cisco rewrites `! Last configuration change at`,
+the byte count and `ntp clock-period` continuously, so a product that compares raw text
+reports a change on every device on every cycle, and within a week nobody opens the
+page. Volatile lines are stripped per driver before anything is compared — but the
+stored artifact is still the raw configuration, because a backup you normalised is not
+a backup you can restore. The content hash is taken over the normalised, redacted text,
+exactly what a diff is computed from, so "the hash differs" and "the diff is non-empty"
+are one statement rather than two that can disagree.
+
+**The comparison is patience diff, not Myers.** Two reasons, and the second is the one
+that matters to a reader. Myers with a stored trace is O(D²) in space, so a replaced
+20,000-line configuration costs gigabytes. And patience anchors on lines that are unique
+in both versions, which on a switch configuration means the block headers — `interface
+GigabitEthernet1/0/3`, `router bgp 65001` — so a change is reported inside the interface
+it was actually made in. Myers aligns against the nearest identical line, and a switch
+has forty-seven other ports whose bodies read `  switchport mode access`. Each hunk is
+labelled with the block it sits in, anchored on the first *changed* line rather than the
+hunk's first line, which is context and names the previous port.
+
+Capture is an interactive SSH shell with a PTY, not an exec channel, because device CLIs
+largely do not implement exec correctly, and stderr is merged into stdout because they
+write `% Invalid input` there. The host key presented on first contact is recorded and
+pinned; a device that later presents a different one has its backup refused until an
+administrator clears the record, because that is what a replaced switch looks like and
+also what an interception looks like, and the product is not in a position to tell them
+apart. Writing a configuration *back* to a device is deliberately not here: holding
+every version and showing exactly what changed is one problem, and pushing is a much
+more dangerous one that does not belong in the same increment.
+
 ## Testing against devices, without devices
 
 `internal/snmpsim` is an SNMP agent written against the protocol rather than against a
@@ -638,6 +685,21 @@ Its honest limits are stated where they bite. Agents listen on loopback addresse
 which always answer ICMP, so stopping an agent produces a device that is alive but
 unmonitored rather than one that is down; `scripts/verify-devices.sh` reaches for
 TEST-NET-1 addressing when it needs a real outage, and says so at that check.
+
+`internal/sshsim` does the same job for the configuration subsystem: real SSH servers on
+real sockets, with the CLI behaviour that actually breaks a collector — the command
+echoed back before the output, `--More--` paging with a genuine backspace erase run, a
+device that answers nothing until the prompt, one that refuses `show running-config`
+without enable, and one with no startup configuration at all. Its configurations contain
+real credentials, because a redaction test against a fixture with no secrets in it proves
+nothing. Most importantly, every simulated device advances its byte count, its change
+stamp and its NTP drift figure **on every read**, so a build with no normalisation cannot
+pass the check that two captures of an untouched device agree. That check found the two
+defects worth naming here: an SSH session that spawned a reader goroutine per read on one
+shared stream, losing whatever a blocked goroutine had already taken — in practice the
+first lines of a configuration, which made an unchanged device look edited — and a pager
+cleanup that consumed the erase sequence together with the whitespace after it, taking
+the next line's indentation with it and making every paged device look edited too.
 
 ## Whole-estate reads
 
@@ -691,12 +753,18 @@ answer from a stale table is worse than an honest one, so staleness is on screen
 
 ## What is deliberately not here
 
-gNMI streaming, configuration backup and diffing, intent verification, reporting and
+gNMI streaming, intent verification, configuration push and restore, reporting and
 notification channels. Those are the rest of Phase 2 and beyond.
 
-Two things on that list have since been built and have moved into the sections above:
-SNMP trap and syslog ingestion. What they do *not* yet do is raise alerts — an event
-is stored, queryable and attributed to a device, but no rule can fire on one. That is
-the next increment, and it is deliberately separate: turning an event into a page is a
-decision about what matters, and it belongs with the rule engine rather than with the
-listener that received the bytes.
+Four things that were on that list have since been built and have moved into the
+sections above: syslog and SNMP trap ingestion, an event rule that can raise, group and
+clear an alert, and configuration backup with diff and search. Notification channels are
+the next increment and are deliberately separate from all of them: deciding that
+something matters and deciding where to send it are different decisions, and a product
+that conflates them ends up with a notifier that cannot be reasoned about.
+
+Configuration *push* is on the not-here list on purpose rather than for want of time.
+Reading a device and writing one are not two directions of the same feature: a read that
+goes wrong costs a failed backup, and a write that goes wrong costs the network. It
+needs its own model of approval, staging and rollback, and that is a slice, not an
+afternoon.

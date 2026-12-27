@@ -15,6 +15,7 @@ import { RulesPage } from './pages/Rules'
 import { MaintenancePage } from './pages/Maintenance'
 import { DiscoveryPage } from './pages/Discovery'
 import { EventsPage } from './pages/Events'
+import { ConfigurationPage } from './pages/Configuration'
 import { PathTracePage } from './pages/PathTrace'
 import { SettingsPage } from './pages/Settings'
 import { AuditPage } from './pages/Audit'
@@ -116,10 +117,11 @@ export function App() {
         <Route path="/incidents/:id" element={<IncidentDetailPage />} />
         <Route path="/topology" element={<TopologyPage />} />
         <Route path="/devices" element={<DevicesPage />} />
-        <Route path="/devices/:id" element={<DeviceDetailPage />} />
+        <Route path="/devices/:id" element={<DeviceDetailPage user={user} />} />
         <Route path="/events" element={<EventsPage />} />
         <Route path="/path-trace" element={<PathTracePage />} />
         <Route path="/discovery" element={<DiscoveryPage />} />
+        <Route path="/configuration" element={<ConfigurationPage user={user} />} />
         <Route path="/rules" element={<RulesPage />} />
         <Route path="/maintenance" element={<MaintenancePage />} />
         <Route path="/accounts" element={<UsersPage me={user} />} />

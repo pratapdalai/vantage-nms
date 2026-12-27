@@ -12,18 +12,19 @@ never `down`, because what was lost was the view and not the device.
 ## Status
 
 **Phase 1 vertical slice — complete and building. Phase 2 in progress: syslog and SNMP
-trap ingestion is built and verified, and an event can now raise an alert.**
+trap ingestion is built and verified, an event can now raise an alert, and device
+configurations are backed up, diffed and searched.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~22,900 lines across 67 files |
-| Schema | PostgreSQL, 12 migrations |
+| Backend | Go, ~28,250 lines across 76 files |
+| Schema | PostgreSQL, 13 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 16 pages |
-| Tests | 27 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 595 checks across eight harnesses — 38 API, 85 rule editor, 116 event rules, 84 push ingestion, 66 audit trail, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents |
+| Frontend | React + TypeScript, 17 pages |
+| Tests | 30 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 769 checks across nine harnesses — 169 configuration backup, 116 event rules, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 68 audit trail, 57 against live SNMP agents, 41 API |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -48,20 +49,21 @@ Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
 
 ## Verification
 
-Eight harnesses, all against a real database — none of them mocks anything, and the
-third does not mock the devices either:
+Nine harnesses, all against a real database — none of them mocks anything, and two of
+them do not mock the devices either:
 
 ```bash
 export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmode=disable"
 
-scripts/verify-e2e.sh          # 38 checks: schema, auth, every endpoint, the UI bundle
+scripts/verify-e2e.sh          # 41 checks: schema, auth, every endpoint, the UI bundle
 PSQL=psql scripts/verify-suppression.sh   # 72 checks: the suppression claims themselves
 PSQL=psql scripts/verify-devices.sh       # 57 checks: the pipeline against live SNMP agents
-PSQL=psql scripts/verify-audit.sh         # 66 checks: the trail, and who may read it
+PSQL=psql scripts/verify-audit.sh         # 68 checks: the trail, and who may read it
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
 PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
 PSQL=psql scripts/verify-event-rules.sh   # 116 checks: firing, grouping and clearing on events
+PSQL=psql scripts/verify-config.sh        # 169 checks: configuration backup, diff, and what must not leak
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -71,7 +73,7 @@ into an empty `users` table, so after the first run pass the account it made:
 `ADMIN_EMAIL=... ADMIN_PASSWORD=... scripts/verify-suppression.sh`.
 
 `verify-e2e.sh` proves the plumbing: migrations apply, unauthenticated and
-wrong-password requests are refused, all sixteen read endpoints answer, a stored SNMP
+wrong-password requests are refused, all twenty-one read endpoints answer, a stored SNMP
 community **cannot be read back out of the API**, a mistyped `/8` is refused at
 submission, and the embedded SPA deep-links.
 
@@ -238,6 +240,37 @@ mnemonic. And trap varbinds were effectively unwritable-against: a `linkDown` ca
 the listener now also records the well-known columns under readable names and a rule can
 group on `if_index` without anybody parsing an OID by hand.
 
+`verify-config.sh` proves the configuration subsystem, and about a third of it proves a
+negative: that the credentials do not come back out. A stored configuration is the most
+valuable object this product will ever hold — one running config carries the enable
+secret, every local account's hash, the SNMP communities, the RADIUS and TACACS keys and
+sometimes a private key in full — so the harness greps every redacted response, every
+stored error, every diff and finally the whole server log for each of the simulated
+estate's real secrets, and a single appearance fails the run. It starts six real SSH
+servers from `internal/sshsim` on real sockets, across IOS, IOS-XE, NX-OS, EOS, Junos and
+FortiOS, and those simulated devices advance the byte count, the `! Last configuration
+change at` stamp and the NTP drift figure **on every read, on purpose**, so a build with
+no normalisation cannot pass: the check that two captures of an untouched device agree is
+the one that decides whether anybody will still be opening the change page in a week.
+Then it edits one line on one device and requires one hunk naming the interface the line
+was in — not an alignment against an identical `  switchport mode access` line forty
+ports away — rotates a key and requires the rotation to be *visible as a rotation while
+its value stays masked*, restarts a device with fresh host keys and requires the backup
+to be refused until somebody clears the recorded one, and checks that a device that was
+skipped for want of a credential is never counted as a device that failed.
+
+Writing it found four defects worth naming. A redaction pattern matched the tail of
+`message-digest-key 1 md5 7 <secret>` — a word boundary also holds after a hyphen — and
+masked the word `md5`, printing a token that *said* the secret had been masked beside
+the secret itself. The SSH session spawned a reader goroutine per read on one shared
+stream, and a read that returned on seeing the prompt left its goroutine blocked in
+`Read`, so the next phase lost whatever that one had already taken: in practice the first
+few lines of a configuration, which made two captures of an unchanged device disagree and
+the product report a change that had not happened. The pager cleanup consumed the erase
+sequence *and the whitespace after it*, which took the next line's indentation with it and
+made every paged device look edited. And a single over-large hunk was dropped rather than
+clipped, so the page reported thousands of changed lines and showed none of them.
+
 The rules harness pins a defect of its own. The API used to serialise a rule's hold-down
 as Go nanoseconds under `for_duration` while reading `for_duration_sec` on the way back
 in, so the UI — which reads a rule, changes one field and writes the whole thing back —
@@ -290,6 +323,8 @@ internal/topology/     link resolution and the dependency tree
 internal/poller/       scheduling, counter rates, status determination
 internal/alerting/     the state machine, event rules and dependency suppression
 internal/pathtrace/    forwarding path from collected routing state
+internal/devconf/      configuration capture over SSH, redaction, normalisation, diff
+internal/sshsim/       simulated device CLIs on real SSH sockets, for the harness
 internal/syslogd/      syslog listeners and the RFC 3164/5424/Cisco parser
 internal/trapd/        SNMP trap and inform receiver, v1 to v2c translation
 internal/ingest/       sender resolution, per-source flood control, batched writes
@@ -302,20 +337,22 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Configuration backup and diff. The product can see a `%SYS-5-CONFIG_I` and tell you
-   somebody wrote the configuration; it cannot yet tell you *what they wrote*, which is
-   the question that follows.
-2. Notification channels, so an alert that is worth sending has somewhere to go other
+1. Notification channels, so an alert that is worth sending has somewhere to go other
    than the incident list.
-3. Reporting: availability and capacity over a period, exportable.
+2. Reporting: availability and capacity over a period, exportable.
+3. Configuration push and restore. The product now holds every version and can show you
+   exactly what changed; writing one back is a separate and much more dangerous act, and
+   it is deliberately out of the backup slice.
 4. Re-quote competitor pricing before committing to the pricing wedge.
 
 Done since the first draft of this list: SNMP collection, driver identification and
 neighbour discovery are now proven against live agents rather than by unit test alone
 (`verify-devices.sh`, 57 checks); syslog and SNMP trap ingestion are built and proven
 against live sockets (`verify-events.sh`, 84 checks); an event can now raise, group and
-clear an alert (`verify-event-rules.sh`, 116 checks); and the module path is settled
-at `github.com/pratapdalai/vantage-nms`.
+clear an alert (`verify-event-rules.sh`, 116 checks); device configurations are captured
+over SSH, redacted, diffed and searchable, with every unredacted read audited
+(`verify-config.sh`, 169 checks); and the module path is settled at
+`github.com/pratapdalai/vantage-nms`.
 
 ## Licence
 
