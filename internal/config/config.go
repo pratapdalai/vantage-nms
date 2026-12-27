@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
+	"github.com/pratapdalai/vantage-nms/internal/notify"
 )
 
 // Config is the server's full configuration.
@@ -44,6 +46,12 @@ type Config struct {
 	// privileged credential on every device, and a product that starts logging in to
 	// an operator's estate because it was installed has made that decision for them.
 	Backup devconf.Config `yaml:"backup"`
+
+	// Notify delivers alerts to chat, mail and paging. Off by default, for a reason
+	// closer to the listeners below than to Backup: it makes this server issue outbound
+	// requests to addresses an operator supplies, and the server sits where it can
+	// reach every device's management plane. See internal/notify/guard.go.
+	Notify notify.Config `yaml:"notify"`
 
 	// Syslog and Trap are the push listeners; Ingest is the shared pipeline behind
 	// both. They are off by default: binding 514 and 162 is a decision with security
@@ -255,6 +263,10 @@ type RetentionConfig struct {
 	// and, unlike a version, an old attempt answers no question once the device's
 	// standing position has moved on.
 	BackupRunDays int `yaml:"backup_run_days"`
+	// NotifyDays is the retention of delivered notifications and the delivery log.
+	// Pending ones are never pruned whatever this says: a message still owed is still
+	// owed, and ageing it out would discharge the obligation silently.
+	NotifyDays int `yaml:"notify_days"`
 }
 
 // Default returns a configuration that is safe and useful out of the box.
@@ -300,8 +312,10 @@ func Default() Config {
 			ConfigVersions:  50,
 			ConfigDays:      0,
 			BackupRunDays:   30,
+			NotifyDays:      30,
 		},
 		Backup: devconf.DefaultConfig(),
+		Notify: notify.DefaultConfig(),
 		Syslog: SyslogConfig{
 			Listen: ":514",
 			// 8 MiB: enough to ride out a multi-second burst at tens of thousands of
@@ -386,6 +400,17 @@ func Load(path string) (Config, error) {
 	envBool("VANTAGE_BACKUP_LEGACY_SSH", &cfg.Backup.SSH.LegacyAlgorithms)
 	envBool("VANTAGE_BACKUP_FOLLOW_CHANGE_EVENTS", &cfg.Backup.FollowChangeEvents)
 
+	envBool("VANTAGE_NOTIFY_ENABLED", &cfg.Notify.Enabled)
+	envDur("VANTAGE_NOTIFY_TICK", &cfg.Notify.Tick)
+	envInt("VANTAGE_NOTIFY_WORKERS", &cfg.Notify.Workers)
+	envInt("VANTAGE_NOTIFY_MAX_ATTEMPTS", &cfg.Notify.MaxAttempts)
+	envStr("VANTAGE_NOTIFY_BASE_URL", &cfg.Notify.BaseURL)
+	envBool("VANTAGE_NOTIFY_ALLOW_PRIVATE_TARGETS", &cfg.Notify.AllowPrivateTargets)
+	// Comma separated. Needed as an environment key and not only a file key because a
+	// container deployment has no file, and because the one case this list exists for --
+	// a notification sink on the same host -- is commonest exactly there.
+	envList("VANTAGE_NOTIFY_ALLOW_HOSTS", &cfg.Notify.AllowHosts)
+
 	envBool("VANTAGE_SYSLOG_ENABLED", &cfg.Syslog.Enabled)
 	envStr("VANTAGE_SYSLOG_LISTEN", &cfg.Syslog.Listen)
 	envStr("VANTAGE_SYSLOG_LISTEN_TCP", &cfg.Syslog.ListenTCP)
@@ -427,6 +452,31 @@ func Load(path string) (Config, error) {
 	if cfg.Backup.SSH.HostKeyPolicy == "" {
 		cfg.Backup.SSH.HostKeyPolicy = devconf.HostKeyTOFU
 	}
+	// A notification endpoint is somebody else's server, and the tick is how often this
+	// product may knock on it. A floor exists because the failure is not local: a tick
+	// of one second against a channel whose endpoint is down is a request a second,
+	// which is indistinguishable from an attack from the far end's point of view and
+	// gets the deployment's address blocked by the vendor.
+	if cfg.Notify.Enabled && cfg.Notify.Tick > 0 && cfg.Notify.Tick < time.Second {
+		return cfg, fmt.Errorf("notify.tick is %s; the floor is 1s, because the tick is "+
+			"how often this product knocks on somebody else's endpoint", cfg.Notify.Tick)
+	}
+	if cfg.Notify.MaxAttempts < 0 {
+		return cfg, fmt.Errorf("notify.max_attempts is %d; it cannot be negative",
+			cfg.Notify.MaxAttempts)
+	}
+	if cfg.Notify.BaseURL != "" {
+		u, err := url.Parse(cfg.Notify.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			// A malformed base URL is not cosmetic: it is pasted into every message as
+			// the link back, and a broken link in a page at 3am teaches the reader that
+			// the links do not work.
+			return cfg, fmt.Errorf("notify.base_url is %q; it must be an absolute "+
+				"http or https URL, because it is the link in every message",
+				cfg.Notify.BaseURL)
+		}
+	}
+
 	if cfg.Backup.Interval > 0 && cfg.Backup.Interval < 5*time.Minute {
 		return cfg, fmt.Errorf("backup.interval is %s; the floor is 5m, because a "+
 			"configuration read holds an interactive session open on the device",

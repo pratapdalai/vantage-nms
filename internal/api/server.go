@@ -25,6 +25,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/ingest"
+	"github.com/pratapdalai/vantage-nms/internal/notify"
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
 	"github.com/pratapdalai/vantage-nms/internal/poller"
 	"github.com/pratapdalai/vantage-nms/internal/store"
@@ -49,6 +50,10 @@ type Deps struct {
 	// so that "back up now" works on an install that has not turned the schedule on --
 	// which is how most operators will try it for the first time.
 	Backup *devconf.Service
+	// Notify delivers notifications. Nil when delivery is off, which is the default;
+	// the summary endpoint reports that rather than showing an empty queue that looks
+	// like a quiet night.
+	Notify *notify.Dispatcher
 	Signer *auth.Signer
 	Log    *slog.Logger
 
@@ -152,6 +157,15 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/config/versions/{id}", s.handleConfigVersion)
 			priv.Get("/devices/{id}/config", s.handleDeviceConfig)
 
+			// Notification channels and routes. Nothing readable here returns a
+			// credential: a channel is served as its display endpoint and the keyed
+			// fingerprint of its secret, and there is no reveal.
+			priv.Get("/notify/summary", s.handleNotifySummary)
+			priv.Get("/notify/channels", s.handleListChannels)
+			priv.Get("/notify/routes", s.handleListNotifyRoutes)
+			priv.Get("/notify/deliveries", s.handleListDeliveries)
+			priv.Get("/notify/outbox", s.handleListOutbox)
+
 			priv.Get("/discovery/jobs", s.handleListDiscoveryJobs)
 			priv.Get("/discovery/jobs/{id}", s.handleGetDiscoveryJob)
 
@@ -195,6 +209,18 @@ func (s *Server) routes() chi.Router {
 				// though it only reads the device.
 				wr.Post("/devices/{id}/config/backup", s.handleBackupNow)
 				wr.Post("/devices/{id}/config/enabled", s.handleSetBackupEnabled)
+
+				// A route decides which of the already-approved destinations hears
+				// about which faults. That is the same judgement as writing an alert
+				// rule, and an on-call team re-tunes it far more often than anybody
+				// edits a webhook URL -- so it sits with the rules, not with the
+				// credentials below.
+				wr.Post("/notify/routes", s.handleSaveNotifyRoute)
+				wr.Put("/notify/routes/{id}", s.handleSaveNotifyRoute)
+				wr.Delete("/notify/routes/{id}", s.handleDeleteNotifyRoute)
+				// Sending a test posts into a room, which is an operational
+				// diagnostic against a destination an administrator already approved.
+				wr.Post("/notify/channels/{id}/test", s.handleTestChannel)
 			})
 
 			// Credential and user management require admin.
@@ -217,6 +243,15 @@ func (s *Server) routes() chi.Router {
 				// Clearing a recorded host key is what somebody interposing themselves
 				// between the collector and a device would need done.
 				ad.Delete("/devices/{id}/config/host-key", s.handleForgetHostKey)
+
+				// A notification channel stores a credential that can post as this
+				// product indefinitely, and names an address this server will then
+				// connect to -- from a position that reaches every device's management
+				// plane. That is the same class of decision as adding a device
+				// credential, so it sits beside it rather than with the routes.
+				ad.Post("/notify/channels", s.handleSaveChannel)
+				ad.Put("/notify/channels/{id}", s.handleSaveChannel)
+				ad.Delete("/notify/channels/{id}", s.handleDeleteChannel)
 
 				// The audit trail is admin-only. It was previously readable by any
 				// authenticated session while the UI hid it from non-admins, which is

@@ -26,6 +26,10 @@ const nav: { group: string; items: NavItem[] }[] = [
     { to: '/discovery', label: 'Discovery', glyph: '◎' },
     { to: '/configuration', label: 'Configuration', glyph: '❏' },
     { to: '/rules', label: 'Alert rules', glyph: '☰' },
+    // Beside the alert rules rather than under Settings: a route is the same kind of
+    // judgement as a rule -- what is worth telling somebody about -- and the two are
+    // tuned in the same sitting.
+    { to: '/notifications', label: 'Notifications', glyph: '✉' },
     { to: '/maintenance', label: 'Maintenance', glyph: '⚒' },
     // The trail names who signed in and who stopped the product reporting, so it is
     // admin-only -- and hidden here as well as refused by the API, because a nav entry

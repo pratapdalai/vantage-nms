@@ -29,6 +29,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/icmpx"
 	"github.com/pratapdalai/vantage-nms/internal/ingest"
+	"github.com/pratapdalai/vantage-nms/internal/notify"
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
 	"github.com/pratapdalai/vantage-nms/internal/poller"
 	"github.com/pratapdalai/vantage-nms/internal/store"
@@ -194,6 +195,26 @@ func run() error {
 			"enable", "set backup.enabled and attach an ssh credential to each device")
 	}
 
+	// --- Notifications -------------------------------------------------------
+	//
+	// Built whether or not delivery is enabled, because the enqueuer is attached to the
+	// alerting engine either way: with delivery off, obligations are still recorded, so
+	// turning it on later delivers what is owed rather than starting from silence. The
+	// dispatcher is what the flag gates.
+	notifyEnq := notify.NewEnqueuer(st, cfg.Notify, log.With("subsystem", "notify"))
+	notifySvc := notify.NewDispatcher(st, vlt, notifyEnq, tenantID, cfg.Notify,
+		log.With("subsystem", "notify"))
+	alertSvc.SetNotifier(notifyEnq)
+	var notifyForAPI *notify.Dispatcher
+	if cfg.Notify.Enabled {
+		notifyForAPI = notifySvc
+		go notifySvc.Run(ctx)
+	} else {
+		log.Info("notification delivery is off",
+			"enable", "set notify.enabled, then add a channel and a route",
+			"note", "alerts are still recorded; nothing is sent anywhere")
+	}
+
 	// --- Event ingestion ---------------------------------------------------
 	pipeline := startEventIngestion(ctx, st, tenantID, cfg, log)
 
@@ -208,6 +229,7 @@ func run() error {
 		Tracer: tracer, Poller: pollerSvc, Alerting: alertSvc, Signer: signer,
 		Ingest:                 pipeline,
 		Backup:                 backupSvc,
+		Notify:                 notifyForAPI,
 		Log:                    log.With("subsystem", "api"),
 		WebFS:                  web.Handler(cfg.WebRoot),
 		MaxDiscoveryTargets:    cfg.Discovery.MaxTargets,
@@ -480,6 +502,14 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 					log.Error("backup-run cleanup failed", "error", err)
 				} else if n > 0 {
 					log.Info("pruned old backup attempt records", "count", n)
+				}
+			}
+			if cfg.Retention.NotifyDays > 0 {
+				age := time.Duration(cfg.Retention.NotifyDays) * 24 * time.Hour
+				if n, err := st.PruneNotifications(ctx, age); err != nil {
+					log.Error("notification cleanup failed", "error", err)
+				} else if n > 0 {
+					log.Info("pruned delivered notifications and attempt records", "count", n)
 				}
 			}
 		}

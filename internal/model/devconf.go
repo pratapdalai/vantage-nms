@@ -1,6 +1,9 @@
 package model
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -406,4 +409,29 @@ func isIndented(s string) bool {
 
 func trimBrace(s string) string {
 	return strings.TrimRight(strings.TrimRight(s, " \t"), "{")
+}
+
+// SecretFingerprint is the keyed MAC this product uses wherever a secret has to be
+// referred to without being disclosed: six hex characters of HMAC-SHA256 under a
+// per-tenant key.
+//
+// Keyed rather than hashed, because the strings a real estate actually uses --
+// "public", "private", "cisco" -- are recoverable from an unkeyed hash with a
+// three-line script and a wordlist, and most of the communities on a real network are
+// in that wordlist.
+//
+// Truncated to six characters because of what it is for. It is not an integrity check;
+// it exists so that the same secret renders identically in two places and a DIFFERENT
+// one renders differently, which is what makes a rotation visible. Six hex characters
+// is enough for a person comparing two renderings by eye and short enough to read.
+//
+// It lives on the model rather than inside the redactor because two subsystems now need
+// the identical answer: a configuration's masked secrets, and a notification channel's
+// sealed target. Two implementations of "the fingerprint of a secret" would drift, and
+// the symptom would be the same credential fingerprinting two different ways in two
+// screens -- which reads as a rotation that did not happen.
+func SecretFingerprint(key []byte, secret string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(secret))
+	return hex.EncodeToString(mac.Sum(nil))[:6]
 }

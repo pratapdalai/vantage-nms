@@ -842,6 +842,180 @@ function eventQuery(f: EventFilters): string {
 // fingerprint of the form [secret:class:abc123]; the device's real bytes are reachable
 // only through configRaw, which is administrator-only and audited server-side.
 
+// ---------------------------------------------------------------------------
+// Notification channels
+// ---------------------------------------------------------------------------
+
+export type ChannelKind = 'webhook' | 'slack' | 'email' | 'pagerduty'
+
+export type DeliveryOutcome = 'sent' | 'retrying' | 'failed' | 'dropped' | 'blocked'
+
+export type OutboxState = 'pending' | 'sent' | 'failed' | 'dropped'
+
+export type NotifyKind =
+  | 'alert.fire' | 'alert.resolve' | 'alert.ack'
+  | 'incident.open' | 'incident.resolve' | 'test'
+
+export interface ChannelConfig {
+  url?: string
+  method?: string
+  headers?: Record<string, string>
+  auth_header?: string
+  slack_channel?: string
+  username?: string
+  icon_emoji?: string
+  smtp_host?: string
+  smtp_port?: number
+  smtp_user?: string
+  from?: string
+  to?: string[]
+  tls_mode?: string
+  pagerduty_url?: string
+}
+
+export interface Channel {
+  id: number
+  tenant_id: number
+  name: string
+  kind: ChannelKind
+  enabled: boolean
+  config: ChannelConfig
+  /** A display rendering. Never the credential: see secret_fp. */
+  endpoint: string
+  /**
+   * Six hex characters of a keyed MAC over the stored secret. It exists so a rotation
+   * is visible -- a constant mask renders a rotation and a no-op identically. It is
+   * never the value, and there is no endpoint that returns the value.
+   */
+  secret_fp: string
+  has_secret: boolean
+  last_attempt_at?: string
+  last_success_at?: string
+  last_error?: string
+  consec_failures: number
+  created_at: string
+  updated_at: string
+  created_by?: string
+}
+
+export interface NotifyRoute {
+  id: number
+  tenant_id: number
+  channel_id: number
+  name: string
+  enabled: boolean
+  channel_name?: string
+  channel_kind?: ChannelKind
+  min_severity: Severity
+  selector: Selector
+  on_fire: boolean
+  on_resolve: boolean
+  on_ack: boolean
+  on_incident: boolean
+  include_suppressed: boolean
+  /** Nanoseconds, as Go encodes a time.Duration. */
+  group_window: number
+  max_per_message: number
+  created_at: string
+  updated_at: string
+  created_by?: string
+}
+
+export interface Notification {
+  kind: NotifyKind
+  severity: Severity
+  title: string
+  body: string
+  device_id?: number
+  device_hostname?: string
+  device_ip?: string
+  site_name?: string
+  if_name?: string
+  alert_id?: number
+  incident_id?: number
+  rule_name?: string
+  metric?: string
+  value?: number
+  threshold?: number
+  alert_count?: number
+  suppressed_count?: number
+  root_cause_hostname?: string
+  actor?: string
+  url?: string
+  at: string
+}
+
+export interface OutboxItem {
+  id: number
+  channel_id: number
+  route_id?: number
+  kind: NotifyKind
+  dedup_key?: string
+  alert_id?: number
+  incident_id?: number
+  device_id?: number
+  severity: Severity
+  payload: Notification
+  state: OutboxState
+  attempts: number
+  next_attempt_at: string
+  last_error?: string
+  created_at: string
+  sent_at?: string
+  channel_name?: string
+  channel_kind?: ChannelKind
+  route_name?: string
+}
+
+export interface Delivery {
+  id: number
+  outbox_id?: number
+  channel_id: number
+  attempt: number
+  /** How many notifications left in this one request. Over one is a digest. */
+  batched: number
+  started_at: string
+  duration_ms: number
+  outcome: DeliveryOutcome
+  status_code?: number
+  error?: string
+  response?: string
+  channel_name?: string
+  channel_kind?: ChannelKind
+}
+
+export interface NotifySummary {
+  channels: number
+  channels_enabled: number
+  channels_failing: number
+  /** Never had a successful delivery. On a new deployment this is the number that matters. */
+  channels_untested: number
+  routes: number
+  routes_enabled: number
+  pending: number
+  /** Pending with an attempt behind it: failing, rather than merely waiting for a window. */
+  retrying: number
+  failed_24h: number
+  sent_24h: number
+  blocked_24h: number
+  /** Notifications that left, against messages that carried them: the collapse ratio. */
+  batched_24h: number
+  delivered_24h: number
+  oldest_pending_at?: string
+}
+
+export interface NotifyCycle {
+  claimed: number
+  messages: number
+  delivered: number
+  retried: number
+  failed: number
+  dropped: number
+  blocked: number
+  reconciled: number
+  duration: number
+}
+
 export type ConfigKind = 'running' | 'startup'
 
 export type BackupOutcome = 'stored' | 'unchanged' | 'failed' | 'skipped'
@@ -1159,6 +1333,45 @@ export const api = {
   createCredential: (body: Record<string, unknown>) =>
     post<{ credential: Credential }>('/credentials', body),
   deleteCredential: (id: number) => del<{ status: string }>(`/credentials/${id}`),
+
+  notifySummary: () => get<{
+    summary: NotifySummary
+    dispatcher_running: boolean
+    last_cycle?: NotifyCycle
+  }>('/notify/summary'),
+  channels: () => get<{ channels: Channel[] | null; kinds: ChannelKind[] }>('/notify/channels'),
+  saveChannel: (body: Record<string, unknown>, id?: number) =>
+    id
+      ? put<Channel>(`/notify/channels/${id}`, body)
+      : post<Channel>('/notify/channels', body),
+  deleteChannel: (id: number) => del<{ status: string }>(`/notify/channels/${id}`),
+  testChannel: (id: number) =>
+    post<{ status: string; outbox_id: number; note: string }>(
+      `/notify/channels/${id}/test`, {}),
+
+  notifyRoutes: () => get<{ routes: NotifyRoute[] | null }>('/notify/routes'),
+  saveNotifyRoute: (body: Record<string, unknown>, id?: number) =>
+    id
+      ? put<NotifyRoute>(`/notify/routes/${id}`, body)
+      : post<NotifyRoute>('/notify/routes', body),
+  deleteNotifyRoute: (id: number) => del<{ status: string }>(`/notify/routes/${id}`),
+
+  deliveries: (f: { channel_id?: number; outcome?: string; limit?: number } = {}) => {
+    const p = new URLSearchParams()
+    if (f.channel_id) p.set('channel_id', String(f.channel_id))
+    if (f.outcome) p.set('outcome', f.outcome)
+    if (f.limit) p.set('limit', String(f.limit))
+    const q = p.toString()
+    return get<{ deliveries: Delivery[] | null; total: number }>(
+      `/notify/deliveries${q ? `?${q}` : ''}`)
+  },
+  notifyOutbox: (f: { state?: OutboxState; limit?: number } = {}) => {
+    const p = new URLSearchParams()
+    if (f.state) p.set('state', f.state)
+    if (f.limit) p.set('limit', String(f.limit))
+    const q = p.toString()
+    return get<{ outbox: OutboxItem[] | null }>(`/notify/outbox${q ? `?${q}` : ''}`)
+  },
 
   configSummary: () => get<{
     summary: ConfigSummary

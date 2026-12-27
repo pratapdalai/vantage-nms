@@ -1,0 +1,398 @@
+package model
+
+import "time"
+
+// ---------------------------------------------------------------------------
+// Channels
+// ---------------------------------------------------------------------------
+
+// ChannelKind is the delivery mechanism a channel uses.
+type ChannelKind string
+
+const (
+	// ChannelWebhook posts JSON to a URL. The universal one: anything that can accept
+	// an HTTP request can be reached with it, including the Microsoft Teams
+	// replacement for the connectors Microsoft retired in 2026.
+	ChannelWebhook ChannelKind = "webhook"
+	// ChannelSlack posts to a Slack incoming webhook using Block Kit.
+	ChannelSlack ChannelKind = "slack"
+	// ChannelEmail sends mail over SMTP.
+	ChannelEmail ChannelKind = "email"
+	// ChannelPagerDuty raises and resolves alerts through the Events API v2.
+	ChannelPagerDuty ChannelKind = "pagerduty"
+)
+
+// ChannelKinds is the closed set, in the order the UI offers them.
+var ChannelKinds = []ChannelKind{
+	ChannelWebhook, ChannelSlack, ChannelEmail, ChannelPagerDuty,
+}
+
+// Valid reports whether k is a kind this build can deliver to.
+func (k ChannelKind) Valid() bool {
+	for _, want := range ChannelKinds {
+		if k == want {
+			return true
+		}
+	}
+	return false
+}
+
+// Paging reports whether the kind reaches a person who is asleep.
+//
+// It changes two defaults rather than any mechanism. A paging channel wants no grouping
+// window, because a digest that arrives ninety seconds late is ninety seconds of an
+// outage nobody was working on; a chat channel wants one, because the alternative is
+// four hundred messages in a room somebody then mutes. And a paging channel wants
+// acknowledgements delivered, because the far end can stop escalating when it has one.
+func (k ChannelKind) Paging() bool { return k == ChannelPagerDuty }
+
+// Channel is one destination a notification can be delivered to.
+//
+// Secret is never populated on a read. The API serves Endpoint and SecretFP -- a
+// display rendering and a keyed fingerprint -- and nothing else, because the target of
+// a Slack or PagerDuty channel is not a location that needs a password, it is the
+// password: whoever holds it can post as the monitoring system until it is rotated.
+type Channel struct {
+	ID       int64       `json:"id"`
+	TenantID int64       `json:"tenant_id"`
+	Name     string      `json:"name"`
+	Kind     ChannelKind `json:"kind"`
+	Enabled  bool        `json:"enabled"`
+
+	// Config is the half of the configuration that is not secret, so that an operator
+	// chasing a misdirected message can see where it went without performing the most
+	// sensitive read in the product.
+	Config ChannelConfig `json:"config"`
+
+	// Endpoint is the display rendering: a host, a port, a truncated path. Safe to log.
+	Endpoint string `json:"endpoint"`
+	// SecretFP is six hex characters of a per-tenant keyed MAC over the secret. It
+	// exists so a rotation is visible; a constant mask renders a rotation and a no-op
+	// identically, and then nobody can confirm the rotation took.
+	SecretFP string `json:"secret_fp"`
+	// HasSecret says whether a secret is stored at all, which is how the page
+	// distinguishes "configured" from "half configured" without opening the envelope.
+	HasSecret bool `json:"has_secret"`
+
+	LastAttemptAt  *time.Time `json:"last_attempt_at,omitempty"`
+	LastSuccessAt  *time.Time `json:"last_success_at,omitempty"`
+	LastError      string     `json:"last_error,omitempty"`
+	ConsecFailures int        `json:"consec_failures"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	CreatedBy string    `json:"created_by,omitempty"`
+}
+
+// ChannelConfig carries the non-secret settings for every kind. One struct rather than
+// a per-kind union because it is stored as JSONB and read by a UI that has to render
+// whichever kind it is handed; the fields a kind does not use stay zero.
+type ChannelConfig struct {
+	// --- webhook -----------------------------------------------------------
+	// URL is the webhook target. It is here, in the clear, and NOT in the sealed half,
+	// for the generic webhook only: a webhook pointed at an internal automation
+	// endpoint is a location the operator needs to read back, and it is usually
+	// authenticated by a token that is sealed separately. For Slack and PagerDuty the
+	// URL or key carries the authority on its own and lives in the envelope instead.
+	URL string `json:"url,omitempty"`
+	// Method is POST unless something downstream insists otherwise.
+	Method string `json:"method,omitempty"`
+	// Headers are added verbatim. Hop-by-hop and authorisation headers are rejected at
+	// save time: an Authorization header typed here would be stored in the clear,
+	// returned by the API and written to the audit trail, which is the one shape of
+	// credential leak a notification subsystem can introduce on its own.
+	Headers map[string]string `json:"headers,omitempty"`
+	// AuthHeader names the header the sealed token is sent in, default Authorization.
+	AuthHeader string `json:"auth_header,omitempty"`
+
+	// --- slack -------------------------------------------------------------
+	// SlackChannel overrides the room the incoming webhook was bound to. Honoured only
+	// by legacy webhooks; newer ones ignore it, which is worth knowing before an
+	// operator concludes the product dropped the setting.
+	SlackChannel string `json:"slack_channel,omitempty"`
+	Username     string `json:"username,omitempty"`
+	IconEmoji    string `json:"icon_emoji,omitempty"`
+
+	// --- email ---------------------------------------------------------------
+	SMTPHost string   `json:"smtp_host,omitempty"`
+	SMTPPort int      `json:"smtp_port,omitempty"`
+	SMTPUser string   `json:"smtp_user,omitempty"`
+	From     string   `json:"from,omitempty"`
+	To       []string `json:"to,omitempty"`
+	// TLSMode is starttls, implicit or none. There is no "opportunistic": a mode that
+	// silently continues in the clear when STARTTLS is refused is how a password ends
+	// up on the wire, and the operator who chose it believed they had chosen TLS.
+	TLSMode string `json:"tls_mode,omitempty"`
+
+	// --- pagerduty -----------------------------------------------------------
+	// PagerDutyURL overrides the enqueue endpoint. Present because routing keys are
+	// region-bound -- a key issued in one region is rejected in another -- and the
+	// product should not have to ship a new build to reach a region it has not
+	// enumerated.
+	PagerDutyURL string `json:"pagerduty_url,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+// NotifyRoute decides which alerts reach one channel.
+//
+// The name carries the prefix because model.Route is already a forwarding-table entry,
+// and to the network engineers this product is for, an unqualified "route" means that
+// and nothing else. Two kinds of route in one package, one of them silently meaning
+// "notification rule", is the sort of thing that reads fine until somebody greps.
+type NotifyRoute struct {
+	ID        int64  `json:"id"`
+	TenantID  int64  `json:"tenant_id"`
+	ChannelID int64  `json:"channel_id"`
+	Name      string `json:"name"`
+	Enabled   bool   `json:"enabled"`
+
+	// ChannelName and ChannelKind are joined in on read, not stored. A route list that
+	// can only print "channel 4" has made the operator do the lookup.
+	ChannelName string      `json:"channel_name,omitempty"`
+	ChannelKind ChannelKind `json:"channel_kind,omitempty"`
+
+	MinSeverity Severity `json:"min_severity"`
+	Selector    Selector `json:"selector"`
+
+	OnFire     bool `json:"on_fire"`
+	OnResolve  bool `json:"on_resolve"`
+	OnAck      bool `json:"on_ack"`
+	OnIncident bool `json:"on_incident"`
+
+	IncludeSuppressed bool `json:"include_suppressed"`
+
+	GroupWindow   time.Duration `json:"group_window"`
+	MaxPerMessage int           `json:"max_per_message"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	CreatedBy string    `json:"created_by,omitempty"`
+}
+
+// WantsKind reports whether this route asked for an event of this kind.
+func (r NotifyRoute) WantsKind(kind NotifyKind) bool {
+	switch kind {
+	case NotifyAlertFire:
+		return r.OnFire
+	case NotifyAlertResolve:
+		return r.OnResolve
+	case NotifyAlertAck:
+		return r.OnAck
+	case NotifyIncidentOpen, NotifyIncidentResolve:
+		return r.OnIncident
+	case NotifyTest:
+		// A test is addressed to a channel by a person who just asked for it. It is
+		// not matched against anything: refusing to deliver a test because the route
+		// filters on severity would teach the operator that the button is broken.
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// The outbox
+// ---------------------------------------------------------------------------
+
+// NotifyKind is what happened that someone may want to hear about.
+type NotifyKind string
+
+const (
+	NotifyAlertFire       NotifyKind = "alert.fire"
+	NotifyAlertResolve    NotifyKind = "alert.resolve"
+	NotifyAlertAck        NotifyKind = "alert.ack"
+	NotifyIncidentOpen    NotifyKind = "incident.open"
+	NotifyIncidentResolve NotifyKind = "incident.resolve"
+	NotifyTest            NotifyKind = "test"
+)
+
+// Resolving reports whether the kind closes something rather than opening it. The
+// distinction drives the PagerDuty event_action and the subject line's verb.
+func (k NotifyKind) Resolving() bool {
+	return k == NotifyAlertResolve || k == NotifyIncidentResolve
+}
+
+// OutboxState is where a pending notification has got to.
+type OutboxState string
+
+const (
+	OutboxPending OutboxState = "pending"
+	OutboxSent    OutboxState = "sent"
+	// OutboxFailed is terminal: the attempt budget is spent, or the far end refused in
+	// a way that retrying cannot fix.
+	OutboxFailed OutboxState = "failed"
+	// OutboxDropped is terminal and is NOT a failure. The channel was disabled or
+	// deleted, or the subject was withdrawn, between the obligation being recorded and
+	// it coming due. Kept apart from failed because an operator reading "12 failed"
+	// will go looking for a broken endpoint, and finding that somebody turned a channel
+	// off is a different morning.
+	OutboxDropped OutboxState = "dropped"
+)
+
+// Notification is one thing a human may want to be told, frozen at the moment it was
+// decided. Everything a message renders comes from here and nothing is re-queried at
+// send time -- see the outbox table's header for why.
+type Notification struct {
+	Kind     NotifyKind `json:"kind"`
+	Severity Severity   `json:"severity"`
+
+	// Title is one line. Body is the detail. Both are already in the operator's terms:
+	// rendering happens once, at enqueue, so that the same words reach every channel
+	// and a digest can quote them.
+	Title string `json:"title"`
+	Body  string `json:"body"`
+
+	DeviceID       int64  `json:"device_id,omitempty"`
+	DeviceHostname string `json:"device_hostname,omitempty"`
+	DeviceIP       string `json:"device_ip,omitempty"`
+	SiteName       string `json:"site_name,omitempty"`
+	IfName         string `json:"if_name,omitempty"`
+
+	AlertID    int64   `json:"alert_id,omitempty"`
+	IncidentID int64   `json:"incident_id,omitempty"`
+	RuleName   string  `json:"rule_name,omitempty"`
+	Metric     string  `json:"metric,omitempty"`
+	Value      float64 `json:"value,omitempty"`
+	Threshold  float64 `json:"threshold,omitempty"`
+
+	// AlertCount and SuppressedCount are set on an incident, and are the number the
+	// product is actually selling: how many raw alerts this one message replaced.
+	AlertCount      int `json:"alert_count,omitempty"`
+	SuppressedCount int `json:"suppressed_count,omitempty"`
+
+	RootCauseHostname string `json:"root_cause_hostname,omitempty"`
+
+	// Actor is who did it, on an acknowledgement.
+	Actor string `json:"actor,omitempty"`
+
+	// URL is a deep link back into this product, so the message is a starting point
+	// rather than a dead end.
+	URL string `json:"url,omitempty"`
+
+	At time.Time `json:"at"`
+}
+
+// OutboxItem is one durable obligation to deliver.
+type OutboxItem struct {
+	ID        int64 `json:"id"`
+	TenantID  int64 `json:"tenant_id"`
+	ChannelID int64 `json:"channel_id"`
+	// RouteID is zero for a test, which is addressed to a channel rather than routed
+	// to one. Everything else was chosen by a route, and the schema refuses a
+	// non-test row that cannot say which.
+	RouteID int64 `json:"route_id,omitempty"`
+
+	Kind     NotifyKind `json:"kind"`
+	DedupKey string     `json:"dedup_key,omitempty"`
+
+	AlertID    *int64   `json:"alert_id,omitempty"`
+	IncidentID *int64   `json:"incident_id,omitempty"`
+	DeviceID   *int64   `json:"device_id,omitempty"`
+	Severity   Severity `json:"severity"`
+
+	Payload Notification `json:"payload"`
+
+	State         OutboxState `json:"state"`
+	Attempts      int         `json:"attempts"`
+	NextAttemptAt time.Time   `json:"next_attempt_at"`
+	LastError     string      `json:"last_error,omitempty"`
+
+	CreatedAt time.Time  `json:"created_at"`
+	SentAt    *time.Time `json:"sent_at,omitempty"`
+
+	// ChannelName is joined in on read for the same reason Route.ChannelName is.
+	ChannelName string      `json:"channel_name,omitempty"`
+	ChannelKind ChannelKind `json:"channel_kind,omitempty"`
+	RouteName   string      `json:"route_name,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// Deliveries
+// ---------------------------------------------------------------------------
+
+// DeliveryOutcome is what one attempt achieved.
+type DeliveryOutcome string
+
+const (
+	DeliverySent     DeliveryOutcome = "sent"
+	DeliveryRetrying DeliveryOutcome = "retrying"
+	DeliveryFailed   DeliveryOutcome = "failed"
+	DeliveryDropped  DeliveryOutcome = "dropped"
+	// DeliveryBlocked is the product refusing to make the request, not the far end
+	// refusing to answer it: the address resolved somewhere a monitoring server must
+	// not be made to reach. It is its own outcome because it is the only one that
+	// indicts the configuration rather than the network, and an operator who sees
+	// "blocked" needs to be sent to the channel's URL, not to their firewall.
+	DeliveryBlocked DeliveryOutcome = "blocked"
+)
+
+// Delivery is one attempt, kept whether or not it changed anything.
+type Delivery struct {
+	ID        int64  `json:"id"`
+	TenantID  int64  `json:"tenant_id"`
+	OutboxID  *int64 `json:"outbox_id,omitempty"`
+	ChannelID int64  `json:"channel_id"`
+
+	Attempt int `json:"attempt"`
+	Batched int `json:"batched"`
+
+	StartedAt  time.Time `json:"started_at"`
+	DurationMS int       `json:"duration_ms"`
+
+	Outcome    DeliveryOutcome `json:"outcome"`
+	StatusCode int             `json:"status_code,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	Response   string          `json:"response,omitempty"`
+
+	ChannelName string      `json:"channel_name,omitempty"`
+	ChannelKind ChannelKind `json:"channel_kind,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// Severity mapping
+// ---------------------------------------------------------------------------
+
+// PagerDutySeverity maps this product's five severities onto the four the Events API
+// v2 accepts: critical, error, warning and info.
+//
+// The mapping is lossy in one place and deliberately so. Both minor and warning become
+// "warning", because PagerDuty has no fifth level and inventing one makes the event
+// rejected rather than approximated. The original severity is carried in
+// custom_details.severity on every event, so nothing is lost -- it is just not what
+// PagerDuty sorts on.
+func PagerDutySeverity(s Severity) string {
+	switch s {
+	case SevCritical:
+		return "critical"
+	case SevMajor:
+		return "error"
+	case SevMinor, SevWarning:
+		return "warning"
+	}
+	return "info"
+}
+
+// SeverityColour is the accent one severity gets in a rendered message, as a hex
+// string. Used by Slack's attachment bar and the HTML mail body.
+//
+// These are message accents and not the product's own palette: the message is read in
+// somebody else's client, against a background this product does not control and in a
+// theme it cannot see. They sit beside a severity WORD in every renderer for that
+// reason -- a colour bar that is the only thing distinguishing critical from warning
+// fails for the reader who cannot see the difference, and fails again in the mail
+// client that strips the styling.
+func SeverityColour(s Severity) string {
+	switch s {
+	case SevCritical:
+		return "#b4232a"
+	case SevMajor:
+		return "#c2560f"
+	case SevMinor:
+		return "#b07d12"
+	case SevWarning:
+		return "#8a6d1b"
+	}
+	return "#4a6a86"
+}

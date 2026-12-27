@@ -59,6 +59,10 @@ type Engine struct {
 	cfg config.AlertingConfig
 	log *slog.Logger
 
+	// notifier is told about transitions. Never called for a suppressed or pending
+	// alert; see notifier.go for why the dependency points this way.
+	notifier Notifier
+
 	lastReport Report
 }
 
@@ -375,6 +379,9 @@ func (e *Engine) reconcileCollectorScope(ctx context.Context, ec *evalContext, r
 	}
 
 	if !ec.collectorScope.Active {
+		// Read before closing: once resolved there is no open incident by this title
+		// to look up, and the recovery message has to name what recovered.
+		was, found, lookupErr := e.st.OpenIncidentByTitle(ctx, ec.tenantID, CollectorScopeTitle)
 		closed, err := e.st.ResolveIncidentByTitle(ctx, ec.tenantID, CollectorScopeTitle)
 		if err != nil {
 			e.log.Warn("collector-scope incident resolve failed", "error", err)
@@ -382,12 +389,18 @@ func (e *Engine) reconcileCollectorScope(ctx context.Context, ec *evalContext, r
 		}
 		if closed {
 			e.log.Info("collector visibility restored", "subsystem", "alerting")
+			if found && lookupErr == nil {
+				was.State = model.AlertResolved
+				at := ec.now
+				was.ResolvedAt = &at
+				e.notify().NotifyIncident(ctx, model.NotifyIncidentResolve, was)
+			}
 		}
 		return
 	}
 
 	ev := ec.collectorScope.VisibilityEvidence
-	inc, err := e.st.OpenIncident(ctx, model.Incident{
+	inc, opened, err := e.st.OpenIncident(ctx, model.Incident{
 		TenantID: ec.tenantID,
 		Title:    CollectorScopeTitle,
 		Severity: model.SevCritical,
@@ -417,6 +430,12 @@ func (e *Engine) reconcileCollectorScope(ctx context.Context, ec *evalContext, r
 		return
 	}
 	rep.CollectorScopeIncidentID = inc.ID
+	if opened {
+		// Only on the transition. The evidence on this incident is refreshed every
+		// cycle it persists, which is right for the screen and would be one message a
+		// minute for the night if it were treated as news.
+		e.notify().NotifyIncident(ctx, model.NotifyIncidentOpen, inc)
+	}
 
 	// File the withheld alerts under the incident. Without this the incident asserts
 	// that it replaced a set of alerts without being able to show which, and an
@@ -798,6 +817,18 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 			return err
 		}
 		rep.Resolved++
+		// Told only if the fire was. An alert that was suppressed throughout its life
+		// was never announced, so announcing its recovery would be the first anyone
+		// heard of it -- a "resolved" message about a fault the reader was never told
+		// about, which reads as the product having hidden something.
+		if existing.State == model.AlertFiring || existing.State == model.AlertAcknowledged {
+			resolved := existing
+			resolved.State = model.AlertResolved
+			at := ec.now
+			resolved.ResolvedAt = &at
+			e.notify().NotifyAlert(ctx, model.NotifyAlertResolve, resolved,
+				dev, iface, rule.Name, "")
+		}
 		return nil
 	}
 
@@ -833,6 +864,19 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 		rep.Refreshed++
 		if next == model.AlertFiring && existing.State != model.AlertFiring {
 			rep.Fired++
+			// The transition into firing, which is the only moment this is news. An
+			// alert that stays firing across a hundred cycles is reported once.
+			fired := existing
+			fired.State = model.AlertFiring
+			fired.Value = value
+			fired.SuppressReason = model.SuppressNone
+			fired.RootCauseDeviceID = rootCause
+			if fired.FiredAt == nil {
+				at := ec.now
+				fired.FiredAt = &at
+			}
+			e.notify().NotifyAlert(ctx, model.NotifyAlertFire, fired,
+				dev, iface, rule.Name, "")
 		}
 		if next == model.AlertSuppressed {
 			rep.Suppressed++
@@ -874,7 +918,8 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 		alert.Enrichment[k] = v
 	}
 
-	if _, err := e.st.InsertAlert(ctx, alert); err != nil {
+	stored, err := e.st.InsertAlert(ctx, alert)
+	if err != nil {
 		// A concurrent evaluator may have inserted the same fingerprint; the unique
 		// index makes that safe to ignore rather than something to retry.
 		if isUniqueViolation(err) {
@@ -886,6 +931,12 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 	rep.Opened++
 	if state == model.AlertFiring {
 		rep.Fired++
+		// The stored alert, not the one built above: it is the row that carries the
+		// id, and the id is what a notification is addressed by. PagerDuty groups on a
+		// dedup key derived from it, so a message built before the insert would open an
+		// incident that the eventual resolve could not close.
+		e.notify().NotifyAlert(ctx, model.NotifyAlertFire, stored,
+			dev, iface, rule.Name, "")
 	}
 	if state == model.AlertSuppressed {
 		rep.Suppressed++

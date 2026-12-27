@@ -81,6 +81,17 @@ func main() {
 		syslogSource  = flag.String("syslog-source", "", "local address to send from, e.g. 127.0.0.2")
 		syslogCount   = flag.Int("syslog-count", 1, "how many copies to send")
 		syslogTCP     = flag.Bool("syslog-tcp", false, "use TCP with RFC 6587 octet-counted framing")
+
+		// Notification sinks: receive what the product sends, so a harness can assert
+		// on the request that actually left rather than on the product's own account
+		// of having sent one.
+		notifySink    = flag.String("notify-sink", "", "receive notifications on this address, e.g. :19201")
+		sinkOut       = flag.String("sink-out", "sink.jsonl", "write each received item here, one JSON object per line")
+		sinkStatus    = flag.Int("sink-status", 0, "HTTP status to answer with; 0 means 200, or 202 on an enqueue path")
+		sinkFailTimes = flag.Int("sink-fail-times", 0, "answer with -sink-status this many times, then succeed")
+		sinkDelay     = flag.Duration("sink-delay", 0, "hold each response back this long, for testing a timeout")
+		smtpSink      = flag.String("smtp-sink", "", "receive mail on this address, e.g. :19202")
+		smtpSTARTTLS  = flag.Bool("smtp-starttls", false, "advertise STARTTLS; off by default so the refusal path can be tested")
 	)
 	flag.Parse()
 
@@ -90,6 +101,20 @@ func main() {
 		}
 		if err := sendSyslog(*sendSyslogTo, *syslogSource, *syslogPayload, *syslogCount, *syslogTCP); err != nil {
 			fatal("send syslog: %v", err)
+		}
+		return
+	}
+
+	if *notifySink != "" {
+		if err := runNotifySink(*notifySink, *sinkOut, *sinkStatus, *sinkFailTimes, *sinkDelay); err != nil {
+			fatal("notification sink: %v", err)
+		}
+		return
+	}
+
+	if *smtpSink != "" {
+		if err := runSMTPSink(*smtpSink, *sinkOut, *smtpSTARTTLS); err != nil {
+			fatal("smtp sink: %v", err)
 		}
 		return
 	}

@@ -1,0 +1,573 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/pratapdalai/vantage-nms/internal/model"
+)
+
+// ---------------------------------------------------------------------------
+// Enqueue
+// ---------------------------------------------------------------------------
+
+// Enqueue records one obligation to deliver.
+//
+// It returns false, with no error, when the obligation already existed. That is the
+// normal case and not a problem: an alert can move into firing more than once -- it is
+// suppressed when a dependency fails and fires again when the dependency recovers --
+// and the unique index makes the second transition a no-op rather than a second page
+// about the same alert. The same index is what lets the reconciling sweep run every
+// cycle without having to work out what it already enqueued.
+func (s *Store) Enqueue(ctx context.Context, it model.OutboxItem) (int64, bool, error) {
+	payload, err := json.Marshal(it.Payload)
+	if err != nil {
+		return 0, false, err
+	}
+	var id int64
+	err = s.pool.QueryRow(ctx, `
+		INSERT INTO notify_outbox
+		    (tenant_id, channel_id, route_id, kind, dedup_key, alert_id, incident_id,
+		     device_id, severity, payload, next_attempt_at)
+		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11)
+		ON CONFLICT DO NOTHING
+		RETURNING id`,
+		it.TenantID, it.ChannelID, it.RouteID, string(it.Kind), it.DedupKey,
+		it.AlertID, it.IncidentID, it.DeviceID, string(it.Severity), payload,
+		it.NextAttemptAt).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+// ---------------------------------------------------------------------------
+// The reconciling sweep
+// ---------------------------------------------------------------------------
+
+// PendingNotification is one alert that a route wants and has no outbox row for.
+type PendingNotification struct {
+	RouteID  int64
+	AlertID  int64
+	DeviceID int64
+}
+
+// UnnotifiedFiringAlerts finds firing alerts with no outbox row on a route that wants
+// them, within a bounded age.
+//
+// This is the guarantee behind the fast path. Enqueueing on the transition is what makes
+// a notification prompt; this is what makes it certain. It covers three cases, and the
+// second is the common one:
+//
+//   - The collector died between writing the alert and writing the outbox row. Rare,
+//     and the consequence is a page nobody was sent, which is the one failure a
+//     monitoring product cannot have.
+//   - A route was created, enabled or widened after the alert fired. Routine. Without
+//     this, turning on a new channel during an incident delivers nothing about the
+//     incident in progress, which is exactly when somebody turns one on.
+//   - The whole collector was down while a fault began.
+//
+// It is bounded by age rather than unbounded, because the alternative is that enabling a
+// channel floods it with every alert the estate has ever raised. The age also means the
+// query reads an index range rather than the alerts table.
+//
+// Suppressed and pending alerts are excluded here in SQL as well as at the enqueue
+// site. Belt and braces on the one rule in this subsystem whose failure is invisible:
+// nobody notices extra suppression, and everybody notices four hundred messages.
+func (s *Store) UnnotifiedFiringAlerts(ctx context.Context, tenantID int64, maxAge time.Duration, limit int) ([]PendingNotification, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id, a.id, a.device_id
+		  FROM alerts a
+		  JOIN notify_routes r ON r.tenant_id = a.tenant_id AND r.enabled AND r.on_fire
+		  JOIN notify_channels c ON c.id = r.channel_id AND c.enabled
+		 WHERE a.tenant_id = $1
+		   AND a.state = 'firing'
+		   AND a.resolved_at IS NULL
+		   AND a.starts_at > now() - $2::interval
+		   AND NOT EXISTS (
+		         SELECT 1 FROM notify_outbox o
+		          WHERE o.route_id = r.id AND o.alert_id = a.id AND o.kind = 'alert.fire')
+		 ORDER BY a.severity DESC, a.starts_at
+		 LIMIT $3`, tenantID, maxAge.String(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PendingNotification{}
+	for rows.Next() {
+		var p PendingNotification
+		if err := rows.Scan(&p.RouteID, &p.AlertID, &p.DeviceID); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Claiming
+// ---------------------------------------------------------------------------
+
+const outboxColumns = `
+	o.id, o.tenant_id, o.channel_id, COALESCE(o.route_id, 0), o.kind, o.dedup_key,
+	o.alert_id, o.incident_id, o.device_id, o.severity, o.payload,
+	o.state, o.attempts, o.next_attempt_at, o.last_error, o.created_at, o.sent_at,
+	c.name, c.kind, COALESCE(r.name, '')`
+
+func scanOutbox(row pgx.Row) (model.OutboxItem, error) {
+	var it model.OutboxItem
+	var payload []byte
+	if err := row.Scan(&it.ID, &it.TenantID, &it.ChannelID, &it.RouteID, &it.Kind,
+		&it.DedupKey, &it.AlertID, &it.IncidentID, &it.DeviceID, &it.Severity,
+		&payload, &it.State, &it.Attempts, &it.NextAttemptAt, &it.LastError,
+		&it.CreatedAt, &it.SentAt,
+		&it.ChannelName, &it.ChannelKind, &it.RouteName); err != nil {
+		return it, err
+	}
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &it.Payload); err != nil {
+			return it, fmt.Errorf("outbox row %d has an unreadable payload: %w", it.ID, err)
+		}
+	}
+	return it, nil
+}
+
+// ClaimDue takes every due message for ONE channel and marks it claimed.
+//
+// Claiming per channel rather than across the whole backlog is what makes grouping
+// possible: a digest is one message to one endpoint, so the batch has to be the set of
+// things owed to that endpoint. Claiming across channels would hand the dispatcher a
+// mixed bag it would have to re-group, and the natural way to write that is one request
+// per row -- the flood the grouping exists to prevent.
+//
+// FOR UPDATE SKIP LOCKED, the same pattern as discovery jobs and configuration backups,
+// so several collectors against one database never deliver the same message twice.
+func (s *Store) ClaimDue(ctx context.Context, tenantID, channelID int64, limit int, worker string) ([]model.OutboxItem, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.pool.Query(ctx, `
+		WITH due AS (
+		    SELECT id FROM notify_outbox
+		     WHERE tenant_id = $1 AND channel_id = $2
+		       AND state = 'pending'
+		       AND claimed_at IS NULL
+		       AND next_attempt_at <= now()
+		     ORDER BY next_attempt_at, id
+		     LIMIT $3
+		     FOR UPDATE SKIP LOCKED
+		), claimed AS (
+		    UPDATE notify_outbox o
+		       SET claimed_at = now(), claimed_by = $4
+		      FROM due WHERE o.id = due.id
+		    RETURNING o.id
+		)
+		SELECT `+outboxColumns+`
+		  FROM notify_outbox o
+		  JOIN claimed ON claimed.id = o.id
+		  JOIN notify_channels c ON c.id = o.channel_id
+		  LEFT JOIN notify_routes r ON r.id = o.route_id
+		 ORDER BY o.next_attempt_at, o.id`, tenantID, channelID, limit, worker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.OutboxItem{}
+	for rows.Next() {
+		it, err := scanOutbox(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// ChannelsWithWork returns the channels that have something due, so the dispatcher asks
+// once rather than polling every channel every tick.
+func (s *Store) ChannelsWithWork(ctx context.Context, tenantID int64) ([]int64, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT o.channel_id
+		  FROM notify_outbox o
+		  JOIN notify_channels c ON c.id = o.channel_id
+		 WHERE o.tenant_id = $1 AND o.state = 'pending' AND o.claimed_at IS NULL
+		   AND o.next_attempt_at <= now() AND c.enabled`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// MarkSent closes out a batch that was delivered.
+func (s *Store) MarkSent(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE notify_outbox
+		   SET state = 'sent', sent_at = now(), claimed_at = NULL, claimed_by = '',
+		       attempts = attempts + 1, last_error = ''
+		 WHERE id = ANY($1)`, ids)
+	return err
+}
+
+// MarkRetry puts a batch back with a later due time.
+func (s *Store) MarkRetry(ctx context.Context, ids []int64, next time.Time, errText string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE notify_outbox
+		   SET state = 'pending', claimed_at = NULL, claimed_by = '',
+		       attempts = attempts + 1, next_attempt_at = $2, last_error = left($3, 1000)
+		 WHERE id = ANY($1)`, ids, next, errText)
+	return err
+}
+
+// MarkTerminal ends a batch's life as failed or dropped.
+func (s *Store) MarkTerminal(ctx context.Context, ids []int64, state model.OutboxState, errText string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE notify_outbox
+		   SET state = $2, claimed_at = NULL, claimed_by = '',
+		       attempts = attempts + 1, last_error = left($3, 1000)
+		 WHERE id = ANY($1)`, ids, string(state), errText)
+	return err
+}
+
+// ReleaseStaleClaims returns messages claimed by a worker that never finished.
+//
+// Without this, a collector killed mid-delivery leaves its batch claimed for ever and
+// those notifications are never sent and never reported as failed -- the silent
+// outcome. The age has to exceed the longest a delivery can legitimately take, which is
+// the HTTP timeout plus the SMTP timeout, or a slow endpoint would have its work stolen
+// and delivered twice.
+func (s *Store) ReleaseStaleClaims(ctx context.Context, olderThan time.Duration) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE notify_outbox
+		   SET claimed_at = NULL, claimed_by = ''
+		 WHERE state = 'pending' AND claimed_at IS NOT NULL
+		   AND claimed_at < now() - $1::interval`, olderThan.String())
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// DropForDisabledChannels ends obligations to channels that have since been turned off.
+//
+// Dropped, not failed. An operator who disabled a channel on purpose should not then
+// read that twelve messages to it failed and go looking for a broken endpoint.
+func (s *Store) DropForDisabledChannels(ctx context.Context, tenantID int64) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE notify_outbox o
+		   SET state = 'dropped', claimed_at = NULL, claimed_by = '',
+		       last_error = 'the channel was disabled before this message was delivered'
+		  FROM notify_channels c
+		 WHERE c.id = o.channel_id AND o.tenant_id = $1
+		   AND o.state = 'pending' AND NOT c.enabled`, tenantID)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// ---------------------------------------------------------------------------
+// Deliveries
+// ---------------------------------------------------------------------------
+
+// RecordDelivery writes one attempt to the log.
+func (s *Store) RecordDelivery(ctx context.Context, d model.Delivery) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO notify_deliveries
+		    (tenant_id, outbox_id, channel_id, attempt, batched, started_at,
+		     duration_ms, outcome, status_code, error, response)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,left($10,2000),left($11,2000))`,
+		d.TenantID, d.OutboxID, d.ChannelID, d.Attempt, d.Batched, d.StartedAt,
+		d.DurationMS, string(d.Outcome), d.StatusCode, d.Error, d.Response)
+	return err
+}
+
+// DeliveryFilter narrows the delivery log.
+type DeliveryFilter struct {
+	ChannelID int64
+	Outcome   string
+	Limit     int
+	Offset    int
+}
+
+// ListDeliveries returns the attempt log, most recent first.
+func (s *Store) ListDeliveries(ctx context.Context, tenantID int64, f DeliveryFilter) ([]model.Delivery, int, error) {
+	if f.Limit <= 0 || f.Limit > 500 {
+		f.Limit = 100
+	}
+	where := `d.tenant_id = $1`
+	args := []any{tenantID}
+	if f.ChannelID > 0 {
+		args = append(args, f.ChannelID)
+		where += fmt.Sprintf(` AND d.channel_id = $%d`, len(args))
+	}
+	if f.Outcome != "" {
+		args = append(args, f.Outcome)
+		where += fmt.Sprintf(` AND d.outcome = $%d`, len(args))
+	}
+
+	var total int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM notify_deliveries d WHERE `+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	args = append(args, f.Limit, f.Offset)
+	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
+		SELECT d.id, d.tenant_id, d.outbox_id, d.channel_id, d.attempt, d.batched,
+		       d.started_at, d.duration_ms, d.outcome, d.status_code, d.error, d.response,
+		       c.name, c.kind
+		  FROM notify_deliveries d
+		  JOIN notify_channels c ON c.id = d.channel_id
+		 WHERE %s
+		 ORDER BY d.started_at DESC, d.id DESC
+		 LIMIT $%d OFFSET $%d`, where, len(args)-1, len(args)), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []model.Delivery{}
+	for rows.Next() {
+		var d model.Delivery
+		if err := rows.Scan(&d.ID, &d.TenantID, &d.OutboxID, &d.ChannelID, &d.Attempt,
+			&d.Batched, &d.StartedAt, &d.DurationMS, &d.Outcome, &d.StatusCode,
+			&d.Error, &d.Response, &d.ChannelName, &d.ChannelKind); err != nil {
+			return nil, 0, err
+		}
+		out = append(out, d)
+	}
+	return out, total, rows.Err()
+}
+
+// ListOutbox returns recent obligations, whatever became of them.
+func (s *Store) ListOutbox(ctx context.Context, tenantID int64, state string, limit int) ([]model.OutboxItem, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	q := `SELECT ` + outboxColumns + `
+	        FROM notify_outbox o
+	        JOIN notify_channels c ON c.id = o.channel_id
+	        LEFT JOIN notify_routes r ON r.id = o.route_id
+	       WHERE o.tenant_id = $1`
+	args := []any{tenantID}
+	if state != "" {
+		args = append(args, state)
+		q += fmt.Sprintf(` AND o.state = $%d`, len(args))
+	}
+	args = append(args, limit)
+	q += fmt.Sprintf(` ORDER BY o.created_at DESC, o.id DESC LIMIT $%d`, len(args))
+
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.OutboxItem{}
+	for rows.Next() {
+		it, err := scanOutbox(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// NotifySummary is the estate's notification position in one row.
+type NotifySummary struct {
+	Channels        int `json:"channels"`
+	ChannelsEnabled int `json:"channels_enabled"`
+	ChannelsFailing int `json:"channels_failing"`
+	// ChannelsUntested is the number that have never had a successful delivery. The
+	// number that matters most on a new deployment: a channel that has never worked
+	// and a channel that is working look identical until something breaks.
+	ChannelsUntested int `json:"channels_untested"`
+	Routes           int `json:"routes"`
+	RoutesEnabled    int `json:"routes_enabled"`
+
+	Pending int `json:"pending"`
+	// Retrying is pending with at least one attempt behind it: the backlog that is
+	// actively failing rather than the backlog that is merely waiting for its window.
+	Retrying   int `json:"retrying"`
+	Failed24h  int `json:"failed_24h"`
+	Sent24h    int `json:"sent_24h"`
+	Blocked24h int `json:"blocked_24h"`
+	// Batched24h and Delivered24h together give the collapse ratio -- how many
+	// notifications left in how many messages, which is the number that says whether
+	// the grouping is doing anything.
+	Batched24h      int        `json:"batched_24h"`
+	Delivered24h    int        `json:"delivered_24h"`
+	OldestPendingAt *time.Time `json:"oldest_pending_at,omitempty"`
+}
+
+// NotifySummaryFor builds the summary.
+func (s *Store) NotifySummaryFor(ctx context.Context, tenantID int64) (NotifySummary, error) {
+	var n NotifySummary
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+		  (SELECT count(*) FROM notify_channels WHERE tenant_id = $1),
+		  (SELECT count(*) FROM notify_channels WHERE tenant_id = $1 AND enabled),
+		  (SELECT count(*) FROM notify_channels WHERE tenant_id = $1 AND consec_failures > 0),
+		  (SELECT count(*) FROM notify_channels WHERE tenant_id = $1 AND last_success_at IS NULL),
+		  (SELECT count(*) FROM notify_routes WHERE tenant_id = $1),
+		  (SELECT count(*) FROM notify_routes WHERE tenant_id = $1 AND enabled),
+		  (SELECT count(*) FROM notify_outbox WHERE tenant_id = $1 AND state = 'pending'),
+		  (SELECT count(*) FROM notify_outbox WHERE tenant_id = $1 AND state = 'pending' AND attempts > 0),
+		  (SELECT count(*) FROM notify_outbox WHERE tenant_id = $1 AND state = 'failed'
+		      AND created_at > now() - interval '24 hours'),
+		  (SELECT count(*) FROM notify_deliveries WHERE tenant_id = $1 AND outcome = 'sent'
+		      AND started_at > now() - interval '24 hours'),
+		  (SELECT count(*) FROM notify_deliveries WHERE tenant_id = $1 AND outcome = 'blocked'
+		      AND started_at > now() - interval '24 hours'),
+		  (SELECT COALESCE(sum(batched), 0) FROM notify_deliveries WHERE tenant_id = $1
+		      AND outcome = 'sent' AND started_at > now() - interval '24 hours'),
+		  (SELECT count(*) FROM notify_deliveries WHERE tenant_id = $1 AND outcome = 'sent'
+		      AND started_at > now() - interval '24 hours'),
+		  (SELECT min(created_at) FROM notify_outbox WHERE tenant_id = $1 AND state = 'pending')`,
+		tenantID).Scan(&n.Channels, &n.ChannelsEnabled, &n.ChannelsFailing, &n.ChannelsUntested,
+		&n.Routes, &n.RoutesEnabled, &n.Pending, &n.Retrying, &n.Failed24h,
+		&n.Sent24h, &n.Blocked24h, &n.Batched24h, &n.Delivered24h, &n.OldestPendingAt)
+	return n, err
+}
+
+// PruneNotifications removes delivered and terminal history past its retention.
+//
+// Pending rows are never pruned, whatever their age. A message that is still owed is
+// still owed, and deleting it because it is old would silently discharge the obligation
+// -- which is the one thing this table exists to prevent.
+func (s *Store) PruneNotifications(ctx context.Context, age time.Duration) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM notify_outbox
+		 WHERE state <> 'pending' AND created_at < now() - $1::interval`, age.String())
+	if err != nil {
+		return 0, err
+	}
+	n := tag.RowsAffected()
+	tag2, err := s.pool.Exec(ctx, `
+		DELETE FROM notify_deliveries WHERE started_at < now() - $1::interval`, age.String())
+	if err != nil {
+		return n, err
+	}
+	return n + tag2.RowsAffected(), nil
+}
+
+// AlertSubject is everything a notification needs to say about one alert, in one read.
+type AlertSubject struct {
+	Alert     model.Alert
+	Device    model.Device
+	Interface *model.Interface
+	RuleName  string
+}
+
+// AlertForNotify loads an alert with the device, interface and rule name a message
+// quotes.
+//
+// One query rather than four, because the reconciling sweep runs every cycle and may
+// have two hundred alerts to render: four round trips each is eight hundred, which is
+// the N+1 shape that put a ceiling on the topology build before it was fixed.
+func (s *Store) AlertForNotify(ctx context.Context, tenantID, alertID int64) (AlertSubject, error) {
+	var out AlertSubject
+	var enrichment []byte
+	var ifName, ifAlias *string
+	var ifID *int64
+	var siteID *int64
+	var mgmtIP string
+
+	err := s.pool.QueryRow(ctx, `
+		SELECT a.id, a.tenant_id, a.rule_id, a.device_id, a.if_id, a.fingerprint,
+		       a.severity, a.state, a.metric, a.value, a.threshold, a.summary,
+		       a.suppress_reason, a.suppressed_by, a.root_cause_device_id, a.count,
+		       a.starts_at, a.last_seen_at, a.fired_at, a.resolved_at,
+		       a.acked_by, a.acked_at, a.enrichment,
+		       d.id, d.tenant_id, d.site_id, d.hostname, host(d.mgmt_ip),
+		       d.platform, d.vendor, d.role, d.status,
+		       i.name, i.alias,
+		       COALESCE(r.name, '')
+		  FROM alerts a
+		  JOIN devices d ON d.id = a.device_id
+		  LEFT JOIN interfaces i ON i.id = a.if_id
+		  LEFT JOIN alert_rules r ON r.id = a.rule_id
+		 WHERE a.tenant_id = $1 AND a.id = $2`, tenantID, alertID).Scan(
+		&out.Alert.ID, &out.Alert.TenantID, &out.Alert.RuleID, &out.Alert.DeviceID,
+		&ifID, &out.Alert.Fingerprint, &out.Alert.Severity, &out.Alert.State,
+		&out.Alert.Metric, &out.Alert.Value, &out.Alert.Threshold, &out.Alert.Summary,
+		&out.Alert.SuppressReason, &out.Alert.SuppressedBy, &out.Alert.RootCauseDeviceID,
+		&out.Alert.Count, &out.Alert.StartsAt, &out.Alert.LastSeenAt,
+		&out.Alert.FiredAt, &out.Alert.ResolvedAt, &out.Alert.AckedBy, &out.Alert.AckedAt,
+		&enrichment,
+		&out.Device.ID, &out.Device.TenantID, &siteID, &out.Device.Hostname, &mgmtIP,
+		&out.Device.Platform, &out.Device.Vendor, &out.Device.Role, &out.Device.Status,
+		&ifName, &ifAlias,
+		&out.RuleName)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, ErrNotFound
+	}
+	if err != nil {
+		return out, err
+	}
+
+	out.Alert.IfID = ifID
+	out.Device.SiteID = siteID
+	if addr, perr := netip.ParseAddr(mgmtIP); perr == nil {
+		out.Device.MgmtIP = addr
+	}
+	if len(enrichment) > 0 {
+		_ = json.Unmarshal(enrichment, &out.Alert.Enrichment)
+	}
+	if ifName != nil {
+		iface := model.Interface{Name: *ifName}
+		if ifID != nil {
+			iface.ID = *ifID
+		}
+		if ifAlias != nil {
+			iface.Alias = *ifAlias
+		}
+		out.Interface = &iface
+	}
+	return out, nil
+}
+
+// RecentTestFor reports whether a test was queued to this channel recently.
+//
+// It backs a rate limit on the test button. The button posts into a room this product
+// does not own, and a held-down key would be a flood that the room's owner cannot
+// distinguish from an incident -- which is both rude and the fastest way to have the
+// integration removed.
+func (s *Store) RecentTestFor(ctx context.Context, tenantID, channelID int64, within time.Duration) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+		  SELECT 1 FROM notify_outbox
+		   WHERE tenant_id = $1 AND channel_id = $2 AND kind = 'test'
+		     AND created_at > now() - $3::interval)`,
+		tenantID, channelID, within.String()).Scan(&exists)
+	return exists, err
+}

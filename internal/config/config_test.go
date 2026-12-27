@@ -97,6 +97,35 @@ func TestTheShippedExampleActuallyLoads(t *testing.T) {
 	if got := cfg.Backup.SSH.HostKeyPolicy; got != "tofu" {
 		t.Errorf("backup.ssh.host_key_policy = %q, want tofu", got)
 	}
+
+	// The notify section. base_url is the one that matters most for a value to have
+	// actually bound: it is the address every delivered message links back to, and if
+	// the key were misspelled the product would quietly fall back to no link at all --
+	// a message with no way back into the product, with nothing reporting why.
+	if got := cfg.Notify.Tick; got != 15*time.Second {
+		t.Errorf("notify.tick = %v, want 15s as the example says", got)
+	}
+	if got := cfg.Notify.MaxAttempts; got != 5 {
+		t.Errorf("notify.max_attempts = %d, want 5", got)
+	}
+	if got := cfg.Notify.BaseBackoff; got != 30*time.Second {
+		t.Errorf("notify.base_backoff = %v, want 30s", got)
+	}
+	if got := cfg.Notify.MaxBackoff; got != 15*time.Minute {
+		t.Errorf("notify.max_backoff = %v, want 15m", got)
+	}
+	if got := cfg.Notify.BaseURL; got != "https://vantage.example.net" {
+		t.Errorf("notify.base_url = %q, want the example's address", got)
+	}
+	if got := cfg.Notify.ReconcileWindow; got != 2*time.Hour {
+		t.Errorf("notify.reconcile_window = %v, want 2h", got)
+	}
+	if got := cfg.Notify.StaleClaimAfter; got != 5*time.Minute {
+		t.Errorf("notify.stale_claim_after = %v, want 5m", got)
+	}
+	if got := cfg.Retention.NotifyDays; got != 30 {
+		t.Errorf("retention.notify_days = %d, want 30", got)
+	}
 }
 
 // TestTheExampleDoesNotOpenAnUnauthenticatedPort guards the default that matters.
@@ -143,6 +172,22 @@ func TestTheExampleDoesNotOpenAnUnauthenticatedPort(t *testing.T) {
 	}
 	if cfg.Backup.SSH.HostKeyPolicy == "insecure" {
 		t.Error("the example turns off host key checking")
+	}
+
+	// Notifications are outbound rather than a listening port, but the guard on where
+	// they may point is the same kind of decision. This product sits in a management
+	// VLAN that reaches every device's control plane, so a channel's URL is a
+	// request-forgery primitive aimed at the most privileged position in the estate.
+	// An example that ships the guard relaxed hands that to every deployment that
+	// copies it.
+	if cfg.Notify.Enabled {
+		t.Error("the example enables notification delivery; it must be opt-in")
+	}
+	if cfg.Notify.AllowPrivateTargets {
+		t.Error("the example permits private notification targets; that is the operator's decision")
+	}
+	if len(cfg.Notify.AllowHosts) != 0 {
+		t.Error("the example ships a host on the notification allow-list; it must be blank")
 	}
 }
 

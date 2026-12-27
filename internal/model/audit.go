@@ -49,6 +49,15 @@ const (
 	AuditConfigToggle     = "config.toggle"
 	AuditConfigViewRaw    = "config.view_raw"
 	AuditConfigHostKeyNew = "config.host_key_forget"
+
+	// Notification channels and routes. All five are recorded because every one of
+	// them changes who finds out that the estate is broken -- which is the same power
+	// as suppression, exercised from the other end.
+	AuditNotifyChannelSave   = "notify.channel.save"
+	AuditNotifyChannelDelete = "notify.channel.delete"
+	AuditNotifyRouteSave     = "notify.route.save"
+	AuditNotifyRouteDelete   = "notify.route.delete"
+	AuditNotifyTest          = "notify.test"
 )
 
 // Audit categories group actions the way an operator asks for them.
@@ -63,6 +72,7 @@ const (
 	AuditCatAccounts    = "accounts"
 	AuditCatEvents      = "events"
 	AuditCatConfig      = "configuration"
+	AuditCatNotify      = "notifications"
 )
 
 // AuditActionInfo describes one action for readers: a label a human can act on, the
@@ -111,6 +121,21 @@ var auditActions = map[string]AuditActionInfo{
 	// what somebody interposing themselves would need done. Marked as security, and
 	// as silencing, because it clears a refusal the product was making on purpose.
 	AuditConfigHostKeyNew: {AuditConfigHostKeyNew, "Cleared a device's recorded SSH host key", AuditCatConfig, true, true},
+
+	// Security, because saving a channel stores a credential that can post as this
+	// product, and because the endpoint is an address this server will then connect
+	// to. Silences, because the same call disables a channel -- and a disabled channel
+	// is a fault nobody hears about, which is suppression without the word on it.
+	AuditNotifyChannelSave:   {AuditNotifyChannelSave, "Created or changed a notification channel", AuditCatNotify, true, true},
+	AuditNotifyChannelDelete: {AuditNotifyChannelDelete, "Deleted a notification channel", AuditCatNotify, true, true},
+	// A route decides which faults reach which people. Disabling or narrowing one is
+	// the quietest way in the product to stop somebody being told, so it is marked as
+	// silencing even though most edits widen rather than narrow.
+	AuditNotifyRouteSave:   {AuditNotifyRouteSave, "Created or changed a notification route", AuditCatNotify, false, true},
+	AuditNotifyRouteDelete: {AuditNotifyRouteDelete, "Deleted a notification route", AuditCatNotify, false, true},
+	// Not silencing and not security, but recorded: a test sends a message to a real
+	// room, and somebody will eventually ask who did that during an incident.
+	AuditNotifyTest: {AuditNotifyTest, "Sent a test notification", AuditCatNotify, false, false},
 
 	AuditMaintCreate: {AuditMaintCreate, "Opened a maintenance window", AuditCatSuppression, false, true},
 	AuditMaintUpdate: {AuditMaintUpdate, "Changed a maintenance window", AuditCatSuppression, false, true},

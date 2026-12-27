@@ -1300,6 +1300,60 @@ input.cfg-pattern { flex: 1; width: auto; min-width: 220px; }
 .diff-add .diff-op { color: var(--good-ink); }
 .diff-del .diff-op { color: var(--critical-ink); }
 
+/* ---------------------------------------------------------------------------
+   Notification channels
+
+   Four classes, and three of them are about the same problem: this page is a list of
+   long machine-generated strings -- URLs, error messages, endpoint responses -- in
+   table cells, and a long string in a table cell either stretches the table off the
+   screen or squashes every other column to nothing. So each of them is given a width to
+   live within and told what to do when it does not fit.
+
+   The fourth, .notify-rowerror, is a continuation row under a failing channel. It is
+   indented and tinted rather than being a column, because the error is prose of
+   unpredictable length and a column wide enough for the worst one is a column that
+   wastes a third of the table on every healthy row.
+   --------------------------------------------------------------------------- */
+
+/* A destination, which for a webhook is a full URL. Truncated with the whole value in
+   a title, rather than wrapped: an operator scanning a list of channels is checking
+   which host each one points at, and the host is at the front. */
+.notify-endpoint {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* An error or a response body from the far end. Wrapped rather than truncated, because
+   unlike a URL the useful part of a 400 is usually at the end -- it names the field
+   that was wrong. */
+.notify-detail {
+  max-width: 420px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.notify-delivers {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.notify-rowerror {
+  padding-left: 18px;
+  background: color-mix(in srgb, var(--critical) 6%, var(--surface-1));
+  border-left: 3px solid var(--critical);
+  font-size: 12px;
+}
+
+@media (forced-colors: active) {
+  /* The tint goes, so the border has to carry the distinction on its own. */
+  .notify-rowerror { border-left: 3px solid CanvasText; background: Canvas; }
+}
+
 @media (forced-colors: active) {
   /* The tints disappear here, which is exactly why the gutter mark is the real
      encoding and not an ornament. */

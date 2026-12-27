@@ -744,6 +744,63 @@ The topology map endpoint went further and stopped loading the estate's interfac
 all: it needs a name and a status for the two ports on each drawn edge, so it collects
 those interface ids from the links and keeps nothing else.
 
+## Telling somebody, and declining to
+
+`internal/notify` is the one subsystem whose quality is measured by what it does *not*
+send. The engine ahead of it spends four mechanisms — dependency suppression,
+maintenance windows, hold-downs and collector-scope correlation — deciding that most
+conditions are not worth waking anyone for, and a channel that relays every transition
+hands all of that back. If the notifications are noisy, the routes are wrong, not the
+thresholds.
+
+Three structural decisions follow from that.
+
+**Delivery is a transactional outbox, not an inline send.** Rule evaluation writes a row
+saying a notification is owed; a separate dispatcher delivers it and records every
+attempt. An inline POST would mean a slow endpoint stalls evaluation for the whole
+estate, a crash between "alert stored" and "webhook sent" loses the page with no record
+of it, and nothing is retried or auditable. The payload is **rendered and frozen at
+enqueue**, because an alert is a moving object: a digest assembled at send time can
+report a state that never existed at any single moment.
+
+**What is withheld gets no row at all.** A suppressed or still-pending alert is not
+enqueued and filtered later — it is never enqueued. A row that exists is a row some
+future code path can decide to send, and the history of monitoring products is largely
+the history of such code paths. The grouping window is expressed as the row's
+`next_attempt_at` rather than as a separate mechanism, so the retry path and the
+grouping path are the same code and a row cannot be stuck in a group that never flushes.
+
+**A channel's target is credential material, and where it points is a security
+decision.** A Slack webhook URL is the password; so is a PagerDuty routing key. They are
+sealed with the same envelope encryption as device credentials, and the API serves an
+endpoint without its secret part plus a keyed six-hex fingerprint, so a rotation is
+visible without the value ever reaching a screen. And because this product sits in a
+management VLAN that reaches every device's control plane, an operator-supplied URL is a
+request-forgery primitive aimed at the most privileged position in the estate:
+`internal/notify/guard.go` refuses loopback, link-local, metadata, multicast and
+broadcast addresses with no setting that permits them, refuses RFC 1918, CGNAT and
+`fc00::/7` unless the operator turns them on, and decodes the IPv6 transition formats
+(`64:ff9b::/96`, `2002::/16`, `2001::/32`) that embed a forbidden v4 address inside an
+apparently global one. Enforcement is in the dialer's `Control` hook, which is the only
+point immune to DNS rebinding — a hostname that resolves publicly when the channel is
+saved and to `169.254.169.254` when it is used is refused at the socket.
+
+The senders are deliberately uneven, because the far ends are. Slack and webhook take a
+batch and send a digest; **PagerDuty never digests**, because ten faults are ten
+incidents to a vendor whose job is tracking which are still open, and its dedup key is
+keyed on the alert's id rather than its fingerprint — an alert that resolves and
+re-breaches is a new alert here, and PagerDuty opens a new incident for a trigger whose
+key it has already resolved, so keying on the fingerprint would make the second fault
+re-open the conversation about the first. Email has no opportunistic TLS mode: STARTTLS
+*fails* if the server will not upgrade rather than sending the password in the clear.
+There is no Microsoft Teams sender, which is a judgement rather than an omission —
+Microsoft retired Office 365 connectors inside Teams, so a dedicated sender would have
+shipped already dead; the generic webhook is the Teams path, through a Power Automate
+workflow, and the documentation says so.
+
+On-call rotations, escalation policies and quiet hours are not here and are not planned.
+That is a paging product. The honest thing is to integrate with the ones that exist.
+
 ## Path trace without probes
 
 `internal/pathtrace` walks the routing tables already collected, so it answers for
@@ -753,15 +810,17 @@ answer from a stale table is worse than an honest one, so staleness is on screen
 
 ## What is deliberately not here
 
-gNMI streaming, intent verification, configuration push and restore, reporting and
-notification channels. Those are the rest of Phase 2 and beyond.
+gNMI streaming, intent verification, configuration push and restore, and reporting.
+Those are the rest of Phase 2 and beyond.
 
-Four things that were on that list have since been built and have moved into the
+Five things that were on that list have since been built and have moved into the
 sections above: syslog and SNMP trap ingestion, an event rule that can raise, group and
-clear an alert, and configuration backup with diff and search. Notification channels are
-the next increment and are deliberately separate from all of them: deciding that
+clear an alert, configuration backup with diff and search, and notification channels.
+The last of those stayed separate from the alerting engine on purpose — deciding that
 something matters and deciding where to send it are different decisions, and a product
-that conflates them ends up with a notifier that cannot be reasoned about.
+that conflates them ends up with a notifier that cannot be reasoned about. The seam is
+visible in the code: `internal/alerting` declares a one-method `Notifier` interface and
+never imports `internal/notify`.
 
 Configuration *push* is on the not-here list on purpose rather than for want of time.
 Reading a device and writing one are not two directions of the same feature: a read that

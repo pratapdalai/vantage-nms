@@ -134,10 +134,15 @@ func (s *Store) OpenIncidentByTitle(ctx context.Context, tenantID int64, title s
 // OpenIncident creates an incident, or updates the counts and evidence on the open one
 // with the same title. starts_at is left alone on update so the incident keeps the time
 // the condition began rather than the time it was last confirmed.
-func (s *Store) OpenIncident(ctx context.Context, inc model.Incident) (model.Incident, error) {
+// It reports whether the incident was newly opened, the same way
+// ResolveIncidentByTitle reports whether anything was closed, and for the same reason:
+// the caller has to be able to act exactly once on a transition. Without it, a caller
+// that notifies on an open would notify on every cycle the condition persists, because
+// a refresh and an open are indistinguishable in the returned row.
+func (s *Store) OpenIncident(ctx context.Context, inc model.Incident) (model.Incident, bool, error) {
 	enr, err := json.Marshal(inc.Enrichment)
 	if err != nil {
-		return inc, fmt.Errorf("encode incident evidence: %w", err)
+		return inc, false, fmt.Errorf("encode incident evidence: %w", err)
 	}
 	if inc.Enrichment == nil {
 		enr = []byte(`{}`)
@@ -145,7 +150,7 @@ func (s *Store) OpenIncident(ctx context.Context, inc model.Incident) (model.Inc
 
 	existing, found, err := s.OpenIncidentByTitle(ctx, inc.TenantID, inc.Title)
 	if err != nil {
-		return inc, err
+		return inc, false, err
 	}
 	if found {
 		// The evidence is refreshed every cycle on purpose: an operator reading this
@@ -157,13 +162,13 @@ func (s *Store) OpenIncident(ctx context.Context, inc model.Incident) (model.Inc
 			WHERE id = $1`,
 			existing.ID, string(inc.Severity), inc.AlertCount, inc.SuppressedCount, enr)
 		if err != nil {
-			return inc, err
+			return inc, false, err
 		}
 		existing.Severity = inc.Severity
 		existing.AlertCount = inc.AlertCount
 		existing.SuppressedCount = inc.SuppressedCount
 		existing.Enrichment = inc.Enrichment
-		return existing, nil
+		return existing, false, nil
 	}
 
 	err = s.pool.QueryRow(ctx, `
@@ -175,10 +180,10 @@ func (s *Store) OpenIncident(ctx context.Context, inc model.Incident) (model.Inc
 		inc.TenantID, inc.Title, string(inc.Severity), inc.RootCauseDeviceID,
 		inc.AlertCount, inc.SuppressedCount, enr).Scan(&inc.ID, &inc.StartsAt)
 	if err != nil {
-		return inc, err
+		return inc, false, err
 	}
 	inc.State = model.AlertFiring
-	return inc, nil
+	return inc, true, nil
 }
 
 // ResolveIncidentByTitle closes the open incident with this title, if any. It reports

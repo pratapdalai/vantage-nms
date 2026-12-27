@@ -12,19 +12,20 @@ never `down`, because what was lost was the view and not the device.
 ## Status
 
 **Phase 1 vertical slice — complete and building. Phase 2 in progress: syslog and SNMP
-trap ingestion is built and verified, an event can now raise an alert, and device
-configurations are backed up, diffed and searched.**
+trap ingestion is built and verified, an event can now raise an alert, device
+configurations are backed up, diffed and searched, and an alert worth sending reaches a
+webhook, Slack, a mailbox or a paging vendor.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~28,250 lines across 76 files |
-| Schema | PostgreSQL, 13 migrations |
+| Backend | Go, ~34,000 lines across 93 files |
+| Schema | PostgreSQL, 14 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 17 pages |
-| Tests | 30 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 769 checks across nine harnesses — 169 configuration backup, 116 event rules, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 68 audit trail, 57 against live SNMP agents, 41 API |
+| Frontend | React + TypeScript, 18 pages |
+| Tests | 33 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 931 checks across ten harnesses — 169 configuration backup, 159 notification delivery, 116 event rules, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 71 audit trail, 57 against live SNMP agents, 41 API |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -49,8 +50,8 @@ Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
 
 ## Verification
 
-Nine harnesses, all against a real database — none of them mocks anything, and two of
-them do not mock the devices either:
+Ten harnesses, all against a real database — none of them mocks anything, and three of
+them do not mock what is on the other end of the wire either:
 
 ```bash
 export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmode=disable"
@@ -58,12 +59,13 @@ export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmo
 scripts/verify-e2e.sh          # 41 checks: schema, auth, every endpoint, the UI bundle
 PSQL=psql scripts/verify-suppression.sh   # 72 checks: the suppression claims themselves
 PSQL=psql scripts/verify-devices.sh       # 57 checks: the pipeline against live SNMP agents
-PSQL=psql scripts/verify-audit.sh         # 68 checks: the trail, and who may read it
+PSQL=psql scripts/verify-audit.sh         # 71 checks: the trail, and who may read it
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
 PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
 PSQL=psql scripts/verify-event-rules.sh   # 116 checks: firing, grouping and clearing on events
 PSQL=psql scripts/verify-config.sh        # 169 checks: configuration backup, diff, and what must not leak
+PSQL=psql scripts/verify-notify.sh        # 159 checks: what is delivered, and what is withheld
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -280,8 +282,39 @@ product promises it never ships. The read shape and the write shape are now one 
 in seconds, and a Go test fails if a field is ever writable without being readable back
 under the same name.
 
-That harness is where most of the real bugs were found, because they were the kind that
-only appear end to end and over time: role inference that rooted the dependency tree on
+`verify-notify.sh` is the only harness that cannot assert from inside the product.
+"The alert was delivered" is a claim about something that left the process, so the
+harness starts three sinks from `internal/notifysim` — two HTTP receivers and a real
+SMTP server — and reads the requests that arrive. Asserting from the product's own
+delivery log would pass with a sender that formats PagerDuty's envelope wrongly, retries
+a permanent 400 for ever, or sends a resolve whose dedup key does not match the trigger
+it is meant to close; all three are visible only from the receiving end.
+
+Most of it proves a negative, because the subsystem's main job is declining to send. The
+alerting engine spends four mechanisms deciding that most conditions are not worth waking
+anybody for, and a channel that relays every transition hands all of it back — so the
+harness fires an alert below a route's floor, one inside a maintenance window and one
+outside a route's scope, and for each requires that **no outbox row was written at all**,
+rather than that nothing was sent: a row that exists is a row some future code path can
+decide to deliver. It then fires five faults inside one grouping window and requires
+fewer messages than alerts, with the number carried printed in the body, because
+otherwise the grouping is a claim rather than a measurement.
+
+Writing it found four defects. The email sender's own validation checked its SMTP host by
+writing `smtp://host:port` and handing it to the URL guard, which refuses any scheme that
+is not HTTP — so no email channel could ever be saved, and no unit test noticed, because
+every email test called `Send` against a sink directly and never went through the form's
+gate. Closing an alert by hand sent no resolve, which for a paging vendor means the
+incident stays open for ever: nothing else will ever close an alert whose rule clears
+manually. Messages carried no `Message-ID`, which a good number of relays penalise and
+which is the header a mail client threads a resolve under the fire it closes. And a
+`CHECK` constraint requiring every outbox row to name its subject was re-evaluated by
+PostgreSQL during the `ON DELETE SET NULL` that preserves delivery history past a pruned
+alert, so deleting an alert failed on a constraint violation — the guarantee is wanted at
+insert, and is now a trigger that fires there.
+
+The devices harness is where most of the real bugs were found, because they were the kind
+that only appear end to end and over time: role inference that rooted the dependency tree on
 an access switch and left the core a leaf, OSPF routes reported as BGP from the wrong
 MIB enumeration, a GETBULK fallback that never fired because a refusal reads as an
 empty success, and interface addresses erased by the next poll after discovery stored
@@ -325,6 +358,8 @@ internal/alerting/     the state machine, event rules and dependency suppression
 internal/pathtrace/    forwarding path from collected routing state
 internal/devconf/      configuration capture over SSH, redaction, normalisation, diff
 internal/sshsim/       simulated device CLIs on real SSH sockets, for the harness
+internal/notify/       channels, the delivery outbox, the SSRF guard, the senders
+internal/notifysim/    HTTP and SMTP sinks on real sockets, for the harness
 internal/syslogd/      syslog listeners and the RFC 3164/5424/Cisco parser
 internal/trapd/        SNMP trap and inform receiver, v1 to v2c translation
 internal/ingest/       sender resolution, per-source flood control, batched writes
@@ -337,12 +372,13 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Notification channels, so an alert that is worth sending has somewhere to go other
-   than the incident list.
-2. Reporting: availability and capacity over a period, exportable.
-3. Configuration push and restore. The product now holds every version and can show you
+1. Reporting: availability and capacity over a period, exportable.
+2. Configuration push and restore. The product now holds every version and can show you
    exactly what changed; writing one back is a separate and much more dangerous act, and
    it is deliberately out of the backup slice.
+3. On-call rotations and escalation policies are deliberately not on this list. That is
+   a paging product, and the honest thing is to integrate with the ones that exist —
+   which is what the PagerDuty channel does.
 4. Re-quote competitor pricing before committing to the pricing wedge.
 
 Done since the first draft of this list: SNMP collection, driver identification and
@@ -351,8 +387,10 @@ neighbour discovery are now proven against live agents rather than by unit test 
 against live sockets (`verify-events.sh`, 84 checks); an event can now raise, group and
 clear an alert (`verify-event-rules.sh`, 116 checks); device configurations are captured
 over SSH, redacted, diffed and searchable, with every unredacted read audited
-(`verify-config.sh`, 169 checks); and the module path is settled at
-`github.com/pratapdalai/vantage-nms`.
+(`verify-config.sh`, 169 checks); an alert worth sending now has somewhere to go —
+webhook, Slack, email and PagerDuty, through a transactional outbox that records every
+attempt and withholds everything the suppression engine withheld (`verify-notify.sh`,
+159 checks); and the module path is settled at `github.com/pratapdalai/vantage-nms`.
 
 ## Licence
 

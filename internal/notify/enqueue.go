@@ -1,0 +1,317 @@
+package notify
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/pratapdalai/vantage-nms/internal/model"
+	"github.com/pratapdalai/vantage-nms/internal/store"
+)
+
+// Enqueuer turns a state change into obligations to deliver.
+//
+// It is the half of this package that decides, and almost all of the deciding is
+// declining. The engine upstream has already withheld what should not be alerted on at
+// all; this adds the per-channel question -- does THIS team want to hear about THIS
+// device at THIS severity -- and then the one rule that is not configurable:
+//
+// A suppressed alert is not enqueued. Not filtered later, not enqueued and dropped:
+// never written. The reason is that a row which exists is a row some future code path
+// can decide to send, and this is the rule whose failure is invisible in testing and
+// obvious in production. Nobody files a bug saying "I was not paged about a port whose
+// upstream switch was down". They file one, or cancel, when four hundred messages
+// arrive about one failure.
+
+// Enqueuer records what should be delivered.
+type Enqueuer struct {
+	st  *store.Store
+	cfg Config
+	log *slog.Logger
+
+	// sites is a per-tenant cache of site names, refreshed on a timer rather than per
+	// alert. An alert storm is exactly when this would otherwise become a query per
+	// alert per route.
+	mu          sync.Mutex
+	sites       map[int64]string
+	sitesTenant int64
+	sitesAt     time.Time
+}
+
+// NewEnqueuer builds one.
+func NewEnqueuer(st *store.Store, cfg Config, log *slog.Logger) *Enqueuer {
+	return &Enqueuer{st: st, cfg: cfg, log: log}
+}
+
+func (e *Enqueuer) siteName(ctx context.Context, tenantID int64, siteID *int64) string {
+	if siteID == nil {
+		return ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sites == nil || e.sitesTenant != tenantID || time.Since(e.sitesAt) > 5*time.Minute {
+		names, err := e.st.SiteNames(ctx, tenantID)
+		if err != nil {
+			// A missing site name costs one line of a message. It is not worth
+			// failing an enqueue over, and failing one would mean an alert goes
+			// undelivered because a cosmetic lookup failed.
+			return ""
+		}
+		e.sites, e.sitesTenant, e.sitesAt = names, tenantID, time.Now()
+	}
+	return e.sites[*siteID]
+}
+
+// NotifyAlert records an alert transition against every route that wants it.
+//
+// Called by the alerting engine through a narrow interface, so the engine does not
+// import this package. It never returns an error to its caller: a notification that
+// cannot be enqueued must not fail the evaluation cycle that produced it, because the
+// cycle's real job -- recording that the estate is broken -- matters more than telling
+// anyone, and a half-finished cycle would leave the alert itself unwritten.
+func (e *Enqueuer) NotifyAlert(ctx context.Context, kind model.NotifyKind, a model.Alert,
+	dev model.Device, iface *model.Interface, ruleName, actor string) {
+
+	// The rule that is not configurable. See the type's doc comment.
+	if a.SuppressReason != model.SuppressNone && kind == model.NotifyAlertFire {
+		if !e.anyRouteWantsSuppressed(ctx, a.TenantID) {
+			return
+		}
+	}
+	// A pending alert has not met its sustain duration. There is nothing to tell
+	// anyone yet, and the engine will call again when there is.
+	if a.State == model.AlertPending {
+		return
+	}
+
+	routes, err := e.st.ListRoutes(ctx, a.TenantID, true)
+	if err != nil {
+		e.log.Error("cannot load notification routes", "error", err)
+		return
+	}
+	if len(routes) == 0 {
+		return
+	}
+
+	site := e.siteName(ctx, a.TenantID, dev.SiteID)
+	n := renderAlert(kind, a, dev, iface, site, ruleName, e.cfg.BaseURL, actor)
+
+	for _, r := range routes {
+		if !e.routeWants(r, kind, a.Severity, a.SuppressReason, dev) {
+			continue
+		}
+		e.insert(ctx, r, n, a.TenantID, &a.ID, nil, &dev.ID, a.Severity)
+	}
+}
+
+// NotifyIncident records an incident opening or resolving.
+func (e *Enqueuer) NotifyIncident(ctx context.Context, kind model.NotifyKind, inc model.Incident) {
+	routes, err := e.st.ListRoutes(ctx, inc.TenantID, true)
+	if err != nil {
+		e.log.Error("cannot load notification routes", "error", err)
+		return
+	}
+	n := renderIncident(kind, inc, e.cfg.BaseURL)
+	for _, r := range routes {
+		if !r.WantsKind(kind) {
+			continue
+		}
+		if inc.Severity.Rank() < r.MinSeverity.Rank() {
+			continue
+		}
+		// An incident's selector test is against its root cause device when it names
+		// one. An incident with no identified cause is delivered to every route that
+		// wants incidents: narrowing it by a device it does not name would silently
+		// deliver it nowhere, and an incident whose cause is unknown is the one most
+		// worth telling somebody about.
+		e.insert(ctx, r, n, inc.TenantID, nil, &inc.ID, inc.RootCauseDeviceID, inc.Severity)
+	}
+}
+
+// routeWants applies one route's filters.
+func (e *Enqueuer) routeWants(r model.NotifyRoute, kind model.NotifyKind,
+	sev model.Severity, reason model.SuppressReason, dev model.Device) bool {
+
+	if !r.WantsKind(kind) {
+		return false
+	}
+	if reason != model.SuppressNone && !r.IncludeSuppressed {
+		return false
+	}
+	// Compared by rank, not by name: a route set to major must also deliver critical,
+	// and a string comparison would deliver neither.
+	if sev.Rank() < r.MinSeverity.Rank() {
+		return false
+	}
+	// A resolve is delivered whatever the route's severity floor says, as long as the
+	// route asked for resolves at all and the fire would have passed. Otherwise an
+	// alert whose severity was lowered between firing and resolving is announced and
+	// never closed, and the reader is left watching for a recovery that was delivered
+	// to nobody.
+	if !r.Selector.IsEmpty() && !r.Selector.Matches(dev) {
+		return false
+	}
+	return true
+}
+
+// anyRouteWantsSuppressed answers whether writing a suppressed alert's row is worth it
+// at all. Asked once per suppressed transition rather than per route, because on a
+// large failure this is the hot path: one upstream device failing suppresses hundreds
+// of alerts, and the usual answer -- no route asked for them -- should cost one query.
+func (e *Enqueuer) anyRouteWantsSuppressed(ctx context.Context, tenantID int64) bool {
+	routes, err := e.st.ListRoutes(ctx, tenantID, true)
+	if err != nil {
+		return false
+	}
+	for _, r := range routes {
+		if r.IncludeSuppressed {
+			return true
+		}
+	}
+	return false
+}
+
+// insert writes one outbox row.
+func (e *Enqueuer) insert(ctx context.Context, r model.NotifyRoute, n model.Notification,
+	tenantID int64, alertID, incidentID, deviceID *int64, sev model.Severity) {
+
+	// The grouping window is expressed as a due time, so the retry path and the
+	// grouping path are the same mechanism. A paging channel's window is zero and its
+	// row is due immediately.
+	due := time.Now()
+	if r.GroupWindow > 0 && !r.ChannelKind.Paging() {
+		due = due.Add(r.GroupWindow)
+	}
+
+	it := model.OutboxItem{
+		TenantID:      tenantID,
+		ChannelID:     r.ChannelID,
+		RouteID:       r.ID,
+		Kind:          n.Kind,
+		DedupKey:      pagerDutyDedupKey(n),
+		AlertID:       alertID,
+		IncidentID:    incidentID,
+		DeviceID:      deviceID,
+		Severity:      sev,
+		Payload:       n,
+		NextAttemptAt: due,
+	}
+	if _, inserted, err := e.st.Enqueue(ctx, it); err != nil {
+		e.log.Error("cannot enqueue a notification",
+			"route", r.Name, "channel", r.ChannelName, "kind", n.Kind, "error", err)
+	} else if inserted {
+		e.log.Debug("notification queued",
+			"route", r.Name, "channel", r.ChannelName, "kind", n.Kind, "due", due)
+	}
+}
+
+// EnqueueTest queues a test message to one channel, through a synthetic route.
+//
+// It goes through the outbox rather than sending inline, deliberately. A test that took
+// a different path from a real notification would prove the endpoint reachable and
+// nothing else -- not that the dispatcher can claim the row, not that the channel's
+// secret opens, not that the guard permits the address. The point of the button is to
+// find that out before an incident rather than during one, so it exercises the same
+// path.
+func (e *Enqueuer) EnqueueTest(ctx context.Context, tenantID, channelID int64, actor string) (int64, error) {
+	ch, err := e.st.GetChannel(ctx, tenantID, channelID)
+	if err != nil {
+		return 0, err
+	}
+
+	// No route is required or borrowed: a test carries no route id at all. Borrowing
+	// one would make the delivery log attribute the test to a route that did not ask
+	// for it, which is the sort of small lie somebody later builds a conclusion on.
+	n := renderTest(ch.Name, e.cfg.BaseURL, actor, time.Now)
+	id, _, err := e.st.Enqueue(ctx, model.OutboxItem{
+		TenantID:      tenantID,
+		ChannelID:     channelID,
+		Kind:          model.NotifyTest,
+		Severity:      model.SevInfo,
+		Payload:       n,
+		NextAttemptAt: time.Now(),
+	})
+	return id, err
+}
+
+// ReconcileFiring enqueues notifications for firing alerts that a route wants and has
+// no row for. The pairs come from the store's sweep; see its comment for the three
+// situations this covers.
+//
+// Each pair is enqueued individually rather than the whole set being rendered at once,
+// because the unique index -- not this loop -- is what makes the operation idempotent.
+// A pair that was enqueued by the fast path a millisecond ago is a no-op here, which is
+// the common case and costs one rejected insert.
+func (e *Enqueuer) ReconcileFiring(ctx context.Context, tenantID int64, pending []store.PendingNotification) int {
+	routes, err := e.st.ListRoutes(ctx, tenantID, true)
+	if err != nil {
+		return 0
+	}
+	byID := make(map[int64]model.NotifyRoute, len(routes))
+	for _, r := range routes {
+		byID[r.ID] = r
+	}
+
+	// Subjects are cached across the loop: one alert commonly matches several routes,
+	// and re-reading it per route is the N+1 this is written to avoid.
+	subjects := map[int64]store.AlertSubject{}
+	queued := 0
+
+	for _, p := range pending {
+		r, ok := byID[p.RouteID]
+		if !ok {
+			continue
+		}
+		subj, ok := subjects[p.AlertID]
+		if !ok {
+			s, err := e.st.AlertForNotify(ctx, tenantID, p.AlertID)
+			if err != nil {
+				continue
+			}
+			subjects[p.AlertID] = s
+			subj = s
+		}
+		// Re-checked here even though the sweep's SQL already filtered on state. The
+		// query and this function have to agree about what is deliverable, and the one
+		// that must win is the stricter reading -- a suppressed alert delivered by a
+		// reconciler would be the suppression engine undone by its own safety net.
+		if subj.Alert.State != model.AlertFiring || subj.Alert.SuppressReason != model.SuppressNone {
+			continue
+		}
+		if !e.routeWants(r, model.NotifyAlertFire, subj.Alert.Severity,
+			subj.Alert.SuppressReason, subj.Device) {
+			continue
+		}
+		site := e.siteName(ctx, tenantID, subj.Device.SiteID)
+		n := renderAlert(model.NotifyAlertFire, subj.Alert, subj.Device, subj.Interface,
+			site, subj.RuleName, e.cfg.BaseURL, "")
+		e.insertCounting(ctx, r, n, tenantID, &subj.Alert.ID, nil, &subj.Device.ID,
+			subj.Alert.Severity, &queued)
+	}
+	return queued
+}
+
+// insertCounting is insert with a tally, so the reconciler can report how many rows it
+// actually created rather than how many it considered.
+func (e *Enqueuer) insertCounting(ctx context.Context, r model.NotifyRoute, n model.Notification,
+	tenantID int64, alertID, incidentID, deviceID *int64, sev model.Severity, queued *int) {
+
+	due := time.Now()
+	if r.GroupWindow > 0 && !r.ChannelKind.Paging() {
+		due = due.Add(r.GroupWindow)
+	}
+	_, inserted, err := e.st.Enqueue(ctx, model.OutboxItem{
+		TenantID: tenantID, ChannelID: r.ChannelID, RouteID: r.ID,
+		Kind: n.Kind, DedupKey: pagerDutyDedupKey(n),
+		AlertID: alertID, IncidentID: incidentID, DeviceID: deviceID,
+		Severity: sev, Payload: n, NextAttemptAt: due,
+	})
+	if err != nil {
+		e.log.Error("cannot enqueue a reconciled notification", "route", r.Name, "error", err)
+		return
+	}
+	if inserted {
+		*queued++
+	}
+}

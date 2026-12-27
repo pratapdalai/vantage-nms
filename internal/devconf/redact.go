@@ -11,9 +11,6 @@
 package devconf
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"regexp"
 	"strings"
 
@@ -196,14 +193,12 @@ func NewRedactor(key []byte, extra []drivers.RedactSpec) *Redactor {
 	return &Redactor{key: key, rules: rs}
 }
 
-// fingerprint is a keyed MAC of the secret, truncated. Keyed so that the strings a
-// real estate actually uses -- "public", "private", "cisco" -- cannot be recognised
-// by anyone who reads a redacted copy, which an unkeyed hash would allow with a
-// three-line script.
+// fingerprint is a keyed MAC of the secret, truncated. The implementation moved to
+// model.SecretFingerprint when notification channels needed the identical answer for a
+// sealed webhook URL; it is still called from here so this file reads as it did when it
+// owned it, and so that a secret cannot fingerprint two ways in two screens.
 func (r *Redactor) fingerprint(secret string) string {
-	mac := hmac.New(sha256.New, r.key)
-	mac.Write([]byte(secret))
-	return hex.EncodeToString(mac.Sum(nil))[:6]
+	return model.SecretFingerprint(r.key, secret)
 }
 
 // token renders the replacement for one secret.

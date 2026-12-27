@@ -75,6 +75,11 @@ retention:
   # anything changed or not, and an old attempt answers no question once the device's
   # standing position has moved on.
   backup_run_days: 30
+  # Delivery attempts. Kept long enough to answer "was the webhook down the night
+  # nobody heard about the outage", which is asked days later, not months. A PENDING
+  # notification is never pruned whatever this says: an obligation that has not been
+  # discharged is not history.
+  notify_days: 30
 
 # --- Configuration backup -----------------------------------------------------
 #
@@ -117,6 +122,58 @@ backup:
     # that a great deal of deployed equipment still only speaks. Weakens the
     # collector's own connections, so it is the operator's decision and it is logged.
     legacy_algorithms: false
+
+# --- Notification channels ----------------------------------------------------
+#
+# OFF by default, because the day this is switched on is the day the product starts
+# talking to the outside. With delivery off the obligations are still recorded, so
+# turning it on later delivers what was owed rather than starting from silence.
+#
+# The thing to get right here is not the sending. The alerting engine spends four
+# mechanisms deciding that most conditions are not worth waking anybody for, and a
+# channel that relays every transition hands all of that back. Suppressed and pending
+# alerts never reach the queue at all, resolves are opt-in per route, and a burst
+# leaves as one message. If this subsystem is noisy, the routes are wrong, not the
+# thresholds.
+
+notify:
+  enabled: false
+  tick: 15s                 # how often the dispatcher looks for work; the floor is 1s
+  workers: 4                # channels delivered to concurrently
+  # Attempts before a notification is abandoned, with the backoff doubling from
+  # base_backoff to max_backoff. A 4xx other than 429 is never retried at all: the
+  # request is wrong and will be wrong next time, and retrying is how a product ends
+  # up hammering somebody's endpoint for a week over a typo.
+  max_attempts: 5
+  base_backoff: 30s
+  max_backoff: 15m
+  http_timeout: 15s
+  smtp_timeout: 30s
+  # The address notifications link back to. Set it to what an operator types into a
+  # browser, not to the collector's own listen address — a deep link into a host only
+  # the collector can reach is worse than no link, because it looks like one.
+  base_url: "https://vantage.example.net"
+  # How far back the reconciling sweep looks for alerts that are firing and have never
+  # been notified. The common case it covers is not a crash: it is somebody enabling a
+  # channel during an incident, which is exactly when somebody enables one.
+  reconcile_window: 2h
+  stale_claim_after: 5m     # a batch claimed by a worker that died is released after this
+  #
+  # The guard on where a channel may point. This product sits in a management VLAN
+  # that reaches every device's control plane, so an operator-supplied URL is a
+  # request-forgery primitive aimed at the most privileged position in the estate.
+  # Loopback, link-local (including 169.254.169.254), multicast and broadcast are
+  # refused with no setting that permits them. These two cover the rest:
+  #
+  # Private ranges — RFC1918, CGNAT and fc00::/7. Turn this on for an on-premises
+  # Mattermost or a company SMTP relay, which is a legitimate and common case.
+  allow_private_targets: false
+  # Specific hosts, allowed whatever tier they fall in. Narrower than the switch above
+  # and the right answer when one internal endpoint is needed. Redirects are refused
+  # outright for a host named here, because following one would let that host choose
+  # where the lifted guard points next.
+  allow_hosts: []
+  #   - mattermost.internal
 
 # --- Push ingestion -----------------------------------------------------------
 #

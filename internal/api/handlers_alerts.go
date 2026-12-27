@@ -53,6 +53,18 @@ func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 		TenantID: tenantOf(r), Actor: actorOf(r), Action: model.AuditAlertAck,
 		ObjectKind: "alert", ObjectID: strconv.FormatInt(id, 10), SourceIP: clientIP(r),
 	})
+
+	// Tell the channels that asked for acknowledgements. This matters most for a paging
+	// vendor, which can stop escalating once it has one -- without it, a person who has
+	// acknowledged in this product keeps being paged by PagerDuty, and the two systems
+	// disagree about whether anyone is on it. Routes default to not wanting these for a
+	// chat room, where the person acknowledging is usually the person reading.
+	if s.d.Notify != nil {
+		if subj, err := s.d.Store.AlertForNotify(r.Context(), tenantOf(r), id); err == nil {
+			s.d.Notify.Enqueuer().NotifyAlert(r.Context(), model.NotifyAlertAck,
+				subj.Alert, subj.Device, subj.Interface, subj.RuleName, actorOf(r))
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "acknowledged"})
 }
 
@@ -72,6 +84,14 @@ func (s *Server) handleCloseAlert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid alert id")
 		return
 	}
+
+	// Read the alert before closing it, because whether its recovery is worth telling
+	// anyone depends on whether its onset was told to anyone -- and that is a fact about
+	// the state it is in now, which the close is about to overwrite.
+	subj, subjErr := s.d.Store.AlertForNotify(r.Context(), tenantOf(r), id)
+	announced := subjErr == nil &&
+		(subj.Alert.State == model.AlertFiring || subj.Alert.State == model.AlertAcknowledged)
+
 	if err := s.d.Store.CloseAlert(r.Context(), tenantOf(r), id, actorOf(r)); err != nil {
 		writeStoreError(w, err)
 		return
@@ -81,6 +101,20 @@ func (s *Server) handleCloseAlert(w http.ResponseWriter, r *http.Request) {
 		ObjectKind: "alert", ObjectID: strconv.FormatInt(id, 10),
 		SourceIP: clientIP(r),
 	})
+
+	// A manual close is a resolution, and the channels that were told about the onset
+	// are owed it. Leaving it out is not a missing nicety: a paging vendor keyed on the
+	// alert would hold its incident open for ever, because nothing else will ever close
+	// an alert whose rule clears manually -- somebody pressing this button is the only
+	// event there is going to be.
+	if announced && s.d.Notify != nil {
+		resolved := subj.Alert
+		resolved.State = model.AlertResolved
+		now := time.Now().UTC()
+		resolved.ResolvedAt = &now
+		s.d.Notify.Enqueuer().NotifyAlert(r.Context(), model.NotifyAlertResolve,
+			resolved, subj.Device, subj.Interface, subj.RuleName, actorOf(r))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"closed": id})
 }
 

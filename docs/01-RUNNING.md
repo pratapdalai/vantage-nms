@@ -273,6 +273,70 @@ what the change list attributes the version to. Where no message arrives the cha
 recorded with **nobody named** rather than with the product's own name, because a trail
 that invents an author is worse than one that admits a gap.
 
+## 8. Telling somebody
+
+Notification delivery is **off by default**. With it off the obligations are still
+recorded, so turning it on later delivers what was owed rather than starting from
+silence.
+
+```
+VANTAGE_NOTIFY_ENABLED=1
+VANTAGE_NOTIFY_BASE_URL=https://vantage.example.net   # what the links in a message point at
+VANTAGE_NOTIFY_TICK=15s
+VANTAGE_NOTIFY_MAX_ATTEMPTS=5
+```
+
+Set `base_url` to what an operator types into a browser, not to the collector's own
+listen address. A deep link into a host only the collector can reach is worse than no
+link, because it looks like one.
+
+A **channel** is where messages go — a webhook, a Slack incoming webhook, a mailbox or a
+PagerDuty integration — and only an administrator can create one, because a channel is a
+way out of the network and whoever can add one can choose where the product talks. A
+**route** decides which faults reach which channel, and an operator can write those:
+choosing which alerts are worth sending is the same judgement as writing an alert rule.
+Both are on Notifications in the UI.
+
+Four things are worth understanding before the first channel:
+
+- **The target is treated as a credential.** A Slack webhook URL *is* the password; so
+  is a PagerDuty routing key and an SMTP password. They are sealed with the same
+  envelope encryption as device credentials and never come back out of the API. What
+  the page shows instead is the endpoint without its secret part and a short keyed
+  fingerprint, so a rotation is visible as a rotation — a constant mask would render a
+  rotation and a no-op identically.
+- **Where a channel may point is restricted.** This product sits in a management VLAN
+  that reaches every device's control plane, so an operator-supplied URL is a
+  request-forgery primitive aimed at the most privileged position in the estate.
+  Loopback, link-local (including `169.254.169.254`) and multicast are refused with no
+  setting that permits them; RFC 1918, CGNAT and `fc00::/7` are refused unless
+  `notify.allow_private_targets` is on, which is the right answer for an on-premises
+  Mattermost or a company relay. `notify.allow_hosts` names single hosts instead, and
+  redirects are refused outright for a host on that list.
+- **A route can withhold as well as deliver.** It has a severity floor, an optional
+  scope (sites, roles, device ids), and switches for fires, resolves, acknowledgements
+  and incidents. Suppressed alerts are not delivered at all unless the route opts in —
+  which is legitimate while a team satisfies itself the suppression is right, and
+  catastrophic as a standing setting, because it restores exactly the volume the
+  suppression removed.
+- **A burst arrives as one message.** `group_window_sec` holds a route's notifications
+  briefly so that forty ports going down leave as one digest carrying forty, rather
+  than forty messages. Paging channels ignore the window on purpose: ten faults are ten
+  incidents to a vendor whose whole job is tracking which of them are still open.
+
+Use **Send test** on a channel before relying on it. It goes through the real delivery
+path — the real guard, the real sender, the real delivery log — rather than a code path
+that exists only for tests, and a channel that has never been tested says so on the page.
+Every attempt, including the failures, is on the Activity tab with its status, duration
+and how many notifications it carried, because "the webhook was down last night" is the
+first thing asked after an outage nobody heard about.
+
+One trap, and it belongs to PagerDuty rather than to this product: **rotating a routing
+key while incidents are open strands them open for ever.** An acknowledge or a resolve
+carrying a key other than the one that triggered the incident is dropped silently — no
+error, nothing closed, and nothing anywhere saying the two did not line up. Close what is
+open before rotating. The audit row for the change says so too.
+
 ## Scaling out
 
 The binary is stateless. Run more of it against the same database:
