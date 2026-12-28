@@ -948,6 +948,28 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 	return nil
 }
 
+// inMaintenanceNow re-asks the database whether this device is inside a window,
+// matching with the same Go selector the snapshot path uses rather than a second
+// implementation in SQL.
+//
+// A read that fails answers "no". The alternative -- treating a database error as
+// grounds for silence -- would have a product that cannot reach its own database stop
+// reporting faults, which is the one direction this decision must never fail in.
+func (e *Engine) inMaintenanceNow(ctx context.Context, ec *evalContext, dev model.Device) bool {
+	windows, err := e.st.ListActiveMaintenance(ctx, ec.tenantID)
+	if err != nil {
+		e.log.Warn("could not re-check maintenance windows; judging on this cycle's snapshot",
+			"device", dev.Hostname, "error", err)
+		return false
+	}
+	for _, w := range windows {
+		if matchesDevice(w.Selector, dev) {
+			return true
+		}
+	}
+	return false
+}
+
 // suppressionFor decides whether an alert should be withheld, and why.
 func (e *Engine) suppressionFor(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device, iface *model.Interface) (model.SuppressReason, *int64, *int64) {
 	// Maintenance first: an operator who declared a window has already said they do
@@ -958,6 +980,30 @@ func (e *Engine) suppressionFor(ctx context.Context, ec *evalContext, rule model
 		}
 	}
 	if dev.Status == model.StatusMaintenance {
+		return model.SuppressMaintenance, nil, nil
+	}
+	// And then again, against the database rather than this cycle's snapshot.
+	//
+	// The snapshot above is up to one cycle out of date, and for maintenance that is
+	// exactly the wrong thing to be. The sequence an engineer actually performs is:
+	// open a window, then start work. The first condition the work causes arises
+	// seconds later -- inside a cycle whose picture of the estate was taken before the
+	// window existed. The alert fires, somebody is paged, and the next cycle quietly
+	// reclassifies it as suppressed. The window was active the whole time; the engine
+	// just had not looked again. That is the precise failure a maintenance window
+	// exists to prevent, and "declare it a cycle in advance" is not a requirement a
+	// product may impose silently.
+	//
+	// Only maintenance is re-read. Dependency attribution and the collector-scope
+	// judgement are deliberately frozen for the cycle, because they are statements
+	// about the estate as a whole and letting them change halfway through would
+	// attribute half the alerts one way and half the other. A window is a per-device
+	// fact declared by a person: there is nothing for it to be consistent with, and a
+	// window that became active mid-cycle should apply to everything raised after it.
+	//
+	// The cost is one indexed query per breaching, unsuppressed device per cycle --
+	// the same cost model as FailedAncestor below, which is already paid on this path.
+	if e.inMaintenanceNow(ctx, ec, dev) {
 		return model.SuppressMaintenance, nil, nil
 	}
 

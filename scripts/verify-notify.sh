@@ -617,39 +617,106 @@ req PUT "/notify/routes/${ROUTE_ID}" "{\"channel_id\":${CH_WEBHOOK},\"name\":\"$
   \"min_severity\":\"warning\",\"group_window_sec\":0,\"max_per_message\":20}" >/dev/null
 
 # --- suppressed by a maintenance window ---
-sql "DELETE FROM alerts" >/dev/null
-sql "DELETE FROM events WHERE source_ip = '${DEV_IP}'" >/dev/null
-: > "$SINK_OUT"
+#
+# The window is opened BEFORE anything is cleared, which is the opposite of how this
+# section used to be arranged and the reason it used to fail about two runs in five.
+#
+# Clearing first left two races against the harness's own setup. An event already in the
+# ingest queue can be flushed into the table just after the DELETE that was meant to
+# remove it, and the alert it then raises is judged in whichever cycle catches it --
+# possibly before the window row exists at all. Neither is the behaviour under test:
+# the claim is "a condition arising inside a declared window must not page", so the
+# window has to be there before anything can arise. It is opened first, then the state
+# is cleared, then a full cycle is allowed to pass so that anything in flight is judged
+# with the window in place, and only then is the condition created.
+#
+# It is then done twice. That is not a proof of timing-independence -- the remaining
+# exposure is a window opened midway through a cycle, which the engine now closes by
+# re-reading active windows when it decides to announce something -- but two attempts
+# per run catch a regression about twice as often as one, for five seconds.
+MAINT_SENT=0
+MAINT_ROWS=0
+MAINT_SUPPRESSED=0
+MAINT_FIRED=0
+MAINT_OPENED=1
 
-MAINT_ID="$(sql "INSERT INTO maintenance_windows (tenant_id, name, selector, starts_at, ends_at, created_by)
-  SELECT tenant_id, '${MARK}-window', '{\"device_ids\":[${DEVICE_ID}]}'::jsonb,
-         now() - interval '5 minutes', now() + interval '1 hour', 'harness'
-    FROM devices WHERE id = ${DEVICE_ID} RETURNING id")"
-if [ -n "$MAINT_ID" ]; then
-  ok "opened a maintenance window over the device"
+for phase in 1 2; do
+  sql "DELETE FROM maintenance_windows WHERE name LIKE '${MARK}-window%'" >/dev/null
+  MAINT_ID="$(sql "INSERT INTO maintenance_windows (tenant_id, name, selector, starts_at, ends_at, created_by)
+    SELECT tenant_id, '${MARK}-window-${phase}', '{\"device_ids\":[${DEVICE_ID}]}'::jsonb,
+           now() - interval '5 minutes', now() + interval '1 hour', 'harness'
+      FROM devices WHERE id = ${DEVICE_ID} RETURNING id")"
+  [ -n "$MAINT_ID" ] || MAINT_OPENED=0
+
+  sql "DELETE FROM alerts" >/dev/null
+  sql "DELETE FROM events WHERE source_ip = '${DEV_IP}'" >/dev/null
+  # Let anything already in flight land and be judged -- with the window present, so
+  # whatever it produces is correctly suppressed rather than mistaken for this check's
+  # own result.
+  cycles 1
+  sql "DELETE FROM alerts" >/dev/null
+  : > "$SINK_OUT"
+
+  log_from "<189>$(bsd_now) ${MARK}-core 2003: %SYS-5-CONFIG_I: HARNESSFIRE configured from console"
+  cycles 2
+
+  # Counted per attempt, not summed over them. A total of two across two attempts is
+  # also what one attempt suppressing twice and the other suppressing nothing adds up
+  # to, and that second shape is precisely what a regression here looks like: the
+  # window seen on one pass and missed on the other. Each attempt must stand alone.
+  #
+  # The reason is checked too. "state = suppressed" is satisfied by dependency
+  # attribution and by the collector-scope judgement as readily as by a window, so
+  # without it this section could pass while reporting that the device was silenced
+  # for some entirely different cause.
+  n="$(sql "SELECT count(*) FROM alerts
+    WHERE device_id = ${DEVICE_ID} AND state = 'suppressed'
+      AND suppress_reason = 'maintenance_window'")"
+  [ "${n:-0}" -ge 1 ] && MAINT_SUPPRESSED=$(( MAINT_SUPPRESSED + 1 ))
+
+  # fired_at is stamped when an alert is announced and is never cleared afterwards, so
+  # a suppressed alert still carrying one was paged first and silenced second. That is
+  # the whole failure, recorded in the row itself -- which makes it detectable even on
+  # a run where the delivery happened too early for the sink file to still show it,
+  # and it names the sequence rather than only its symptom.
+  n="$(sql "SELECT count(*) FROM alerts
+    WHERE device_id = ${DEVICE_ID} AND state = 'suppressed' AND fired_at IS NOT NULL")"
+  MAINT_FIRED=$(( MAINT_FIRED + ${n:-0} ))
+
+  MAINT_SENT=$(( MAINT_SENT + $(sink_count "$SINK_OUT" '"kind":"alert') ))
+  n="$(sql "SELECT count(*) FROM notify_outbox o JOIN alerts a ON a.id = o.alert_id
+    WHERE a.state = 'suppressed'")"
+  MAINT_ROWS=$(( MAINT_ROWS + ${n:-0} ))
+done
+
+if [ "$MAINT_OPENED" = "1" ]; then
+  ok "opened a maintenance window over the device, twice"
 else
   bad "could not open a maintenance window"
 fi
 
-log_from "<189>$(bsd_now) ${MARK}-core 2003: %SYS-5-CONFIG_I: HARNESSFIRE configured from console"
-cycles 2
-
-SUPPRESSED="$(sql "SELECT count(*) FROM alerts WHERE state = 'suppressed'")"
-SUPP_SENT="$(sink_count "$SINK_OUT" '"kind":"alert')"
-if [ "${SUPPRESSED:-0}" -ge 1 ] && [ "$SUPP_SENT" = "0" ]; then
-  ok "a suppressed alert was recorded and NOT delivered"
-elif [ "${SUPPRESSED:-0}" -lt 1 ]; then
-  bad "nothing was suppressed, so suppression was not actually tested"
+if [ "$MAINT_SUPPRESSED" = "2" ] && [ "$MAINT_FIRED" = "0" ] && [ "$MAINT_SENT" = "0" ]; then
+  ok "on both attempts the alert was recorded as suppressed for maintenance and was never announced"
+elif [ "$MAINT_SUPPRESSED" != "2" ]; then
+  bad "only ${MAINT_SUPPRESSED} of 2 attempts recorded an alert suppressed for\
+      maintenance_window, so window suppression was not actually exercised and the\
+      outbox check below proves nothing"
+elif [ "$MAINT_FIRED" != "0" ]; then
+  bad "${MAINT_FIRED} suppressed alerts carry fired_at — they were announced and only then\
+      reclassified, so somebody was paged for a condition inside a declared window. The\
+      usual cause is the engine judging against a cycle snapshot taken before the window\
+      was opened."
 else
-  bad "a suppressed alert was delivered (${SUPP_SENT} messages) — the suppression engine is undone"
+  bad "a suppressed alert was delivered (${MAINT_SENT} messages) — a condition that arose\
+      inside a declared window paged somebody, even though the row itself never recorded\
+      a fired_at."
 fi
 
-SUPP_ROWS="$(sql "SELECT count(*) FROM notify_outbox o JOIN alerts a ON a.id = o.alert_id
-  WHERE a.state = 'suppressed'")"
-if [ "${SUPP_ROWS:-0}" = "0" ]; then
+if [ "$MAINT_ROWS" = "0" ]; then
   ok "no outbox row exists for any suppressed alert"
 else
-  bad "${SUPP_ROWS} outbox rows exist for suppressed alerts"
+  bad "${MAINT_ROWS} outbox rows exist for suppressed alerts — enqueued while the alert\
+      was firing and only reclassified afterwards, which is a page already sent"
 fi
 
 # ...unless a route explicitly asks, which is available and off by default.

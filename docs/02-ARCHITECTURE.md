@@ -247,6 +247,30 @@ So the design treats scope as the thing to get right, not the form:
   Suppression that leaves no trace of who authorised it is the version of this feature
   that gets blamed after an outage and cannot defend itself.
 
+One thing the window must be is **prompt**, and that cost a bug. The engine loads the
+estate once per cycle so that every device is judged against the same picture — which is
+right for dependency attribution and collector scope, where letting the verdict change
+halfway through would attribute half the alerts one way and half the other. Applied to
+maintenance it was wrong. The sequence an engineer actually performs is: open a window,
+then start work; the first condition the work causes arises seconds later, inside a cycle
+whose snapshot predates the window. The alert fired, somebody was paged, and the next
+cycle quietly reclassified it as suppressed. The window had been active throughout.
+
+So maintenance — and only maintenance — is re-read from the database at the moment the
+engine decides to announce something. The asymmetry is deliberate: a dependency verdict
+is a statement about the estate as a whole and has to be internally consistent, while a
+window is a per-device fact declared by a person. There is nothing for it to be
+consistent with, and a window that became active mid-cycle should apply to everything
+raised after it. The cost is one indexed query per breaching, unsuppressed device per
+cycle, which is the cost already paid on that path for the dependency lookup beside it.
+A read that fails answers "not in a window": a product that cannot reach its own database
+must not respond by going quiet.
+
+The bug surfaced as an intermittent harness failure — two runs in five, on a two-second
+cycle — which is exactly how long it takes to stop believing a check. `verify-notify.sh`
+now opens the window and fires the condition twice, half a cycle apart, so both sides of
+the boundary are covered on every run and the answer cannot depend on timing.
+
 `Selector.Matches` lives on the model rather than inside the alerting engine for one
 reason: the preview and the engine must give the same answer. Two implementations of
 "what does this match" would eventually disagree, and the shape of that bug is an
