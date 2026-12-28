@@ -337,6 +337,91 @@ carrying a key other than the one that triggered the incident is dropped silentl
 error, nothing closed, and nothing anywhere saying the two did not line up. Close what is
 open before rotating. The audit row for the change says so too.
 
+## 9. Reporting on a period
+
+Every other screen in the product recomputes from current state. A report does not: it
+is evidence. Once "99.93% in November" has been quoted in a service review or a contract
+argument, it has to read the same in six months — after the device has been renamed, its
+poll interval changed, a maintenance window added retrospectively, and `retention.raw_days`
+has dropped the samples it was computed from. So a run stores its window, its scope, its
+options, its figures, and the names of its subjects as they were.
+
+**Reports > New report.** Three kinds:
+
+- **Availability** — was it up, and if not, whose fault was it. One row per device.
+- **Capacity** — what is filling up, and when it runs out. One row per interface, or per
+  device for CPU and memory.
+- **Inventory** — what is actually out there, and what is monitoring it.
+
+Pick a period (`last_7d` through `last_quarter`), a scope, and press **Run now**. The
+window always ends at the most recent UTC midnight, so consecutive runs tile exactly and
+"last 30 days" means thirty complete days rather than twenty-nine and a bit of today. A
+run is asynchronous: the button answers immediately with a row to watch, and the figures
+appear under **Runs** when it finishes.
+
+Three things on the availability report are worth understanding before the first one is
+sent to anybody.
+
+**"Not measured" is its own column, and it is never counted as up.** The industry
+shortcut is to treat unsampled time as healthy, because an absence of evidence of failure
+reads as an absence of failure. That makes an estate whose monitoring has quietly broken
+report perfectly — which is the one failure mode a monitoring product must not have. Here,
+time nobody sampled is reported separately and kept out of the denominator, and a device
+that produced nothing at all has **no availability figure**: not 100%, not 0%, and no
+verdict against the target. Read the *Measured* column beside the percentage. 100%
+available over 4% of a month is not an availability figure; it is a gap.
+
+**Upstream failures are attributed, not charged.** With *attribute dependencies* on, time
+a device could not be seen because something it depends on had failed is reported in its
+own column and named to the device at fault — read from the judgement the alerting engine
+recorded at the time, not re-derived from a topology that has since changed. Without it,
+one core failure makes forty access switches look unreliable, which is the most common
+way an availability report lies.
+
+**Maintenance outranks a dependency, and only where it overlapped.** A window declared
+over a period the device stayed up changes nothing. Only its overlap with real downtime
+leaves the denominator, which is the conservative direction: the alternative lets a
+standing weekly window excuse an outage it did not cover.
+
+On the capacity report, the figure is the 95th percentile — the billing convention, the
+level exceeded 5% of the time — and the trend is a least-squares fit over daily means,
+not over raw samples, because a fit over a month of one-minute samples is dominated by
+the shape of a day. **A projection may be refused.** Four tests have to pass: enough
+samples, at least three daily means, a slope that is actually rising, and a fit above
+`min_fit`. When one fails the *Projection* column says which — "not enough data", "no
+clear trend", "flat" — and the slope is still printed beside it, because a direction was
+measured even where a date was not. The run's summary publishes how many times it
+declined; that number is what makes the dates it did give worth reading.
+
+**Scheduling.** `reporting.enabled` turns the scheduler on. It gates only whether reports
+run themselves — running one by hand always works, on every node. Turn it on for exactly
+one node, or two will compute the same monthly report and announce it twice. Weekly runs
+on a Monday and monthly on the 1st, at the hour set on the report, in UTC. **A missed
+window is not caught up**: a monthly report whose night the server spent down is simply
+not produced, because computing November's report in the middle of December and sending
+it as if it were on time is worse than not sending it.
+
+A scheduled report is **addressed, not routed**: it goes to the one channel named in its
+definition and no route is consulted, because a report is a document sent to the people
+who asked for it rather than an event matched against who should hear about it. **Paging
+channels are refused at save time.** A report arriving on a pager at 06:00 is the fastest
+way to have that pager muted, and the page that then goes unheard is the one that
+mattered.
+
+**Exporting.** Every finished run exports as CSV, and any signed-in reader may take a
+copy: everything in it has already passed the suppression, redaction and scoping rules of
+the subsystems it was built from — there are no credentials in a utilisation percentile —
+and a report nobody below operator can read is a report that gets screenshotted into an
+email instead. Each row carries the report's name and the window. That is redundant in a
+spreadsheet and deliberate: the file will be opened by somebody who did not run it, three
+months later, with the filename changed, next to four others. An absent figure is an
+empty cell and never a zero. Taking a copy is audited before the first byte is written.
+
+`retention.report_days` defaults to **730** — longer than the samples, which is the whole
+point. Past `raw_days`, the figures in a stored run cannot be recomputed from anything, so
+shortening this throws away numbers that cannot be got back. A run still computing is
+never pruned.
+
 ## Scaling out
 
 The binary is stateless. Run more of it against the same database:
@@ -347,6 +432,9 @@ The binary is stateless. Run more of it against the same database:
   in a DMZ while collectors sit inside.
 - `VANTAGE_ALERTING_ENABLED=false` keeps exactly one evaluator when you run several
   collectors.
+- `VANTAGE_REPORTING_ENABLED` belongs on exactly one node for the same reason, and for
+  one more: two schedulers would compute the same monthly report twice and announce it
+  twice. Reports can still be run by hand on every node, including API-only ones.
 - The listeners are per-process, so several nodes can each hold port 514 on their own
   address and write to the same `events` table. Per-sender rate limiting is also
   per-process, which means a sender reaching two nodes gets two budgets — point each

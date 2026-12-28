@@ -178,3 +178,27 @@ func (s *Store) DefaultTenantID(ctx context.Context) (int64, error) {
 		`SELECT id FROM tenants WHERE slug = 'default'`).Scan(&id)
 	return id, err
 }
+
+// TenantIDs returns every tenant, for the background workers that have to act on all of
+// them rather than on whichever one a request arrived for.
+//
+// Most of this product reaches a tenant through a request. A scheduler has no request:
+// it wakes up and has to find the work. Using the default tenant there would mean a
+// second tenant's scheduled reports silently never ran -- which is the kind of
+// multi-tenancy bug that is invisible until the day there is a second tenant.
+func (s *Store) TenantIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id FROM tenants ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

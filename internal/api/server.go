@@ -28,6 +28,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/notify"
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
 	"github.com/pratapdalai/vantage-nms/internal/poller"
+	"github.com/pratapdalai/vantage-nms/internal/reporting"
 	"github.com/pratapdalai/vantage-nms/internal/store"
 	"github.com/pratapdalai/vantage-nms/internal/topology"
 	"github.com/pratapdalai/vantage-nms/internal/vault"
@@ -54,8 +55,14 @@ type Deps struct {
 	// the summary endpoint reports that rather than showing an empty queue that looks
 	// like a quiet night.
 	Notify *notify.Dispatcher
-	Signer *auth.Signer
-	Log    *slog.Logger
+	// Reports computes and stores report runs. Present whether or not the scheduler is
+	// enabled, because a report has always been something an operator can ask for by
+	// hand; the flag only decides whether reports also run themselves. Nil is therefore
+	// a node that declines to compute reports at all, and the run endpoint says so
+	// rather than accepting a request nothing will ever act on.
+	Reports *reporting.Service
+	Signer  *auth.Signer
+	Log     *slog.Logger
 
 	// WebFS serves the UI. When nil, only the API is served.
 	WebFS http.Handler
@@ -166,6 +173,16 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/notify/deliveries", s.handleListDeliveries)
 			priv.Get("/notify/outbox", s.handleListOutbox)
 
+			// Reporting. Readable by any signed-in reader: everything a finished run
+			// contains has already been through the scoping and redaction rules of the
+			// subsystems it was built from, and a report that only operators can open
+			// is a report that gets screenshotted into an email instead.
+			priv.Get("/reports/catalog", s.handleReportCatalog)
+			priv.Get("/reports/defs", s.handleListReportDefs)
+			priv.Get("/reports/runs", s.handleListReportRuns)
+			priv.Get("/reports/runs/{id}", s.handleGetReportRun)
+			priv.Get("/reports/runs/{id}/export.csv", s.handleExportReportRun)
+
 			priv.Get("/discovery/jobs", s.handleListDiscoveryJobs)
 			priv.Get("/discovery/jobs/{id}", s.handleGetDiscoveryJob)
 
@@ -221,6 +238,21 @@ func (s *Server) routes() chi.Router {
 				// Sending a test posts into a room, which is an operational
 				// diagnostic against a destination an administrator already approved.
 				wr.Post("/notify/channels/{id}/test", s.handleTestChannel)
+
+				// Saving a report decides what a future figure will say -- its scope,
+				// its window, and whether maintenance and upstream failures count
+				// against a device. That is the same kind of judgement as writing an
+				// alert rule, so it sits at the same tier.
+				wr.Post("/reports/defs", s.handleSaveReportDef)
+				wr.Put("/reports/defs/{id}", s.handleSaveReportDef)
+				wr.Delete("/reports/defs/{id}", s.handleDeleteReportDef)
+				// Running one changes nothing about the network, but it is a
+				// measurable amount of database work and it leaves a stored run
+				// behind -- so it is a write, and a browser prefetch or a refresh
+				// cannot produce a second piece of evidence for the same window.
+				wr.Post("/reports/defs/{id}/run", s.handleRunReport)
+				// Deleting a run deletes evidence somebody may have quoted.
+				wr.Delete("/reports/runs/{id}", s.handleDeleteReportRun)
 			})
 
 			// Credential and user management require admin.

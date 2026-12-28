@@ -32,6 +32,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/notify"
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
 	"github.com/pratapdalai/vantage-nms/internal/poller"
+	"github.com/pratapdalai/vantage-nms/internal/reporting"
 	"github.com/pratapdalai/vantage-nms/internal/store"
 	"github.com/pratapdalai/vantage-nms/internal/syslogd"
 	"github.com/pratapdalai/vantage-nms/internal/topology"
@@ -215,6 +216,22 @@ func run() error {
 			"note", "alerts are still recorded; nothing is sent anywhere")
 	}
 
+	// --- Reporting -----------------------------------------------------------
+	//
+	// Built on every node, because a report has always been something an operator asks
+	// for by hand; cfg.Reporting.Enabled only decides whether the schedule runs itself.
+	// The announcer is attached whether or not delivery is on, for the same reason it
+	// is attached to alerting: with delivery off the obligation is still recorded.
+	reportSvc := reporting.New(st, cfg.Reporting, log.With("subsystem", "reporting"))
+	reportSvc.SetAnnouncer(notifyEnq)
+	if cfg.Reporting.Enabled {
+		go reportSvc.Run(ctx)
+	} else {
+		log.Info("scheduled reports are off",
+			"enable", "set reporting.enabled",
+			"note", "reports can still be run by hand from the UI or the API")
+	}
+
 	// --- Event ingestion ---------------------------------------------------
 	pipeline := startEventIngestion(ctx, st, tenantID, cfg, log)
 
@@ -230,6 +247,7 @@ func run() error {
 		Ingest:                 pipeline,
 		Backup:                 backupSvc,
 		Notify:                 notifyForAPI,
+		Reports:                reportSvc,
 		Log:                    log.With("subsystem", "api"),
 		WebFS:                  web.Handler(cfg.WebRoot),
 		MaxDiscoveryTargets:    cfg.Discovery.MaxTargets,
@@ -510,6 +528,14 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 					log.Error("notification cleanup failed", "error", err)
 				} else if n > 0 {
 					log.Info("pruned delivered notifications and attempt records", "count", n)
+				}
+			}
+			if cfg.Retention.ReportDays > 0 {
+				age := time.Duration(cfg.Retention.ReportDays) * 24 * time.Hour
+				if n, err := st.PruneReportRuns(ctx, age); err != nil {
+					log.Error("report cleanup failed", "error", err)
+				} else if n > 0 {
+					log.Info("pruned expired report runs", "count", n)
 				}
 			}
 		}

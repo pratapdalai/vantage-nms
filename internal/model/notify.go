@@ -183,10 +183,13 @@ func (r NotifyRoute) WantsKind(kind NotifyKind) bool {
 		return r.OnAck
 	case NotifyIncidentOpen, NotifyIncidentResolve:
 		return r.OnIncident
-	case NotifyTest:
-		// A test is addressed to a channel by a person who just asked for it. It is
-		// not matched against anything: refusing to deliver a test because the route
-		// filters on severity would teach the operator that the button is broken.
+	case NotifyTest, NotifyReportReady:
+		// Addressed, not matched. A test is sent to a channel by a person who just
+		// asked for it, and refusing it because the route filters on severity would
+		// teach the operator that the button is broken; a report is sent to the
+		// channel its definition names. Neither consults a route at all, and this
+		// branch exists so that a future caller which does consult one is not silently
+		// refused.
 		return true
 	}
 	return false
@@ -205,8 +208,21 @@ const (
 	NotifyAlertAck        NotifyKind = "alert.ack"
 	NotifyIncidentOpen    NotifyKind = "incident.open"
 	NotifyIncidentResolve NotifyKind = "incident.resolve"
-	NotifyTest            NotifyKind = "test"
+	// NotifyReportReady announces a finished report. It is not a fault: it carries no
+	// severity worth escalating, it is never grouped with alerts, and a paging channel
+	// refuses it at save time -- the first report to arrive at 06:00 on a pager is the
+	// last thing anybody reads from that integration before muting it.
+	NotifyReportReady NotifyKind = "report.ready"
+	NotifyTest        NotifyKind = "test"
 )
+
+// Addressed reports whether this kind goes to a channel somebody named rather than to
+// whichever routes match it. Tests and reports are both addressed: a route exists to
+// decide which of many faults reach a destination, and neither of these is one of many
+// faults.
+func (k NotifyKind) Addressed() bool {
+	return k == NotifyTest || k == NotifyReportReady
+}
 
 // Resolving reports whether the kind closes something rather than opening it. The
 // distinction drives the PagerDuty event_action and the subject line's verb.
@@ -267,6 +283,14 @@ type Notification struct {
 	// Actor is who did it, on an acknowledgement.
 	Actor string `json:"actor,omitempty"`
 
+	// ReportRunID and the fields beside it are set on a finished report. The headline
+	// is carried as already-rendered text in Title and Body like everything else here,
+	// so a channel does not need to know what a percentile is; these are for a
+	// consumer of the webhook payload that wants to fetch the run itself.
+	ReportRunID int64  `json:"report_run_id,omitempty"`
+	ReportKind  string `json:"report_kind,omitempty"`
+	ReportRows  int    `json:"report_rows,omitempty"`
+
 	// URL is a deep link back into this product, so the message is a starting point
 	// rather than a dead end.
 	URL string `json:"url,omitempty"`
@@ -279,18 +303,19 @@ type OutboxItem struct {
 	ID        int64 `json:"id"`
 	TenantID  int64 `json:"tenant_id"`
 	ChannelID int64 `json:"channel_id"`
-	// RouteID is zero for a test, which is addressed to a channel rather than routed
-	// to one. Everything else was chosen by a route, and the schema refuses a
-	// non-test row that cannot say which.
+	// RouteID is zero for a test and for a finished report, both of which are
+	// addressed to a channel rather than routed to one. Everything else was chosen by a
+	// route, and the schema refuses such a row if it cannot say which.
 	RouteID int64 `json:"route_id,omitempty"`
 
 	Kind     NotifyKind `json:"kind"`
 	DedupKey string     `json:"dedup_key,omitempty"`
 
-	AlertID    *int64   `json:"alert_id,omitempty"`
-	IncidentID *int64   `json:"incident_id,omitempty"`
-	DeviceID   *int64   `json:"device_id,omitempty"`
-	Severity   Severity `json:"severity"`
+	AlertID     *int64   `json:"alert_id,omitempty"`
+	IncidentID  *int64   `json:"incident_id,omitempty"`
+	ReportRunID *int64   `json:"report_run_id,omitempty"`
+	DeviceID    *int64   `json:"device_id,omitempty"`
+	Severity    Severity `json:"severity"`
 
 	Payload Notification `json:"payload"`
 

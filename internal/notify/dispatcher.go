@@ -309,7 +309,11 @@ func (d *Dispatcher) partition(ctx context.Context, items []model.OutboxItem) []
 				}
 			}
 		} else {
-			// A test is one message by definition.
+			// Addressed rather than routed -- a test or a finished report. Each is one
+			// message by definition: two tests batched into one request would answer
+			// the question "did my channel work" with a message that does not look
+			// like what a real notification looks like, and two reports in one message
+			// would bury the second.
 			max = 1
 		}
 		for i := 0; i < len(group); i += max {

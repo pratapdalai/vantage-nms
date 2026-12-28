@@ -15,6 +15,7 @@ import (
 
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/notify"
+	"github.com/pratapdalai/vantage-nms/internal/reporting"
 )
 
 // Config is the server's full configuration.
@@ -52,6 +53,8 @@ type Config struct {
 	// requests to addresses an operator supplies, and the server sits where it can
 	// reach every device's management plane. See internal/notify/guard.go.
 	Notify notify.Config `yaml:"notify"`
+
+	Reporting reporting.Config `yaml:"reporting"`
 
 	// Syslog and Trap are the push listeners; Ingest is the shared pipeline behind
 	// both. They are off by default: binding 514 and 162 is a decision with security
@@ -267,6 +270,11 @@ type RetentionConfig struct {
 	// Pending ones are never pruned whatever this says: a message still owed is still
 	// owed, and ageing it out would discharge the obligation silently.
 	NotifyDays int `yaml:"notify_days"`
+	// ReportDays is how long a finished report run is kept. Longer than the samples it
+	// was built from, on purpose: the point of storing a run is that the figure
+	// survives the measurements, so that an availability number quoted in November can
+	// still be produced in March when the raw samples are long gone.
+	ReportDays int `yaml:"report_days"`
 }
 
 // Default returns a configuration that is safe and useful out of the box.
@@ -313,9 +321,11 @@ func Default() Config {
 			ConfigDays:      0,
 			BackupRunDays:   30,
 			NotifyDays:      30,
+			ReportDays:      730,
 		},
-		Backup: devconf.DefaultConfig(),
-		Notify: notify.DefaultConfig(),
+		Backup:    devconf.DefaultConfig(),
+		Notify:    notify.DefaultConfig(),
+		Reporting: reporting.DefaultConfig(),
 		Syslog: SyslogConfig{
 			Listen: ":514",
 			// 8 MiB: enough to ride out a multi-second burst at tens of thousands of
@@ -411,6 +421,11 @@ func Load(path string) (Config, error) {
 	// a notification sink on the same host -- is commonest exactly there.
 	envList("VANTAGE_NOTIFY_ALLOW_HOSTS", &cfg.Notify.AllowHosts)
 
+	envBool("VANTAGE_REPORTING_ENABLED", &cfg.Reporting.Enabled)
+	envDur("VANTAGE_REPORTING_TICK", &cfg.Reporting.Tick)
+	envDur("VANTAGE_REPORTING_TIMEOUT", &cfg.Reporting.Timeout)
+	envInt("VANTAGE_REPORTING_MAX_ROWS", &cfg.Reporting.MaxRows)
+
 	envBool("VANTAGE_SYSLOG_ENABLED", &cfg.Syslog.Enabled)
 	envStr("VANTAGE_SYSLOG_LISTEN", &cfg.Syslog.Listen)
 	envStr("VANTAGE_SYSLOG_LISTEN_TCP", &cfg.Syslog.ListenTCP)
@@ -475,6 +490,25 @@ func Load(path string) (Config, error) {
 				"http or https URL, because it is the link in every message",
 				cfg.Notify.BaseURL)
 		}
+	}
+
+	// A report is a heavy query against the same database the collectors are writing
+	// to, so the floor is about what else is running rather than about the report: a
+	// scheduler waking every few seconds to ask whether a daily report is due costs
+	// more than the report.
+	if cfg.Reporting.Enabled && cfg.Reporting.Tick > 0 && cfg.Reporting.Tick < time.Minute {
+		return cfg, fmt.Errorf("reporting.tick is %s; the floor is 1m, and the finest "+
+			"schedule a report can have is daily", cfg.Reporting.Tick)
+	}
+	if cfg.Reporting.Timeout > 0 && cfg.Reporting.Timeout < 10*time.Second {
+		// Below this a report over a long window fails on the clock rather than on
+		// anything wrong with it, and the operator is told the wrong thing.
+		return cfg, fmt.Errorf("reporting.timeout is %s; a report over a long window "+
+			"legitimately takes longer than that", cfg.Reporting.Timeout)
+	}
+	if cfg.Retention.ReportDays < 0 {
+		return cfg, fmt.Errorf("retention.report_days is %d; it cannot be negative",
+			cfg.Retention.ReportDays)
 	}
 
 	if cfg.Backup.Interval > 0 && cfg.Backup.Interval < 5*time.Minute {

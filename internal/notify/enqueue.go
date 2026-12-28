@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -314,4 +315,44 @@ func (e *Enqueuer) insertCounting(ctx context.Context, r model.NotifyRoute, n mo
 	if inserted {
 		*queued++
 	}
+}
+
+// AnnounceReport records that a finished report should be announced on a channel.
+//
+// Addressed rather than routed: the report's definition names one channel, and no route
+// is consulted. A route exists to decide which of many faults reach a destination, and
+// a monthly availability report is not one of many faults -- it is a thing somebody
+// asked to be sent somewhere.
+//
+// A paging channel is refused here as well as at save time. The save-time check is what
+// an operator sees and is where the explanation belongs; this one is the backstop for a
+// channel whose kind was changed after the report was configured, and it fails loudly
+// rather than delivering, because a report arriving on a pager is a mistake that ends
+// with the pager being ignored.
+func (e *Enqueuer) AnnounceReport(ctx context.Context, channelID int64, run model.ReportRun) error {
+	ch, err := e.st.GetChannel(ctx, run.TenantID, channelID)
+	if err != nil {
+		return err
+	}
+	if !ch.Enabled {
+		// Not an error. Somebody turned the channel off, and a report is not important
+		// enough to argue about it -- the run itself is stored either way.
+		return nil
+	}
+	if !model.ReportDeliverable(ch.Kind) {
+		return fmt.Errorf("a %s channel pages someone; a report must not be delivered to it", ch.Kind)
+	}
+
+	n := renderReport(run, e.cfg.BaseURL, time.Now)
+	runID := run.ID
+	_, _, err = e.st.Enqueue(ctx, model.OutboxItem{
+		TenantID:      run.TenantID,
+		ChannelID:     channelID,
+		Kind:          model.NotifyReportReady,
+		Severity:      model.SevInfo,
+		ReportRunID:   &runID,
+		Payload:       n,
+		NextAttemptAt: time.Now(),
+	})
+	return err
 }

@@ -58,6 +58,15 @@ const (
 	AuditNotifyRouteSave     = "notify.route.save"
 	AuditNotifyRouteDelete   = "notify.route.delete"
 	AuditNotifyTest          = "notify.test"
+
+	// Reporting. A report is evidence: the figures in it get quoted in contracts and
+	// at reviews, so who produced one, with what scope, and who took a copy out of the
+	// product are all questions somebody will eventually ask.
+	AuditReportSave      = "report.save"
+	AuditReportDelete    = "report.delete"
+	AuditReportRun       = "report.run"
+	AuditReportRunDelete = "report.run.delete"
+	AuditReportExport    = "report.export"
 )
 
 // Audit categories group actions the way an operator asks for them.
@@ -73,6 +82,7 @@ const (
 	AuditCatEvents      = "events"
 	AuditCatConfig      = "configuration"
 	AuditCatNotify      = "notifications"
+	AuditCatReporting   = "reporting"
 )
 
 // AuditActionInfo describes one action for readers: a label a human can act on, the
@@ -136,6 +146,24 @@ var auditActions = map[string]AuditActionInfo{
 	// Not silencing and not security, but recorded: a test sends a message to a real
 	// room, and somebody will eventually ask who did that during an incident.
 	AuditNotifyTest: {AuditNotifyTest, "Sent a test notification", AuditCatNotify, false, false},
+
+	// Saving a report changes what a future figure will say -- the scope, the window,
+	// and whether maintenance and upstream failures count against a device. Marked as
+	// silencing for that last reason: widening the exclusions is the quietest way to
+	// make an estate look better than it is, and it leaves no other trace.
+	AuditReportSave:   {AuditReportSave, "Created or changed a report", AuditCatReporting, false, true},
+	AuditReportDelete: {AuditReportDelete, "Deleted a report", AuditCatReporting, false, false},
+	// Running one is recorded because the run is the evidence, and "who produced this
+	// number" is the first question asked about a figure somebody disagrees with.
+	AuditReportRun: {AuditReportRun, "Ran a report", AuditCatReporting, false, false},
+	// Deleting a run deletes evidence. Not marked as security -- it holds no
+	// credentials -- but it is the one action here that destroys something somebody
+	// may have quoted.
+	AuditReportRunDelete: {AuditReportRunDelete, "Deleted a report run", AuditCatReporting, false, false},
+	// An export leaves the building. The figures are not secret, but "who sent the
+	// availability numbers to the customer, and which run were they from" is a
+	// question with a right answer.
+	AuditReportExport: {AuditReportExport, "Exported a report", AuditCatReporting, false, false},
 
 	AuditMaintCreate: {AuditMaintCreate, "Opened a maintenance window", AuditCatSuppression, false, true},
 	AuditMaintUpdate: {AuditMaintUpdate, "Changed a maintenance window", AuditCatSuppression, false, true},

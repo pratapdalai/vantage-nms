@@ -126,6 +126,30 @@ func TestTheShippedExampleActuallyLoads(t *testing.T) {
 	if got := cfg.Retention.NotifyDays; got != 30 {
 		t.Errorf("retention.notify_days = %d, want 30", got)
 	}
+
+	// The reporting section. max_rows is the one worth asserting by value: it is the
+	// only thing standing between a capacity report over a large estate and a row per
+	// interface per run, and a key that failed to bind would fall back to the same
+	// 20000 the default carries -- so this reads as a pass either way unless the
+	// example and the default are allowed to disagree. They are not, deliberately:
+	// tick and timeout below differ from nothing, and report_days does not.
+	if got := cfg.Reporting.Tick; got != 5*time.Minute {
+		t.Errorf("reporting.tick = %v, want 5m as the example says", got)
+	}
+	if got := cfg.Reporting.Timeout; got != 10*time.Minute {
+		t.Errorf("reporting.timeout = %v, want 10m", got)
+	}
+	if got := cfg.Reporting.MaxRows; got != 20000 {
+		t.Errorf("reporting.max_rows = %d, want 20000", got)
+	}
+	if cfg.Reporting.Enabled {
+		t.Error("reporting.enabled is true in the shipped example; the scheduler must " +
+			"be something an operator turns on for exactly one node")
+	}
+	if got := cfg.Retention.ReportDays; got != 730 {
+		t.Errorf("retention.report_days = %d, want 730 -- a report outlives its samples, "+
+			"which is the only reason it is evidence", got)
+	}
 }
 
 // TestTheExampleDoesNotOpenAnUnauthenticatedPort guards the default that matters.

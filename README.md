@@ -11,21 +11,22 @@ never `down`, because what was lost was the view and not the device.
 
 ## Status
 
-**Phase 1 vertical slice — complete and building. Phase 2 in progress: syslog and SNMP
+**Phase 1 vertical slice — complete and building. Phase 2 complete: syslog and SNMP
 trap ingestion is built and verified, an event can now raise an alert, device
-configurations are backed up, diffed and searched, and an alert worth sending reaches a
-webhook, Slack, a mailbox or a paging vendor.**
+configurations are backed up, diffed and searched, an alert worth sending reaches a
+webhook, Slack, a mailbox or a paging vendor, and availability, capacity and inventory
+are reported over a period and exportable.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~34,000 lines across 93 files |
-| Schema | PostgreSQL, 14 migrations |
+| Backend | Go, ~38,000 lines across 102 files |
+| Schema | PostgreSQL, 15 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 18 pages |
-| Tests | 33 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 931 checks across ten harnesses — 169 configuration backup, 159 notification delivery, 116 event rules, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 71 audit trail, 57 against live SNMP agents, 41 API |
+| Frontend | React + TypeScript, 20 pages |
+| Tests | 36 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 1,049 checks across eleven harnesses — 169 configuration backup, 159 notification delivery, 116 event rules, 112 reporting, 85 rule editor, 84 push ingestion, 77 accounts, 74 audit trail, 72 correlation and suppression, 57 against live SNMP agents, 44 API |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -56,16 +57,17 @@ them do not mock what is on the other end of the wire either:
 ```bash
 export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmode=disable"
 
-scripts/verify-e2e.sh          # 41 checks: schema, auth, every endpoint, the UI bundle
+scripts/verify-e2e.sh          # 44 checks: schema, auth, every endpoint, the UI bundle
 PSQL=psql scripts/verify-suppression.sh   # 72 checks: the suppression claims themselves
 PSQL=psql scripts/verify-devices.sh       # 57 checks: the pipeline against live SNMP agents
-PSQL=psql scripts/verify-audit.sh         # 71 checks: the trail, and who may read it
+PSQL=psql scripts/verify-audit.sh         # 74 checks: the trail, and who may read it
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
 PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
 PSQL=psql scripts/verify-event-rules.sh   # 116 checks: firing, grouping and clearing on events
 PSQL=psql scripts/verify-config.sh        # 169 checks: configuration backup, diff, and what must not leak
 PSQL=psql scripts/verify-notify.sh        # 159 checks: what is delivered, and what is withheld
+PSQL=psql scripts/verify-reports.sh       # 112 checks: the figures, and what the report refuses to say
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -313,6 +315,45 @@ PostgreSQL during the `ON DELETE SET NULL` that preserves delivery history past 
 alert, so deleting an alert failed on a constraint violation — the guarantee is wanted at
 insert, and is now a trigger that fires there.
 
+`verify-reports.sh` proves the figures, and most of it proves what the product refuses
+to say. A report is the one artefact that leaves the building: it gets pasted into a
+service review, quoted in a contract argument, and read six months later by somebody who
+did not run it, after the device has been renamed and the samples behind the number have
+been expired. So the harness builds four devices — one up throughout, one down for a
+known day, one whose outage was an upstream failure, and one that is monitored and has
+never said anything — and checks the figures against arithmetic it does itself.
+
+The assertion that matters is the denominator. A device sampled for part of a window
+must not report the availability of one sampled for all of it. The industry shortcut is
+to count unsampled time as up, because an absence of evidence of failure reads as
+health — which makes an estate whose monitoring has quietly broken report perfectly. The
+harness requires that the device nobody measured has **no availability figure at all**:
+not 100%, not 0%, and no verdict against the target, because "did not meet it" and "we
+have no idea" are different findings. It then requires the same of the CSV — the
+`Available` cell empty, the `Measured` cell a literal `0`, and no zero standing in
+anywhere for a measurement that was never taken.
+
+Writing it found nothing wrong with the product and one thing wrong with the harness,
+which is worth recording because the failure looked exactly like a bug. A fully sampled
+device reported 85.23% where the arithmetic said 85.71%. The product was right: the
+harness had written its samples through `date_trunc('day', now() AT TIME ZONE 'UTC')`,
+which returns a timestamp with no zone, so casting it back read the window in the
+machine's local zone and moved every sample five and a half hours off the week the report
+actually resolved. The missing 5.5 hours were kept out of the denominator exactly as they
+should have been. The one real change the harness forced was in the export: its header
+mixed human labels with internal keys, so a column read as `unknown_sec` in the file
+somebody opens and "Not measured" on the screen it was discussed on. The header now
+carries the declared labels throughout; scripts that want the stable keys have them in
+the catalogue, where they do not change.
+
+The other half is the refusal. The capacity report is given three shapes of data: a clean
+ramp, which gets a date; thirteen samples, which get "not enough data"; and a rise whose
+line explains 8% of the variation, which gets "no clear trend" **with the slope still
+printed beside it** — a direction was measured, a date was not, and blanking both would
+hide the first. The count of refusals is published in the run's summary, because how
+often a product declined to project is the figure that says whether its projections are
+worth anything.
+
 The devices harness is where most of the real bugs were found, because they were the kind
 that only appear end to end and over time: role inference that rooted the dependency tree on
 an access switch and left the core a leaf, OSPF routes reported as BGP from the wrong
@@ -360,6 +401,7 @@ internal/devconf/      configuration capture over SSH, redaction, normalisation,
 internal/sshsim/       simulated device CLIs on real SSH sockets, for the harness
 internal/notify/       channels, the delivery outbox, the SSRF guard, the senders
 internal/notifysim/    HTTP and SMTP sinks on real sockets, for the harness
+internal/reporting/    availability, capacity and inventory over a period; the scheduler
 internal/syslogd/      syslog listeners and the RFC 3164/5424/Cisco parser
 internal/trapd/        SNMP trap and inform receiver, v1 to v2c translation
 internal/ingest/       sender resolution, per-source flood control, batched writes
@@ -372,14 +414,13 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Reporting: availability and capacity over a period, exportable.
-2. Configuration push and restore. The product now holds every version and can show you
+1. Configuration push and restore. The product now holds every version and can show you
    exactly what changed; writing one back is a separate and much more dangerous act, and
    it is deliberately out of the backup slice.
-3. On-call rotations and escalation policies are deliberately not on this list. That is
+2. On-call rotations and escalation policies are deliberately not on this list. That is
    a paging product, and the honest thing is to integrate with the ones that exist —
    which is what the PagerDuty channel does.
-4. Re-quote competitor pricing before committing to the pricing wedge.
+3. Re-quote competitor pricing before committing to the pricing wedge.
 
 Done since the first draft of this list: SNMP collection, driver identification and
 neighbour discovery are now proven against live agents rather than by unit test alone
@@ -390,7 +431,10 @@ over SSH, redacted, diffed and searchable, with every unredacted read audited
 (`verify-config.sh`, 169 checks); an alert worth sending now has somewhere to go —
 webhook, Slack, email and PagerDuty, through a transactional outbox that records every
 attempt and withholds everything the suppression engine withheld (`verify-notify.sh`,
-159 checks); and the module path is settled at `github.com/pratapdalai/vantage-nms`.
+159 checks); availability, capacity and inventory are reported over a period, kept as
+evidence rather than recomputed, exportable, and honest about what they do not know
+(`verify-reports.sh`, 112 checks); and the module path is settled at
+`github.com/pratapdalai/vantage-nms`.
 
 ## Licence
 

@@ -1361,3 +1361,40 @@ input.cfg-pattern { flex: 1; width: auto; min-width: 220px; }
   .secret-token { border: 1px dashed CanvasText; color: CanvasText; }
   .diff-section { border-bottom: 1px solid CanvasText; }
 }
+
+/* --- Reporting ---------------------------------------------------------------
+ *
+ * The report table has one job the other tables do not: it is read by somebody who did
+ * not run it, often from a screenshot, so the figures have to line up and the absences
+ * have to be visibly absent. */
+
+/* The muted ink, as TEXT. It existed only as .topo-link.low-confidence -- a stroke rule
+   for the map -- while eight places in the product were already using the bare class on
+   a span to mean "this is secondary, or the product is not telling you this". They all
+   rendered in the primary ink, so a hedge read as a statement. The map rule still wins
+   for SVG, which colours by stroke and not by color. */
+.low-confidence { color: var(--text-tertiary); }
+
+.report-table th { white-space: nowrap; }
+.report-table .col-help { color: var(--text-tertiary); font-size: 10px; }
+
+/* The columns that are not primary, shown when a row is opened. Each carries the
+   sentence the computation's author wrote about it: a column nobody understands is a
+   column nobody trusts, and "Fit" with no answer to "fit of what" is exactly that. */
+.report-detail {
+  display: grid; gap: 14px 22px; padding: 12px 2px;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+}
+.report-detail-label {
+  font-size: 11.5px; color: var(--text-tertiary); text-transform: uppercase;
+  letter-spacing: 0.04em; margin-bottom: 3px;
+}
+.report-detail .field-hint { margin-top: 3px; }
+
+/* What the run was computed with, stated beside what it says. A figure whose window,
+   scope and options are not on the same page is a number somebody has to take on
+   trust -- which is the one thing a report cannot ask for. */
+.report-provenance {
+  display: grid; gap: 16px 24px;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+}

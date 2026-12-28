@@ -158,6 +158,12 @@ check "metric catalog"         "/metrics/catalog"          '"thresholdable"'
 check "configuration summary"  "/config/summary"           '"redaction_baseline_rules"'
 check "configuration estate"   "/config/state"             '"devices"'
 check "configuration changes"  "/config/changes"           '"changes"'
+# The reporting reads, for the same reason: the catalogue, the list of saved reports and
+# the run history all have to return a renderable shape before a single report exists,
+# and the catalogue is what every control on the page is built from.
+check "reporting catalogue"    "/reports/catalog"          '"capacity_metrics"'
+check "saved reports"          "/reports/defs"             '"reports"'
+check "report runs"            "/reports/runs"             '"runs"'
 
 say "5. Seeded alert rules"
 rules="$(curl -s -b "$COOKIES" "${BASE}/alert-rules")"

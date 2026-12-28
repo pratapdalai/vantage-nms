@@ -80,6 +80,12 @@ retention:
   # notification is never pruned whatever this says: an obligation that has not been
   # discharged is not history.
   notify_days: 30
+  # Finished reports outlive the samples they were computed from, and that is the whole
+  # point: a report is evidence. Once raw_days has passed, the figures in a stored run
+  # can no longer be recomputed from anything — which is why two years is the default
+  # and why shortening this throws away numbers that cannot be got back. A run still
+  # computing is never pruned whatever this says.
+  report_days: 730
 
 # --- Configuration backup -----------------------------------------------------
 #
@@ -174,6 +180,34 @@ notify:
   # where the lifted guard points next.
   allow_hosts: []
   #   - mattermost.internal
+
+# --- Reporting ----------------------------------------------------------------
+#
+# This switch is narrower than the ones above: reports can ALWAYS be run by hand from
+# the UI or the API, whatever it says. It decides only whether a report with a schedule
+# runs itself. Turn it off on an API replica and on it for exactly one node, or two
+# nodes will compute the same monthly report and announce it twice.
+#
+# A scheduled report is addressed to one notification channel, chosen in the report's
+# own definition — no route is consulted, because a report is a document sent to the
+# people who asked for it rather than an event matched against who should hear about
+# it. A PAGING channel is refused at save time: a report arriving at 06:00 is the
+# fastest way to have the pager muted, and then the real page is the one that is missed.
+
+reporting:
+  enabled: false
+  # How often the scheduler looks for a report whose hour has come. The finest schedule
+  # is daily, so this does not need to be short — and a report that starts a few minutes
+  # after its hour is on time by any standard anybody applies to a report.
+  tick: 5m
+  # One run's budget. A report still computing after this is not slow, it is a query
+  # that needs an index or a window that needs narrowing, and the run is recorded as
+  # failed with that reason rather than leaving a spinner turning.
+  timeout: 10m
+  # The rows one run may store. A capacity report over a large estate with no top-N set
+  # would otherwise write a row per interface per run, which is how a reporting table
+  # outgrows the metrics it reports on.
+  max_rows: 20000
 
 # --- Push ingestion -----------------------------------------------------------
 #

@@ -21,6 +21,10 @@ const nav: { group: string; items: NavItem[] }[] = [
   { group: 'Diagnose', items: [
     { to: '/events', label: 'Events', glyph: '⚡' },
     { to: '/path-trace', label: 'Path trace', glyph: '↝' },
+    // Under Diagnose rather than Configure, because the question a report answers --
+    // "how did last month actually go" -- is asked in the same sitting as "what is
+    // broken now", by the same person, and usually because somebody upstairs asked.
+    { to: '/reports', label: 'Reports', glyph: '▥' },
   ]},
   { group: 'Configure', items: [
     { to: '/discovery', label: 'Discovery', glyph: '◎' },

@@ -600,7 +600,16 @@ a trap with the wrong community is refused and the community itself stays out of
 log, that a 60-datagram burst from one address is clipped to its budget while a second
 address is untouched, that an ignored sender stops being stored and keeps being
 counted, and that "error and worse" means `severity_num <= 3` rather than the
-inversion half the products with that filter get wrong. `scripts/verify-e2e.sh` covers
+inversion half the products with that filter get wrong. `scripts/verify-reports.sh`
+covers the figures, and mostly covers what the product refuses to say: that a device
+sampled for part of a window does not report the availability of one sampled for all of
+it, that a device nobody measured has no percentage and no verdict rather than a
+flattering one, that a day of downtime is one outage and not 288 failed polls, that an
+upstream failure is named to the device at fault and charged to nobody else, that
+maintenance is excluded only where it actually overlapped, that a projection is declined
+with its reason while the slope it was declined on is still shown, and that the CSV
+leaves an unmeasured figure empty while stating a measured share of 0% — the two being
+opposite findings that a zero in both places would merge. `scripts/verify-e2e.sh` covers
 the rest of the surface. See the README.
 
 ## What was written, not just that somebody wrote
@@ -801,6 +810,80 @@ workflow, and the documentation says so.
 On-call rotations, escalation policies and quiet hours are not here and are not planned.
 That is a paging product. The honest thing is to integrate with the ones that exist.
 
+## A report is evidence, not a view
+
+`internal/reporting` is the only subsystem in the product that is not allowed to be a
+function of current state. Every screen elsewhere recomputes — that is what makes them
+trustworthy. A report does the opposite, and the reason is the sentence it ends up in:
+once "99.93% in November" has been quoted in a service review, it has to still read
+99.93% in June, after the device has been renamed, its poll interval changed, a
+maintenance window added retrospectively, and retention has dropped the samples. A run
+therefore stores its window, scope, options, figures and the names of its subjects as
+they were. Deleting the definition sets `report_runs.def_id` to NULL rather than
+cascading: deleting the question does not retract the answer.
+
+**The denominator is stored beside the number.** Five-way accounting over the window —
+up, down through its own fault, down behind an upstream failure, declared maintenance,
+and *not measured*. That last one is the whole argument. Counting unsampled time as up
+is the industry shortcut, because an absence of evidence of failure reads as an absence
+of failure, and it means an estate whose monitoring has quietly broken reports perfect
+availability. Here the gap is a column, it is outside every denominator, and a device
+that produced nothing at all gets no percentage at all — not 100%, not 0%, and no verdict
+against the target, because "missed it" and "we have no idea" are opposite findings.
+
+**Attribution reads the engine's judgement rather than re-deriving it.** Time a device
+could not be seen because something it depends on had failed is reported in its own
+column and named to the device at fault. The alerting engine already made that call and
+recorded it — the alert is in state `suppressed` with `suppress_reason =
+'dependency_down'` and `root_cause_device_id` naming the device — so the report reads the
+reasoning as it stood at the time instead of re-walking a topology that has since
+changed. This is the part no incumbent can do, and without it one core failure makes
+forty access switches look unreliable.
+
+**Measurement and explanation come from different places, on purpose.** The percentages
+come from samples; the attribution comes from alerts. Deriving both from one of them
+would mean either an availability figure that depends on a rule having been configured,
+or an attribution that depends on a graph that no longer exists.
+
+**A projection may refuse to project.** Four tests: enough samples and at least three
+daily means, a slope that is rising rather than flat or falling, a fit above the
+configured floor, and not already over the threshold. When one fails there is no date
+and the reason is printed in a fixed vocabulary where the date would be — a blank cell
+reads as a bug, "no clear trend" reads as information. The slope is still shown, because
+a direction *was* measured. The count of refusals is published in the run's summary: how
+often a product declined to project is the figure that says whether its projections are
+worth anything.
+
+The aggregation is all SQL, for reasons of volume rather than taste. Outages come out of
+a gaps-and-islands query (`bucket - row_number() OVER (PARTITION BY device_id ORDER BY
+bucket)`), so a fortnight's outage is one row and not twenty thousand failed polls.
+Trends come from `regr_slope`/`regr_r2` over daily means computed in the database, so a
+month of one-minute samples never crosses the wire. Reachability is bucketed by each
+device's own `poll_interval_sec`, because availability has to be a share of the cycles
+that should have happened and a device polled every five minutes cannot be compared with
+one polled every thirty seconds by counting rows. Each bucket takes `max(value)` across
+both reachability metrics, so a box that answers ICMP but not SNMP counts as up — that is
+a different fault with its own rule, and folding it into downtime would report a switch
+as down to a customer whose traffic never stopped.
+
+One column list, `model.ReportColumns(kind)`, is read by the computation, the API, the
+UI and the CSV writer, and a test fails if a row writes a metric no column declares. The
+columns travel with the run rather than being looked up by the page, so a run stored
+before a column existed renders with that cell empty instead of putting this year's
+heading over last year's number.
+
+Reports are **addressed, not routed**. A definition names one channel; no route is
+consulted, because a report is a document sent to the people who asked for it rather than
+an event matched against who should hear about it. That decision removed the need for an
+`on_report` switch on every route and shrank the notification change to one column, two
+constraints, a trigger and a renderer. Paging channels are refused at save time: a report
+arriving on a pager at 06:00 is how a pager gets muted.
+
+The scheduler runs due reports sequentially and never catches up a missed window.
+Sequentially because reports are not urgent to the minute and polling is; and no catch-up
+because computing November's report in mid-December and announcing it as though it were
+on time is worse than not producing it.
+
 ## Path trace without probes
 
 `internal/pathtrace` walks the routing tables already collected, so it answers for
@@ -810,8 +893,8 @@ answer from a stale table is worse than an honest one, so staleness is on screen
 
 ## What is deliberately not here
 
-gNMI streaming, intent verification, configuration push and restore, and reporting.
-Those are the rest of Phase 2 and beyond.
+gNMI streaming, intent verification, and configuration push and restore. Those are the
+rest of Phase 2 and beyond.
 
 Five things that were on that list have since been built and have moved into the
 sections above: syslog and SNMP trap ingestion, an event rule that can raise, group and

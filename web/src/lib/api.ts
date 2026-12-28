@@ -1016,6 +1016,140 @@ export interface NotifyCycle {
   duration: number
 }
 
+// ---------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------
+//
+// These types mirror a stored run, not a live query, and the difference shows in two
+// places. A run carries its own `name`, `selector` and `options` rather than reading
+// them from the definition it came from: the definition may since have been edited or
+// deleted, and the figures have to keep meaning what they meant. And the `columns` a
+// run is read under arrive WITH the run, so a page never renders last quarter's
+// numbers under this quarter's headings.
+
+export type ReportKind = 'availability' | 'capacity' | 'inventory'
+
+export type ReportPeriod =
+  | 'last_7d' | 'last_30d' | 'last_90d' | 'last_month' | 'last_quarter'
+
+export type ReportSchedule = 'off' | 'daily' | 'weekly' | 'monthly'
+
+export type ReportRunState = 'running' | 'complete' | 'failed'
+
+export type ReportColumnFormat =
+  | 'percent' | 'duration' | 'number' | 'text' | 'time' | 'bits' | 'bool'
+
+export interface ReportOptions {
+  sla_target?: number
+  exclude_maintenance?: boolean
+  attribute_dependencies?: boolean
+  metric?: string
+  threshold_pct?: number
+  min_samples?: number
+  min_fit?: number
+  top_n?: number
+  physical_only?: boolean
+}
+
+export interface ReportColumn {
+  key: string
+  label: string
+  format: ReportColumnFormat
+  /** Why the column exists, in the words of whoever wrote the computation. */
+  help?: string
+  /** Shown in the collapsed table; the rest appear when a row is opened. */
+  primary?: boolean
+}
+
+export interface ReportDef {
+  id: number
+  tenant_id: number
+  name: string
+  kind: ReportKind
+  enabled: boolean
+  selector: Selector
+  period: ReportPeriod
+  options: ReportOptions
+  schedule: ReportSchedule
+  schedule_hour: number
+  next_run_at?: string
+  channel_id?: number
+  channel_name?: string
+  /** The most recent run, joined on by the server so a list of reports is also a list
+   *  of what each one last said. */
+  last_run?: ReportRun
+  created_at: string
+  updated_at: string
+  created_by?: string
+}
+
+export interface ReportRun {
+  id: number
+  tenant_id: number
+  /** Null once the definition is deleted. The run survives it: deleting the question
+   *  does not retract the answer. */
+  def_id?: number
+  name: string
+  kind: ReportKind
+  selector: Selector
+  options: ReportOptions
+  period_start: string
+  period_end: string
+  state: ReportRunState
+  trigger: string
+  started_at: string
+  finished_at?: string
+  duration_ms?: number
+  error?: string
+  /** The headline figures. Keys depend on the kind; the page reads the ones it knows
+   *  and ignores the rest, which is what lets a stored run outlive a schema change. */
+  summary: Record<string, unknown>
+  row_count: number
+  created_by?: string
+}
+
+export interface ReportRow {
+  id: number
+  run_id: number
+  device_id?: number
+  if_id?: number
+  /** The subject's name AS IT WAS. A device renamed after the run still reads under the
+   *  name the report was discussed under. */
+  subject: string
+  detail?: string
+  site_name?: string
+  role?: string
+  sort_key: number
+  metrics: Record<string, unknown>
+}
+
+export interface ReportKindInfo {
+  kind: ReportKind
+  label: string
+  subject_noun: string
+  columns: ReportColumn[]
+  defaults: ReportOptions
+}
+
+export interface ReportPeriodInfo {
+  period: ReportPeriod
+  label: string
+  /** What the window resolves to right now, so the editor can show what "last calendar
+   *  quarter" currently means instead of leaving it to be worked out. */
+  start: string
+  end: string
+}
+
+export interface ReportCatalog {
+  kinds: ReportKindInfo[]
+  periods: ReportPeriodInfo[]
+  schedules: ReportSchedule[]
+  capacity_metrics: string[]
+  /** False means nothing is running the schedule, which is a different thing from
+   *  nothing being scheduled. */
+  scheduler_running: boolean
+}
+
 export type ConfigKind = 'running' | 'startup'
 
 export type BackupOutcome = 'stored' | 'unchanged' | 'failed' | 'skipped'
@@ -1418,6 +1552,43 @@ export const api = {
   // which would put the estate's credentials into a promise chain and, on an error
   // path, into a logged message.
   configRawURL: (id: number) => `/api/v1/config/versions/${id}/raw`,
+
+  reportCatalog: () => get<ReportCatalog>('/reports/catalog'),
+  reportDefs: () => get<{ reports: ReportDef[] | null; scheduler_running: boolean }>(
+    '/reports/defs'),
+  saveReportDef: (body: Record<string, unknown>, id?: number) =>
+    id
+      ? put<ReportDef>(`/reports/defs/${id}`, body)
+      : post<ReportDef>('/reports/defs', body),
+  deleteReportDef: (id: number) => del<{ deleted: number }>(`/reports/defs/${id}`),
+  // A POST, and 202 rather than 200: the figures are not ready when this returns. The
+  // run row comes back so the page has something to poll instead of an operator having
+  // to guess whether the button worked.
+  runReport: (id: number, body: { period?: ReportPeriod; period_start?: string; period_end?: string } = {}) =>
+    post<{ run: ReportRun; note: string }>(`/reports/defs/${id}/run`, body),
+  reportRuns: (f: { kind?: ReportKind; state?: ReportRunState; def_id?: number; limit?: number } = {}) => {
+    const p = new URLSearchParams()
+    if (f.kind) p.set('kind', f.kind)
+    if (f.state) p.set('state', f.state)
+    if (f.def_id) p.set('def_id', String(f.def_id))
+    if (f.limit) p.set('limit', String(f.limit))
+    const q = p.toString()
+    return get<{ runs: ReportRun[] | null; total: number }>(`/reports/runs${q ? `?${q}` : ''}`)
+  },
+  reportRun: (id: number, limit = 200, offset = 0) =>
+    get<{
+      run: ReportRun
+      columns: ReportColumn[]
+      subject_noun: string
+      rows: ReportRow[] | null
+      total: number
+      period_label: string
+    }>(`/reports/runs/${id}?limit=${limit}&offset=${offset}`),
+  deleteReportRun: (id: number) => del<{ deleted: number }>(`/reports/runs/${id}`),
+  // A file download, so it is a URL and not a fetch: the browser names the file from
+  // Content-Disposition, and putting a CSV through the JSON helper would mean holding
+  // an estate's worth of rows in a string first.
+  reportExportURL: (id: number) => `/api/v1/reports/runs/${id}/export.csv`,
 
   pathTrace: (src: string, dst: string, startDeviceId?: number) => {
     const q = new URLSearchParams({ src, dst })

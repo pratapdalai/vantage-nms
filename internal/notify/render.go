@@ -239,3 +239,102 @@ func enrichInt(m map[string]any, key string) (int, bool) {
 	}
 	return 0, false
 }
+
+// renderReport is the message a finished report announces itself with.
+//
+// The headline figures are rendered here, once, in the operator's terms -- so that a
+// channel does not have to know what a 95th percentile is, and so that the same
+// sentence reaches a chat room, a mailbox and a webhook consumer. What it must not do
+// is reduce the report to one number: "availability 99.94%" invites the reader to stop
+// there, and the whole argument of this subsystem is that the figure means nothing
+// without its coverage beside it. So the message carries the denominator too, and then
+// a link, because the point of announcing a report is that somebody opens it.
+func renderReport(run model.ReportRun, baseURL string, now timeNow) model.Notification {
+	n := model.Notification{
+		Kind:        model.NotifyReportReady,
+		Severity:    model.SevInfo,
+		Title:       fmt.Sprintf("%s report ready: %s", run.Kind.Label(), run.Name),
+		ReportRunID: run.ID,
+		ReportKind:  string(run.Kind),
+		ReportRows:  run.RowCount,
+		At:          now(),
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Period: %s\n", run.PeriodLabel())
+	fmt.Fprintf(&b, "Subjects: %d\n", run.RowCount)
+
+	switch run.Kind {
+	case model.ReportAvailability:
+		if v, ok := summaryFloat(run.Summary, "mean_up_pct"); ok {
+			fmt.Fprintf(&b, "Mean availability: %s%%\n", trimFloat(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "worst_up_pct"); ok {
+			fmt.Fprintf(&b, "Worst device: %s%%\n", trimFloat(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "devices_no_data"); ok && v > 0 {
+			// Named before the failures, because a device nobody measured is a worse
+			// finding than a device that was measured and was down.
+			fmt.Fprintf(&b, "Not measured at all: %d device(s)\n", int(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "sla_missed"); ok {
+			target, _ := summaryFloat(run.Summary, "sla_target")
+			fmt.Fprintf(&b, "Below %s%%: %d device(s)\n", trimFloat(target), int(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "outages"); ok {
+			fmt.Fprintf(&b, "Outages: %d\n", int(v))
+		}
+	case model.ReportCapacity:
+		if v, ok := summaryFloat(run.Summary, "over_threshold"); ok {
+			threshold, _ := summaryFloat(run.Summary, "threshold_pct")
+			fmt.Fprintf(&b, "Already over %s%%: %d\n", trimFloat(threshold), int(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "within_90_days"); ok {
+			fmt.Fprintf(&b, "Projected to reach it within 90 days: %d\n", int(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "soonest_days"); ok {
+			fmt.Fprintf(&b, "Soonest: %s days\n", trimFloat(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "declined_to_project"); ok && v > 0 {
+			fmt.Fprintf(&b, "No projection offered for %d (not enough of a trend)\n", int(v))
+		}
+	case model.ReportInventory:
+		if v, ok := summaryFloat(run.Summary, "devices"); ok {
+			fmt.Fprintf(&b, "Devices: %d\n", int(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "silent"); ok && v > 0 {
+			fmt.Fprintf(&b, "Monitored but silent: %d\n", int(v))
+		}
+		if v, ok := summaryFloat(run.Summary, "no_serial"); ok && v > 0 {
+			fmt.Fprintf(&b, "No serial number recorded: %d\n", int(v))
+		}
+	}
+	n.Body = strings.TrimRight(b.String(), "\n")
+
+	if baseURL != "" {
+		n.URL = fmt.Sprintf("%s/reports/runs/%d", strings.TrimRight(baseURL, "/"), run.ID)
+	}
+	return n
+}
+
+// summaryFloat reads a number out of a run's summary.
+//
+// The summary is JSONB, so everything numeric arrives as a float64 when it has been
+// through the database and as whatever the computation produced when it has not. Both
+// paths reach this renderer -- a scheduled run announces the row it just wrote, a
+// re-announcement reads it back -- so both are handled rather than one being assumed.
+func summaryFloat(summary map[string]any, key string) (float64, bool) {
+	v, ok := summary[key]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	}
+	return 0, false
+}
