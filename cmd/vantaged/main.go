@@ -224,12 +224,23 @@ func run() error {
 	// is attached to alerting: with delivery off the obligation is still recorded.
 	reportSvc := reporting.New(st, cfg.Reporting, log.With("subsystem", "reporting"))
 	reportSvc.SetAnnouncer(notifyEnq)
+	reportSvc.SetSLAAnnouncer(notifyEnq)
 	if cfg.Reporting.Enabled {
 		go reportSvc.Run(ctx)
+		// Service level objectives evaluate on their own loop, at their own much
+		// shorter cadence. They share the reporting service because they share its
+		// measurement -- an objective and an availability report over one scope must
+		// not be able to produce two numbers -- but they do not share its schedule: a
+		// report is evidence and runs monthly, while an error budget is only useful
+		// while there is still some of it left.
+		go reportSvc.RunSLA(ctx)
 	} else {
 		log.Info("scheduled reports are off",
 			"enable", "set reporting.enabled",
 			"note", "reports can still be run by hand from the UI or the API")
+		log.Info("service level objectives are not being evaluated",
+			"enable", "set reporting.enabled",
+			"note", "objectives can still be saved and evaluated by hand from the UI or the API")
 	}
 
 	// --- Configuration push --------------------------------------------------

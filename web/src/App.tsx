@@ -23,6 +23,8 @@ import { PathTracePage } from './pages/PathTrace'
 import { SettingsPage } from './pages/Settings'
 import { ReportsPage } from './pages/Reports'
 import { ReportRunPage } from './pages/ReportRun'
+import { SLAPage } from './pages/SLA'
+import { SLAObjectivePage } from './pages/SLAObjective'
 import { AuditPage } from './pages/Audit'
 import { UsersPage } from './pages/Users'
 
@@ -134,6 +136,8 @@ export function App() {
         <Route path="/maintenance" element={<MaintenancePage />} />
         <Route path="/reports" element={<ReportsPage user={user} />} />
         <Route path="/reports/runs/:id" element={<ReportRunPage user={user} />} />
+        <Route path="/sla" element={<SLAPage user={user} />} />
+        <Route path="/sla/:id" element={<SLAObjectivePage user={user} />} />
         <Route path="/accounts" element={<UsersPage me={user} />} />
         <Route path="/audit" element={<AuditPage user={user} />} />
         <Route path="/settings" element={<SettingsPage user={user} />} />

@@ -736,13 +736,26 @@ expect "removes the opt-in route again" 200
 sql "DELETE FROM maintenance_windows WHERE name LIKE '${MARK}%'" >/dev/null
 
 # --- outside the route's scope ---
-sql "DELETE FROM alerts" >/dev/null
-sql "DELETE FROM events WHERE source_ip = '${DEV_IP}'" >/dev/null
-: > "$SINK_OUT"
-
+#
+# The route is narrowed BEFORE anything is cleared, for the same reason the maintenance
+# section above opens its window first, and against the same race.
+#
+# Clearing first leaves a gap in which the route is still wide: an event already in the
+# ingest queue can be flushed into the table just after the DELETE meant to remove it,
+# raise an alert in a cycle evaluated while the selector still matched everything, and be
+# delivered into the sink this check has just truncated. The claim under test is "an
+# alert on a device outside the scope is not delivered", so the scope has to be narrow
+# before anything can arise. Narrow it, let a full cycle pass so that anything in flight
+# is judged against the narrow selector, clear again, and only then create the condition.
 req PUT "/notify/routes/${ROUTE_ID}" "{\"channel_id\":${CH_WEBHOOK},\"name\":\"${MARK}-route\",
   \"min_severity\":\"info\",\"group_window_sec\":0,\"selector\":{\"device_ids\":[999999]}}"
 expect "narrows the route to a device that is not ours" 200
+
+sql "DELETE FROM alerts" >/dev/null
+sql "DELETE FROM events WHERE source_ip = '${DEV_IP}'" >/dev/null
+cycles 1
+sql "DELETE FROM alerts" >/dev/null
+: > "$SINK_OUT"
 
 log_from "<189>$(bsd_now) ${MARK}-core 2004: %SYS-5-CONFIG_I: HARNESSFIRE configured from console"
 cycles 2

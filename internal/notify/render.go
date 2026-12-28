@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/model"
 )
@@ -238,6 +239,97 @@ func enrichInt(m map[string]any, key string) (int, bool) {
 		return int(v), true
 	}
 	return 0, false
+}
+
+// renderSLA is the message a breach or a warning announces itself with.
+//
+// The budget is the headline, not the percentage, and that ordering is the one editorial
+// decision in this function. "Availability fell to 99.82%" invites a reader to compare it
+// with 99.9% and conclude that it is nearly fine; "3h11m of the 43m budget spent" is the
+// same fact in a form that cannot be read as nearly fine. The percentage follows, because
+// that is the number in the contract.
+//
+// A warning says what is left and when it runs out. A breach says by how much it was
+// exceeded. Neither is sent more than once per period -- see the unique index in 0017 --
+// and neither goes to a paging channel.
+func renderSLA(kind model.NotifyKind, obj model.SLAObjective, p model.SLAPeriod,
+	baseURL string, now timeNow) model.Notification {
+
+	n := model.Notification{
+		Kind: kind,
+		// Warning on a breach, not critical. This is deliberate and is the same
+		// judgement the kind's own comment makes: the outages that spent the budget have
+		// each already alerted at their own severity, and an accounting consequence of
+		// alerts already raised does not outrank them. A breach that arrived as
+		// critical would be the loudest message in the product for something nobody can
+		// act on in the next five minutes.
+		Severity:       model.SevWarning,
+		SLAPeriodID:    p.ID,
+		SLAObjective:   obj.Name,
+		SLATarget:      p.TargetPct,
+		SLAAttained:    p.AttainedPct,
+		SLABudgetSec:   p.BudgetSec,
+		SLAConsumedSec: p.ConsumedSec,
+		SLAPeriodLabel: p.Label(),
+		At:             now(),
+	}
+	if kind == model.NotifySLARisk {
+		n.Severity = model.SevInfo
+	}
+
+	var b strings.Builder
+	if kind == model.NotifySLABreach {
+		n.Title = fmt.Sprintf("SLA breached: %s (%s)", obj.Name, p.Label())
+		fmt.Fprintf(&b, "Error budget: %s of %s spent.\n",
+			model.ShortDuration(p.Consumed()), model.ShortDuration(p.Budget()))
+		if over := p.ConsumedSec - p.BudgetSec; over > 0 {
+			fmt.Fprintf(&b, "Exceeded by %s.\n",
+				model.ShortDuration(time.Duration(over)*time.Second))
+		}
+	} else {
+		n.Title = fmt.Sprintf("SLA at risk: %s (%s)", obj.Name, p.Label())
+		fmt.Fprintf(&b, "Error budget: %s of %s spent, %s left.\n",
+			model.ShortDuration(p.Consumed()), model.ShortDuration(p.Budget()),
+			model.ShortDuration(p.Remaining()))
+		if p.BurnRate != nil {
+			fmt.Fprintf(&b, "Burning at %sx the sustainable rate.\n", trimFloat(*p.BurnRate))
+		}
+		if p.ExhaustsAt != nil {
+			fmt.Fprintf(&b, "On course to run out on %s, before the period ends.\n",
+				p.ExhaustsAt.UTC().Format("2 Jan 15:04 MST"))
+		}
+	}
+
+	if p.AttainedPct != nil {
+		fmt.Fprintf(&b, "Availability: %s%% against a target of %s%%.\n",
+			trimFloat(*p.AttainedPct), trimFloat(p.TargetPct))
+	}
+	// The denominator travels with the number, here as everywhere. A message that says
+	// "99.82%" without saying how much of the period was watched is the message that
+	// gets quoted back during the contract review.
+	fmt.Fprintf(&b, "Measured: %s%% of the period, across %d device(s).\n",
+		trimFloat(p.CoveragePct), p.Devices)
+	if p.DevicesMissing > 0 {
+		fmt.Fprintf(&b, "Not measured at all: %d device(s).\n", p.DevicesMissing)
+	}
+	if p.WorstDevice != "" && p.WorstPct != nil {
+		fmt.Fprintf(&b, "Worst device: %s at %s%%.\n", p.WorstDevice, trimFloat(*p.WorstPct))
+	}
+	if p.MaintenanceSec > 0 || p.DependencySec > 0 {
+		// Named explicitly, because these are the two exclusions that made the figure
+		// better than the raw downtime, and a reader who cannot see them cannot defend
+		// the number.
+		fmt.Fprintf(&b, "Excluded: %s planned, %s attributed upstream.\n",
+			model.ShortDuration(time.Duration(p.MaintenanceSec)*time.Second),
+			model.ShortDuration(time.Duration(p.DependencySec)*time.Second))
+	}
+
+	if baseURL != "" {
+		n.URL = fmt.Sprintf("%s/sla/%d", strings.TrimRight(baseURL, "/"), obj.ID)
+		fmt.Fprintf(&b, "\n%s", n.URL)
+	}
+	n.Body = strings.TrimRight(b.String(), "\n")
+	return n
 }
 
 // renderReport is the message a finished report announces itself with.

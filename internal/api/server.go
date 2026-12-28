@@ -202,6 +202,18 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/reports/runs/{id}", s.handleGetReportRun)
 			priv.Get("/reports/runs/{id}/export.csv", s.handleExportReportRun)
 
+			// Service levels. Open to any signed-in reader for the same reason reports
+			// are: there are no secrets in an availability percentage, and a commitment
+			// only operators can see is one that gets screenshotted into an email. The
+			// export is a read because the figures are already readable; who took a
+			// copy is recorded, because an SLA export is the one that ends up attached
+			// to an invoice dispute.
+			priv.Get("/sla/catalog", s.handleSLACatalog)
+			priv.Get("/sla/overview", s.handleSLAOverview)
+			priv.Get("/sla/objectives", s.handleListSLAObjectives)
+			priv.Get("/sla/objectives/{id}", s.handleGetSLAObjective)
+			priv.Get("/sla/periods/{id}/export.csv", s.handleExportSLAPeriod)
+
 			priv.Get("/discovery/jobs", s.handleListDiscoveryJobs)
 			priv.Get("/discovery/jobs/{id}", s.handleGetDiscoveryJob)
 
@@ -272,6 +284,18 @@ func (s *Server) routes() chi.Router {
 				wr.Post("/reports/defs/{id}/run", s.handleRunReport)
 				// Deleting a run deletes evidence somebody may have quoted.
 				wr.Delete("/reports/runs/{id}", s.handleDeleteReportRun)
+
+				// Saving an objective decides what this product will call a breach --
+				// the target, the scope, and which downtime counts. That is the same
+				// judgement as saving a report, only with a contract behind it, so it
+				// sits at the same tier.
+				wr.Post("/sla/objectives", s.handleSaveSLAObjective)
+				wr.Put("/sla/objectives/{id}", s.handleSaveSLAObjective)
+				wr.Delete("/sla/objectives/{id}", s.handleDeleteSLAObjective)
+				// Re-evaluating is a write not because it is expensive but because it
+				// writes a period, and it can be the act that first records a breach and
+				// sends the message announcing it. A browser prefetch must not do that.
+				wr.Post("/sla/objectives/{id}/evaluate", s.handleEvaluateSLAObjective)
 
 				// PLANNING a configuration change, not applying one. It logs in to
 				// every device in scope and reads the configuration, so it is a write

@@ -68,6 +68,13 @@ const (
 	AuditReportRunDelete = "report.run.delete"
 	AuditReportExport    = "report.export"
 
+	// Service levels. Separate from reporting because the two answer different
+	// questions and an investigation into "why did this month look fine" starts here.
+	AuditSLASave     = "sla.save"
+	AuditSLADelete   = "sla.delete"
+	AuditSLAEvaluate = "sla.evaluate"
+	AuditSLAExport   = "sla.export"
+
 	// Configuration push. The only actions in this product that CHANGE the network,
 	// and so the only ones whose audit rows are the record of an event rather than of
 	// a decision about one. Every stage is recorded separately on purpose: who asked
@@ -95,6 +102,7 @@ const (
 	AuditCatConfig      = "configuration"
 	AuditCatNotify      = "notifications"
 	AuditCatReporting   = "reporting"
+	AuditCatSLA         = "service levels"
 	// Separate from "configuration", which is about reading and storing what a device
 	// holds. This category is about changing it, and somebody auditing a change window
 	// wants that on its own rather than mixed in with four hundred nightly backups.
@@ -180,6 +188,21 @@ var auditActions = map[string]AuditActionInfo{
 	// availability numbers to the customer, and which run were they from" is a
 	// question with a right answer.
 	AuditReportExport: {AuditReportExport, "Exported a report", AuditCatReporting, false, false},
+
+	// Saving an objective sets what the product will call a breach. Marked as
+	// silencing for the same reason a report is, only more so: lowering a target,
+	// widening an exclusion or dropping the coverage floor all turn a missed month into
+	// a met one, leave the figures looking impeccable, and leave no other trace. This
+	// row is the only place the change is visible afterwards.
+	AuditSLASave:   {AuditSLASave, "Created or changed a service level objective", AuditCatSLA, false, true},
+	AuditSLADelete: {AuditSLADelete, "Deleted a service level objective", AuditCatSLA, false, true},
+	// Re-evaluating recomputes an open period from the samples. It cannot change a
+	// closed one, which is the point of closing them, but "who recomputed this and
+	// when" is the first question asked when a figure moves between two readings.
+	AuditSLAEvaluate: {AuditSLAEvaluate, "Re-evaluated a service level objective", AuditCatSLA, false, false},
+	// An export leaves the building, and an SLA export is the one that gets attached
+	// to an invoice dispute.
+	AuditSLAExport: {AuditSLAExport, "Exported service level figures", AuditCatSLA, false, false},
 
 	// A template is a body of configuration that will be sent to devices, and it may
 	// carry credentials, so saving one is both a security action and a change to what a

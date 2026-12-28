@@ -214,6 +214,17 @@ reporting:
   # would otherwise write a row per interface per run, which is how a reporting table
   # outgrows the metrics it reports on.
   max_rows: 20000
+  # How often SERVICE LEVEL OBJECTIVES are re-evaluated, which is deliberately far
+  # shorter than the schedule above and is governed by the same `enabled` switch.
+  #
+  # The difference is what the two produce. A report's output is evidence, and evidence
+  # does not go stale: last November is still last November. An objective's output is an
+  # error budget, and a budget is only useful while there is some of it left — a figure
+  # recomputed monthly tells you on the 1st of December that you blew November, which is
+  # a fact nobody can act on. Five minutes keeps the page within one cycle of the
+  # samples, at a cost of one availability query set per objective over a scope that is
+  # usually a fraction of the estate.
+  sla_tick: 5m
 
 # --- Configuration push -------------------------------------------------------
 #

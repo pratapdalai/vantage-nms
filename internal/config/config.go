@@ -448,6 +448,7 @@ func Load(path string) (Config, error) {
 	envDur("VANTAGE_REPORTING_TICK", &cfg.Reporting.Tick)
 	envDur("VANTAGE_REPORTING_TIMEOUT", &cfg.Reporting.Timeout)
 	envInt("VANTAGE_REPORTING_MAX_ROWS", &cfg.Reporting.MaxRows)
+	envDur("VANTAGE_REPORTING_SLA_TICK", &cfg.Reporting.SLATick)
 
 	envBool("VANTAGE_SYSLOG_ENABLED", &cfg.Syslog.Enabled)
 	envStr("VANTAGE_SYSLOG_LISTEN", &cfg.Syslog.Listen)

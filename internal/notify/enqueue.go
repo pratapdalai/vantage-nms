@@ -357,6 +357,55 @@ func (e *Enqueuer) AnnounceReport(ctx context.Context, channelID int64, run mode
 	return err
 }
 
+// AnnounceSLA records that a service level objective has breached, or is on course to.
+//
+// Addressed to the channel the objective names, like a report and a push, and refused on
+// a paging channel -- which for this kind is the most considered of the three refusals.
+//
+// The instinct is that a breached SLA is exactly what a pager is for. It is not. Every
+// outage that spent the budget already paged, at its own severity, through the alerting
+// engine, within seconds of happening. A breach is the ARITHMETIC on those pages: it adds
+// up what was already reported and says the total has crossed a line in a contract.
+// Paging a second time for the sum of pages already sent teaches an on-call engineer
+// that this product pages for bookkeeping, and the next real page is the one that gets
+// ignored. The breach goes where the team plans, because what it needs is a decision
+// about next month, not somebody waking up.
+//
+// At most one message per objective per period per kind. The evaluator checks breached_at
+// and risk_notified_at before calling this, and the unique index in 0017 makes the
+// duplicate impossible when two collectors check at once -- which is why a conflict here
+// is not an error.
+func (e *Enqueuer) AnnounceSLA(ctx context.Context, channelID int64, kind model.NotifyKind,
+	obj model.SLAObjective, period model.SLAPeriod) error {
+
+	ch, err := e.st.GetChannel(ctx, obj.TenantID, channelID)
+	if err != nil {
+		return err
+	}
+	if !ch.Enabled {
+		// Not an error. Somebody turned the channel off; the period is recorded either
+		// way and the page still shows the breach.
+		return nil
+	}
+	if ch.Kind.Paging() {
+		return fmt.Errorf(
+			"a %s channel pages someone; a service level breach must not be delivered to it", ch.Kind)
+	}
+
+	n := renderSLA(kind, obj, period, e.cfg.BaseURL, time.Now)
+	periodID := period.ID
+	_, _, err = e.st.Enqueue(ctx, model.OutboxItem{
+		TenantID:      obj.TenantID,
+		ChannelID:     channelID,
+		Kind:          kind,
+		Severity:      n.Severity,
+		SLAPeriodID:   &periodID,
+		Payload:       n,
+		NextAttemptAt: time.Now(),
+	})
+	return err
+}
+
 // AnnouncePush records the obligation to tell somebody about a finished configuration
 // change.
 //

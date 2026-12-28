@@ -25,6 +25,12 @@ const nav: { group: string; items: NavItem[] }[] = [
     // "how did last month actually go" -- is asked in the same sitting as "what is
     // broken now", by the same person, and usually because somebody upstairs asked.
     { to: '/reports', label: 'Reports', glyph: '▥' },
+    // Beside Reports, because they are built from the same measurement -- but its own
+    // entry, because they answer different questions. A report says what last month was;
+    // an objective says whether this month is going wrong while there is still time to
+    // act on the answer, and burying that under a reporting tab would make the one
+    // forward-looking page in the product the hardest to find.
+    { to: '/sla', label: 'Service levels', glyph: '◫' },
   ]},
   { group: 'Configure', items: [
     { to: '/discovery', label: 'Discovery', glyph: '◎' },

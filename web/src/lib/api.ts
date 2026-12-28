@@ -1283,6 +1283,149 @@ export interface ReportRun {
   created_by?: string
 }
 
+// --- Service levels --------------------------------------------------------
+//
+// An objective is a commitment tracked while it can still be kept; a period is one
+// window of it, and a closed period is evidence that never changes again. The figures
+// that can be absent are typed as optional rather than defaulted to zero on purpose:
+// zero per cent available and "nobody measured" are opposite findings, and a page that
+// renders the second as the first invents an outage.
+
+export type SLAWindow = 'calendar_month' | 'calendar_quarter' | 'rolling_30d'
+export type SLAAggregate = 'fleet' | 'per_device'
+export type SLACompliance = 'meeting' | 'at_risk' | 'breached' | 'uncertified' | 'no_data'
+export type SLAPeriodState = 'open' | 'closed'
+
+export interface SLAObjective {
+  id: number
+  tenant_id: number
+  name: string
+  description?: string
+  enabled: boolean
+  selector: Selector
+  window: SLAWindow
+  aggregate: SLAAggregate
+  target_pct: number
+  exclude_maintenance: boolean
+  attribute_dependencies: boolean
+  /** The share of a period that must have been measured before attainment becomes a
+   *  verdict rather than a figure. */
+  min_coverage_pct: number
+  channel_id?: number
+  channel_name?: string
+  /** The newest period, joined on by the server so a list of commitments is also a list
+   *  of whether each is being kept. */
+  current?: SLAPeriod
+  created_at: string
+  updated_at: string
+  created_by?: string
+}
+
+export interface SLAPeriod {
+  id: number
+  tenant_id: number
+  objective_id: number
+  /** Snapshotted from the objective, not joined: a period that reads "met 99.9%" when
+   *  the target has since been lowered to 99% is not evidence of anything. */
+  name: string
+  window: SLAWindow
+  aggregate: SLAAggregate
+  target_pct: number
+  period_start: string
+  period_end: string
+  state: SLAPeriodState
+  /** Null when there was nothing to measure. Never render it as zero. */
+  attained_pct: number | null
+  coverage_pct: number
+  compliance: SLACompliance
+  budget_sec: number
+  consumed_sec: number
+  remaining_sec: number
+  /** Consumption against elapsed time, normalised so 1.0 is exactly on course to
+   *  exhaust the budget as the period ends. Absent until enough of the period has
+   *  passed for a straight line through it to mean anything. */
+  burn_rate?: number
+  exhausts_at?: string
+  down_sec: number
+  dependency_sec: number
+  maintenance_sec: number
+  unknown_sec: number
+  devices: number
+  devices_measured: number
+  devices_missing: number
+  outages: number
+  worst_device?: string
+  worst_pct?: number | null
+  breached_at?: string
+  risk_notified_at?: string
+  evaluated_at: string
+  note?: string
+}
+
+export interface SLADevicePeriod {
+  id: number
+  period_id: number
+  device_id?: number
+  /** The hostname AS IT WAS. A device deleted after a bad month does not take the
+   *  evidence of that month with it. */
+  hostname: string
+  site_name?: string
+  role?: string
+  up_pct: number | null
+  coverage_pct: number
+  met: boolean | null
+  down_sec: number
+  dependency_sec: number
+  maintenance_sec: number
+  unknown_sec: number
+  outages: number
+  longest_sec: number
+  mttr_sec: number
+  root_causes?: string
+}
+
+export interface SLAHistory {
+  objective: SLAObjective
+  /** Oldest first, for the chart. */
+  periods: SLAPeriod[] | null
+  current?: SLAPeriod
+  devices: SLADevicePeriod[] | null
+  met_periods: number
+  closed_periods: number
+}
+
+export interface SLAOverview {
+  objectives: number
+  enabled: number
+  meeting: number
+  at_risk: number
+  breached: number
+  uncertified: number
+  no_data: number
+  evaluated_at?: string
+}
+
+export interface SLACatalog {
+  windows: {
+    window: SLAWindow
+    label: string
+    rolling: boolean
+    start: string
+    end: string
+    period_label: string
+    /** What the default target actually buys over this window, in minutes. A target is
+     *  an abstraction until somebody sees that three nines over a month is 43m12s. */
+    budget_at_default_target: string
+  }[]
+  aggregates: { aggregate: SLAAggregate; label: string }[]
+  compliance: { state: SLACompliance; label: string; bad: boolean }[]
+  defaults: SLAObjective
+  min_target: number
+  max_target: number
+  default_coverage: number
+  evaluator_running: boolean
+}
+
 export interface ReportRow {
   id: number
   run_id: number
@@ -1750,6 +1893,19 @@ export const api = {
     const q = p.toString()
     return get<{ runs: ReportRun[] | null; total: number }>(`/reports/runs${q ? `?${q}` : ''}`)
   },
+  slaCatalog: () => get<SLACatalog>('/sla/catalog'),
+  slaOverview: () => get<{ overview: SLAOverview; evaluator_running: boolean }>('/sla/overview'),
+  slaObjectives: () => get<{ objectives: SLAObjective[] | null; evaluator_running: boolean }>(
+    '/sla/objectives'),
+  slaObjective: (id: number, periods = 24) =>
+    get<SLAHistory>(`/sla/objectives/${id}?periods=${periods}`),
+  saveSLAObjective: (body: Record<string, unknown>, id?: number) =>
+    id ? put<SLAObjective>(`/sla/objectives/${id}`, body)
+       : post<SLAObjective>('/sla/objectives', body),
+  deleteSLAObjective: (id: number) => del<void>(`/sla/objectives/${id}`),
+  evaluateSLAObjective: (id: number) => post<SLAPeriod>(`/sla/objectives/${id}/evaluate`),
+  slaExportURL: (periodID: number) => `/api/v1/sla/periods/${periodID}/export.csv`,
+
   reportRun: (id: number, limit = 200, offset = 0) =>
     get<{
       run: ReportRun

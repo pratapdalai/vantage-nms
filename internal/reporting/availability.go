@@ -88,6 +88,19 @@ type Availability struct {
 	SLAMet     *bool
 	RootCauses []string
 
+	// Countable and UpFor are the denominator and numerator the percentage came from.
+	//
+	// They are carried rather than re-derived because an objective aggregated across a
+	// fleet needs sum(UpFor)/sum(Countable), and deriving that from UpPct and the
+	// durations beside it means a second implementation of the exclusion rules living
+	// in whatever calls this. Two implementations of one denominator is how a product
+	// ends up with an SLA page and an availability report that disagree about the same
+	// month, which is the one failure this subsystem cannot afford.
+	//
+	// Both are zero on a NoData row, where there was no denominator to speak of.
+	Countable time.Duration
+	UpFor     time.Duration
+
 	// NoData marks a device the report could say nothing about. It is kept as a row
 	// rather than dropped: a monitored device with no measurements is the most
 	// important thing an availability report can tell anybody, and a product that
@@ -185,6 +198,8 @@ func ComputeAvailability(in AvailabilityInput) Availability {
 	if upFor < 0 {
 		upFor = 0
 	}
+	a.Countable = denominator
+	a.UpFor = upFor
 	a.UpPct = pct(upFor, denominator)
 
 	if in.Options.SLATarget > 0 {

@@ -183,7 +183,7 @@ func (r NotifyRoute) WantsKind(kind NotifyKind) bool {
 		return r.OnAck
 	case NotifyIncidentOpen, NotifyIncidentResolve:
 		return r.OnIncident
-	case NotifyTest, NotifyReportReady, NotifyPushFinished:
+	case NotifyTest, NotifyReportReady, NotifyPushFinished, NotifySLABreach, NotifySLARisk:
 		// Addressed, not matched. A test is sent to a channel by a person who just
 		// asked for it, and refusing it because the route filters on severity would
 		// teach the operator that the button is broken; a report is sent to the
@@ -220,7 +220,24 @@ const (
 	// that cries wolf before the alerting does. The change is announced where people
 	// read, and the alerts it causes page on their own.
 	NotifyPushFinished NotifyKind = "push.finished"
-	NotifyTest         NotifyKind = "test"
+	// NotifySLABreach says an error budget has been spent. It is addressed like a
+	// report rather than routed like a fault, and it is deliberately NOT allowed to
+	// page, which deserves an argument because the instinct runs the other way.
+	//
+	// A breach is a fact about a period that has already happened. By the time the
+	// budget is gone the outages that spent it have each already paged on their own,
+	// through the alerting engine, in seconds -- and paging a second time for the
+	// accounting consequence of pages already sent is how a product teaches an on-call
+	// engineer that its pages are not worth reading. The breach goes where the team
+	// does its planning, because what it requires is a decision about the next period,
+	// not somebody waking up.
+	NotifySLABreach NotifyKind = "sla.breach"
+	// NotifySLARisk says a budget is on course to be spent before the period ends. It
+	// is the only forward-looking thing this product sends, and the one message here
+	// that can still change an outcome: there is time left to act, which is the whole
+	// reason for tracking a budget rather than reporting a month in arrears.
+	NotifySLARisk NotifyKind = "sla.at_risk"
+	NotifyTest    NotifyKind = "test"
 )
 
 // Addressed reports whether this kind goes to a channel somebody named rather than to
@@ -228,7 +245,8 @@ const (
 // decide which of many faults reach a destination, and neither of these is one of many
 // faults.
 func (k NotifyKind) Addressed() bool {
-	return k == NotifyTest || k == NotifyReportReady || k == NotifyPushFinished
+	return k == NotifyTest || k == NotifyReportReady || k == NotifyPushFinished ||
+		k == NotifySLABreach || k == NotifySLARisk
 }
 
 // Resolving reports whether the kind closes something rather than opening it. The
@@ -307,6 +325,18 @@ type Notification struct {
 	DevicesChanged int    `json:"devices_changed,omitempty"`
 	DevicesFailed  int    `json:"devices_failed,omitempty"`
 
+	// SLAPeriodID and the fields beside it are set on a breach or a warning. The
+	// attainment is carried as a pointer for the same reason the period stores it that
+	// way: an objective nobody could measure has no attainment, and a webhook consumer
+	// that reads a zero there would publish an outage that never happened.
+	SLAPeriodID    int64    `json:"sla_period_id,omitempty"`
+	SLAObjective   string   `json:"sla_objective,omitempty"`
+	SLATarget      float64  `json:"sla_target,omitempty"`
+	SLAAttained    *float64 `json:"sla_attained,omitempty"`
+	SLABudgetSec   int64    `json:"sla_budget_sec,omitempty"`
+	SLAConsumedSec int64    `json:"sla_consumed_sec,omitempty"`
+	SLAPeriodLabel string   `json:"sla_period_label,omitempty"`
+
 	// URL is a deep link back into this product, so the message is a starting point
 	// rather than a dead end.
 	URL string `json:"url,omitempty"`
@@ -331,6 +361,7 @@ type OutboxItem struct {
 	IncidentID  *int64   `json:"incident_id,omitempty"`
 	ReportRunID *int64   `json:"report_run_id,omitempty"`
 	PushJobID   *int64   `json:"push_job_id,omitempty"`
+	SLAPeriodID *int64   `json:"sla_period_id,omitempty"`
 	DeviceID    *int64   `json:"device_id,omitempty"`
 	Severity    Severity `json:"severity"`
 

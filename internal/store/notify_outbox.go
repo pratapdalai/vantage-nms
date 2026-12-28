@@ -33,13 +33,14 @@ func (s *Store) Enqueue(ctx context.Context, it model.OutboxItem) (int64, bool, 
 	err = s.pool.QueryRow(ctx, `
 		INSERT INTO notify_outbox
 		    (tenant_id, channel_id, route_id, kind, dedup_key, alert_id, incident_id,
-		     report_run_id, push_job_id, device_id, severity, payload, next_attempt_at)
-		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		     report_run_id, push_job_id, sla_period_id, device_id, severity, payload,
+		     next_attempt_at)
+		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT DO NOTHING
 		RETURNING id`,
 		it.TenantID, it.ChannelID, it.RouteID, string(it.Kind), it.DedupKey,
-		it.AlertID, it.IncidentID, it.ReportRunID, it.PushJobID, it.DeviceID,
-		string(it.Severity), payload, it.NextAttemptAt).Scan(&id)
+		it.AlertID, it.IncidentID, it.ReportRunID, it.PushJobID, it.SLAPeriodID,
+		it.DeviceID, string(it.Severity), payload, it.NextAttemptAt).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}

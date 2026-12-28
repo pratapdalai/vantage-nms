@@ -58,6 +58,14 @@ type Config struct {
 	// with no top-N set would otherwise write a row per interface per run, which is
 	// how a reporting table outgrows the metrics it reports on.
 	MaxRows int `yaml:"max_rows"`
+
+	// SLATick is how often service level objectives are re-evaluated, and it is
+	// deliberately much shorter than a report's schedule. A report's output is
+	// evidence, which does not go stale; an objective's output is an error budget,
+	// which is only useful while there is still some of it left. Five minutes keeps the
+	// page within one cycle of the samples at a cost of one availability query set per
+	// objective -- over a scope that is usually a fraction of the estate.
+	SLATick time.Duration `yaml:"sla_tick"`
 }
 
 // DefaultConfig is off, like every subsystem that does work nobody asked for yet.
@@ -67,6 +75,7 @@ func DefaultConfig() Config {
 		Tick:    5 * time.Minute,
 		Timeout: 10 * time.Minute,
 		MaxRows: 20000,
+		SLATick: 5 * time.Minute,
 	}
 }
 
@@ -86,6 +95,9 @@ type Service struct {
 	cfg       Config
 	log       *slog.Logger
 	announcer Announcer
+	// sla is the breach/warning announcer, separate from announcer because the payload
+	// is a period rather than a run. See SLAAnnouncer.
+	sla SLAAnnouncer
 }
 
 // New builds the service.
@@ -98,6 +110,9 @@ func New(st *store.Store, cfg Config, log *slog.Logger) *Service {
 	}
 	if cfg.MaxRows <= 0 {
 		cfg.MaxRows = 20000
+	}
+	if cfg.SLATick <= 0 {
+		cfg.SLATick = 5 * time.Minute
 	}
 	return &Service{st: st, cfg: cfg, log: log}
 }
@@ -310,59 +325,15 @@ func deviceIDs(devices []model.Device) []int64 {
 func (s *Service) availability(ctx context.Context, tenantID int64, run model.ReportRun,
 	devices []model.Device, sites map[int64]string, window Interval) ([]model.ReportRow, map[string]any, error) {
 
-	ids := deviceIDs(devices)
-
-	counts, err := s.st.ReachabilityCounts(ctx, tenantID, ids, window.Start, window.End)
+	m, err := s.measure(ctx, tenantID, devices, window)
 	if err != nil {
-		return nil, nil, fmt.Errorf("counting poll cycles: %w", err)
-	}
-	outages, err := s.st.ReachabilityOutages(ctx, tenantID, ids, window.Start, window.End)
-	if err != nil {
-		return nil, nil, fmt.Errorf("reading outages: %w", err)
-	}
-	suppressed, err := s.st.DependencySuppressed(ctx, tenantID, ids, window.Start, window.End)
-	if err != nil {
-		return nil, nil, fmt.Errorf("reading attributed downtime: %w", err)
-	}
-	maintenance, err := s.maintenanceByDevice(ctx, tenantID, devices, window)
-	if err != nil {
-		return nil, nil, fmt.Errorf("reading maintenance windows: %w", err)
-	}
-
-	countByDevice := map[int64]store.ReachabilityCount{}
-	for _, c := range counts {
-		countByDevice[c.DeviceID] = c
-	}
-	outagesByDevice := map[int64][]Interval{}
-	for _, o := range outages {
-		outagesByDevice[o.DeviceID] = append(outagesByDevice[o.DeviceID],
-			Interval{Start: o.Start, End: o.End})
-	}
-	depByDevice := map[int64][]Interval{}
-	causesByDevice := map[int64][]string{}
-	for _, iv := range suppressed {
-		depByDevice[iv.DeviceID] = append(depByDevice[iv.DeviceID],
-			Interval{Start: iv.Start, End: iv.End})
-		if iv.RootCause != "" {
-			causesByDevice[iv.DeviceID] = append(causesByDevice[iv.DeviceID], iv.RootCause)
-		}
+		return nil, nil, err
 	}
 
 	rows := make([]model.ReportRow, 0, len(devices))
 	figures := make([]Availability, 0, len(devices))
 	for _, d := range devices {
-		c := countByDevice[d.ID]
-		a := ComputeAvailability(AvailabilityInput{
-			Device:          d,
-			Window:          window,
-			PollIntervalSec: c.PollIntervalSec,
-			SeenBuckets:     c.SeenBuckets,
-			Outages:         outagesByDevice[d.ID],
-			Maintenance:     maintenance[d.ID],
-			Dependency:      depByDevice[d.ID],
-			RootCauses:      causesByDevice[d.ID],
-			Options:         run.Options,
-		})
+		a := ComputeAvailability(m.inputFor(d, window, run.Options))
 		figures = append(figures, a)
 		rows = append(rows, a.Row(d, sites[siteOf(d)]))
 	}
@@ -370,6 +341,87 @@ func (s *Service) availability(ctx context.Context, tenantID int64, run model.Re
 	summary := AvailabilitySummary(figures, run.Options)
 	summary["period_days"] = int(window.Duration().Hours() / 24)
 	return s.trim(rows, run.Options), summary, nil
+}
+
+// measurements is everything ComputeAvailability needs about a set of devices over a
+// window, gathered once.
+//
+// This is extracted rather than inlined into the availability report because the service
+// level evaluator needs exactly the same four things over exactly the same window, and
+// two gatherings of the same measurements is how an SLA page and an availability report
+// come to disagree about the same month. There is one query set, so there is one answer.
+type measurements struct {
+	counts      map[int64]store.ReachabilityCount
+	outages     map[int64][]Interval
+	dependency  map[int64][]Interval
+	rootCauses  map[int64][]string
+	maintenance map[int64][]Interval
+}
+
+// inputFor assembles one device's input. The options come from the caller, because an
+// objective and a report may legitimately apply different exclusions to the same
+// measurements -- what they may not do is measure differently.
+func (m measurements) inputFor(d model.Device, window Interval, opts model.ReportOptions) AvailabilityInput {
+	c := m.counts[d.ID]
+	return AvailabilityInput{
+		Device:          d,
+		Window:          window,
+		PollIntervalSec: c.PollIntervalSec,
+		SeenBuckets:     c.SeenBuckets,
+		Outages:         m.outages[d.ID],
+		Maintenance:     m.maintenance[d.ID],
+		Dependency:      m.dependency[d.ID],
+		RootCauses:      m.rootCauses[d.ID],
+		Options:         opts,
+	}
+}
+
+// measure gathers the four measurements for a set of devices over a window.
+func (s *Service) measure(ctx context.Context, tenantID int64,
+	devices []model.Device, window Interval) (measurements, error) {
+
+	m := measurements{
+		counts:      map[int64]store.ReachabilityCount{},
+		outages:     map[int64][]Interval{},
+		dependency:  map[int64][]Interval{},
+		rootCauses:  map[int64][]string{},
+		maintenance: map[int64][]Interval{},
+	}
+	ids := deviceIDs(devices)
+
+	counts, err := s.st.ReachabilityCounts(ctx, tenantID, ids, window.Start, window.End)
+	if err != nil {
+		return m, fmt.Errorf("counting poll cycles: %w", err)
+	}
+	outages, err := s.st.ReachabilityOutages(ctx, tenantID, ids, window.Start, window.End)
+	if err != nil {
+		return m, fmt.Errorf("reading outages: %w", err)
+	}
+	suppressed, err := s.st.DependencySuppressed(ctx, tenantID, ids, window.Start, window.End)
+	if err != nil {
+		return m, fmt.Errorf("reading attributed downtime: %w", err)
+	}
+	maintenance, err := s.maintenanceByDevice(ctx, tenantID, devices, window)
+	if err != nil {
+		return m, fmt.Errorf("reading maintenance windows: %w", err)
+	}
+
+	for _, c := range counts {
+		m.counts[c.DeviceID] = c
+	}
+	for _, o := range outages {
+		m.outages[o.DeviceID] = append(m.outages[o.DeviceID],
+			Interval{Start: o.Start, End: o.End})
+	}
+	for _, iv := range suppressed {
+		m.dependency[iv.DeviceID] = append(m.dependency[iv.DeviceID],
+			Interval{Start: iv.Start, End: iv.End})
+		if iv.RootCause != "" {
+			m.rootCauses[iv.DeviceID] = append(m.rootCauses[iv.DeviceID], iv.RootCause)
+		}
+	}
+	m.maintenance = maintenance
+	return m, nil
 }
 
 // maintenanceByDevice resolves which declared windows covered which devices.

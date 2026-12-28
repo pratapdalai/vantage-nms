@@ -1601,3 +1601,162 @@ input.cfg-pattern { flex: 1; width: auto; min-width: 220px; }
    timer is measured in minutes. */
 .armed-list { margin: 6px 0 0; padding-left: 18px; }
 .armed-list li { margin: 2px 0; }
+
+/* --- Service levels ------------------------------------------------------
+ *
+ * The budget meter is the only new mark here. Everything else reuses the product's
+ * existing status ramp, tables and cards: an SLA page that invented its own greens would
+ * be the one page where "good" meant a different colour.
+ */
+
+.sla-cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+
+.sla-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sla-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.sla-card-head h3 { margin: 0; font-size: 15px; }
+.sla-card-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* The verdict. A glyph and a word travel with every one of these, so the colour is
+   never the only thing carrying the meaning -- which is what makes the page readable to
+   a colourblind reader, in print, and in forced-colours mode. */
+.state-badge.sla-meeting     { border-color: var(--good);     color: var(--good-ink); }
+.state-badge.sla-at_risk     { border-color: var(--warning);  color: var(--warning-ink); }
+.state-badge.sla-breached    { border-color: var(--critical); color: var(--critical-ink); }
+.state-badge.sla-uncertified { border-color: var(--serious);  color: var(--serious-ink); }
+.state-badge.sla-no_data     { border-color: var(--border);   color: var(--text-tertiary); }
+
+/* --- The budget meter --- */
+
+.sla-budget { display: flex; flex-direction: column; gap: 5px; }
+.sla-budget-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 12px; font-size: 13px;
+}
+.sla-budget-track {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.sla-budget-fill { height: 100%; transition: width 0.3s; }
+.sla-budget-fill.tone-good     { background: var(--good); }
+.sla-budget-fill.tone-warning  { background: var(--warning); }
+.sla-budget-fill.tone-critical { background: var(--critical); }
+
+/* Overspend, drawn beyond the full track rather than clamped into it: a breach by three
+   times over is a different conversation from a breach by a minute, and a bar pinned at
+   100% cannot tell them apart. Hatched so it reads as "past the end" rather than as more
+   of the same bar, and so it survives being printed in black and white. */
+.sla-budget-over {
+  height: 100%;
+  background: repeating-linear-gradient(
+    135deg,
+    var(--critical) 0 3px,
+    color-mix(in srgb, var(--critical) 55%, black) 3px 6px
+  );
+}
+.sla-budget-foot {
+  display: flex; gap: 14px; flex-wrap: wrap;
+  font-size: 12px; color: var(--text-tertiary);
+}
+.sla-burn-hot { color: var(--warning-ink); }
+
+/* --- Facts --- */
+
+.sla-facts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 10px; margin: 0;
+}
+.sla-facts-stacked { grid-template-columns: 1fr; gap: 8px; }
+.sla-facts div { min-width: 0; }
+.sla-facts dt { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-tertiary); }
+.sla-facts dd { margin: 2px 0 0; font-size: 14px; }
+.sla-facts-stacked dd { font-size: 13px; color: var(--text-secondary); }
+
+.sla-worst { margin: 0; font-size: 13px; color: var(--text-secondary); }
+.sla-note {
+  margin: 0; padding: 7px 10px; font-size: 12.5px; line-height: 1.45;
+  border-left: 2px solid var(--border);
+  color: var(--text-secondary);
+  background: var(--surface-1);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+.sla-table th { font-weight: 500; }
+.sla-table td, .sla-table th { padding: 7px 10px; }
+
+/* --- Compliance record --- */
+
+.sla-history { display: flex; flex-direction: column; gap: 8px; }
+.sla-history-plot { position: relative; padding-right: 86px; }
+.sla-history-plot svg { width: 100%; height: 100%; overflow: visible; }
+
+.sla-bar { opacity: 0.85; transition: opacity 0.15s; }
+.sla-bar:hover { opacity: 1; }
+.sla-bar.tone-good     { fill: var(--good); }
+.sla-bar.tone-warning  { fill: var(--warning); }
+.sla-bar.tone-critical { fill: var(--critical); }
+.sla-bar.tone-serious  { fill: var(--serious); }
+.sla-bar.tone-neutral  { fill: var(--surface-3); }
+
+/* A period nobody could measure, drawn as an explicit hatched gap. A missing bar would
+   read as zero, and zero per cent available is the opposite of "no data". */
+.sla-bar-nodata {
+  fill: var(--surface-3);
+  opacity: 0.5;
+  stroke: var(--border);
+  stroke-dasharray: 2 2;
+  vector-effect: non-scaling-stroke;
+}
+
+/* The target: a decision, not a measurement, so it is a reference line rather than a
+   series and it is dashed to say so. */
+.sla-target-line {
+  stroke: var(--text-secondary);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+  opacity: 0.8;
+}
+
+.sla-history-axis {
+  position: absolute; top: 0; right: 0; width: 84px; height: 100%;
+  font-size: 11px; color: var(--text-tertiary);
+  display: flex; flex-direction: column; justify-content: space-between;
+}
+.sla-history-axis .sla-axis-target {
+  position: absolute; right: 0; transform: translateY(-50%);
+  color: var(--text-secondary); white-space: nowrap;
+}
+.sla-history-tip {
+  position: absolute; top: 6px; left: 6px;
+  background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 7px 10px;
+  font-size: 12px; line-height: 1.5; pointer-events: none;
+  box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.sla-history-foot {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 12px; font-size: 12px;
+}
+
+/* --- The editor's exclusions --- */
+
+.sla-check {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: 10px 0; border-top: 1px solid var(--border);
+  cursor: pointer;
+}
+.sla-check input { margin-top: 2px; flex: none; }
+.sla-check span { display: flex; flex-direction: column; gap: 2px; }
+.sla-check strong { font-size: 13px; font-weight: 550; }
+.sla-check small { font-size: 12px; line-height: 1.5; color: var(--text-secondary); }

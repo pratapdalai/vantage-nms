@@ -26,6 +26,35 @@ export function formatDuration(seconds: number): string {
   return `${Math.floor(seconds)}s`
 }
 
+/** An error budget, rendered the way a budget is talked about: the two largest units
+ *  that matter and no more. 43m12s, 4h12m, 2d 6h.
+ *
+ *  This deliberately mirrors model.ShortDuration in Go character for character, because
+ *  the same budget is quoted on this page and in the chat message announcing a breach,
+ *  and two renderings of one number is two numbers as far as the reader is concerned.
+ *  formatDuration is not used: it drops the seconds above a minute, which turns a
+ *  43m12s budget into "43m" and loses the figure people check against the contract. */
+export function formatBudget(seconds: number): string {
+  if (!isFinite(seconds)) return '—'
+  if (seconds < 0) return `-${formatBudget(-seconds)}`
+  const s = Math.floor(seconds)
+  if (s === 0) return '0s'
+  if (s < 60) return `${s}s`
+  if (s < 3600) {
+    const m = Math.floor(s / 60)
+    const rem = s % 60
+    return rem === 0 ? `${m}m` : `${m}m${rem}s`
+  }
+  if (s < 86400) {
+    const h = Math.floor(s / 3600)
+    const m = Math.floor((s % 3600) / 60)
+    return m === 0 ? `${h}h` : `${h}h${m}m`
+  }
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  return h === 0 ? `${d}d` : `${d}d ${h}h`
+}
+
 export function formatRelative(iso?: string): string {
   if (!iso) return 'never'
   const then = new Date(iso).getTime()
