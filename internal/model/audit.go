@@ -67,6 +67,18 @@ const (
 	AuditReportRun       = "report.run"
 	AuditReportRunDelete = "report.run.delete"
 	AuditReportExport    = "report.export"
+
+	// Configuration push. The only actions in this product that CHANGE the network,
+	// and so the only ones whose audit rows are the record of an event rather than of
+	// a decision about one. Every stage is recorded separately on purpose: who asked
+	// for a change, who approved it, and who stopped it are three different facts, and
+	// an investigation of an outage needs all three with their own timestamps.
+	AuditPushTemplateSave   = "push.template.save"
+	AuditPushTemplateDelete = "push.template.delete"
+	AuditPushPlan           = "push.plan"
+	AuditPushApply          = "push.apply"
+	AuditPushCancel         = "push.cancel"
+	AuditPushDelete         = "push.delete"
 )
 
 // Audit categories group actions the way an operator asks for them.
@@ -83,6 +95,10 @@ const (
 	AuditCatConfig      = "configuration"
 	AuditCatNotify      = "notifications"
 	AuditCatReporting   = "reporting"
+	// Separate from "configuration", which is about reading and storing what a device
+	// holds. This category is about changing it, and somebody auditing a change window
+	// wants that on its own rather than mixed in with four hundred nightly backups.
+	AuditCatPush = "configuration push"
 )
 
 // AuditActionInfo describes one action for readers: a label a human can act on, the
@@ -164,6 +180,28 @@ var auditActions = map[string]AuditActionInfo{
 	// availability numbers to the customer, and which run were they from" is a
 	// question with a right answer.
 	AuditReportExport: {AuditReportExport, "Exported a report", AuditCatReporting, false, false},
+
+	// A template is a body of configuration that will be sent to devices, and it may
+	// carry credentials, so saving one is both a security action and a change to what a
+	// future push will do.
+	AuditPushTemplateSave: {AuditPushTemplateSave,
+		"Created or changed a configuration template", AuditCatPush, true, false},
+	AuditPushTemplateDelete: {AuditPushTemplateDelete,
+		"Deleted a configuration template", AuditCatPush, true, false},
+	// Asking for a change is not making one. Recorded separately from the approval so
+	// that four-eyes is visible in the trail and not only in the policy.
+	AuditPushPlan: {AuditPushPlan,
+		"Asked for a configuration change to be planned", AuditCatPush, false, false},
+	// The row that matters. Marked as a security action because applying a
+	// configuration can change who may sign in to a device, what may reach it, and
+	// whether this product can see it at all.
+	AuditPushApply: {AuditPushApply,
+		"Applied a configuration change to devices", AuditCatPush, true, false},
+	// Cancelling mid-flight leaves an estate in two states, which is a fact somebody
+	// will need the time of.
+	AuditPushCancel: {AuditPushCancel, "Cancelled a configuration change", AuditCatPush, false, false},
+	// Deleting a job deletes the record of what was done to a network.
+	AuditPushDelete: {AuditPushDelete, "Deleted a configuration change record", AuditCatPush, true, false},
 
 	AuditMaintCreate: {AuditMaintCreate, "Opened a maintenance window", AuditCatSuppression, false, true},
 	AuditMaintUpdate: {AuditMaintUpdate, "Changed a maintenance window", AuditCatSuppression, false, true},

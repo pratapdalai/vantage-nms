@@ -347,3 +347,20 @@ func (s *Store) SiteNames(ctx context.Context, tenantID int64) (map[int64]string
 	}
 	return out, rows.Err()
 }
+
+// ChannelIDByName resolves a channel by the name an operator typed into configuration.
+//
+// By name rather than by id because this is read from a YAML file: an id in a
+// configuration file is a number somebody has to look up in a database, get wrong once,
+// and then wonder why the change announcements are going to the wrong team. Matched
+// case-insensitively for the same reason the unique index is.
+func (s *Store) ChannelIDByName(ctx context.Context, tenantID int64, name string) (int64, error) {
+	var id int64
+	err := s.pool.QueryRow(ctx,
+		`SELECT id FROM notify_channels WHERE tenant_id = $1 AND lower(name) = lower($2)`,
+		tenantID, name).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return id, err
+}

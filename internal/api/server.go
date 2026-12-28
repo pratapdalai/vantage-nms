@@ -61,8 +61,14 @@ type Deps struct {
 	// a node that declines to compute reports at all, and the run endpoint says so
 	// rather than accepting a request nothing will ever act on.
 	Reports *reporting.Service
-	Signer  *auth.Signer
-	Log     *slog.Logger
+	// Push plans and applies configuration changes. Present whether or not push is
+	// enabled, because PLANNING changes nothing -- it reads devices and works out what
+	// would be sent -- and an operator evaluating this subsystem should be able to see
+	// a plan before granting anything the power to apply one. Applying is refused with
+	// that explanation when the flag is off. Nil is a node that declines to plan at all.
+	Push   *devconf.PushService
+	Signer *auth.Signer
+	Log    *slog.Logger
 
 	// WebFS serves the UI. When nil, only the API is served.
 	WebFS http.Handler
@@ -164,6 +170,19 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/config/versions/{id}", s.handleConfigVersion)
 			priv.Get("/devices/{id}/config", s.handleDeviceConfig)
 
+			// Configuration push. Reading a plan is deliberately open to any signed-in
+			// reader: somebody has to be able to review a change without first being
+			// made an administrator, and a plan nobody can read is a plan that gets
+			// pasted into chat for review instead. Everything served here is the
+			// redacted rendering; the executable copy never leaves the collector.
+			priv.Get("/push/overview", s.handlePushOverview)
+			priv.Get("/push/capabilities", s.handlePushCapabilities)
+			priv.Get("/push/templates", s.handleListTemplates)
+			priv.Get("/push/templates/{id}", s.handleGetTemplate)
+			priv.Get("/push/jobs", s.handleListPushJobs)
+			priv.Get("/push/jobs/{id}", s.handleGetPushJob)
+			priv.Get("/push/tasks/{id}", s.handleGetPushTask)
+
 			// Notification channels and routes. Nothing readable here returns a
 			// credential: a channel is served as its display endpoint and the keyed
 			// fingerprint of its secret, and there is no reveal.
@@ -253,6 +272,21 @@ func (s *Server) routes() chi.Router {
 				wr.Post("/reports/defs/{id}/run", s.handleRunReport)
 				// Deleting a run deletes evidence somebody may have quoted.
 				wr.Delete("/reports/runs/{id}", s.handleDeleteReportRun)
+
+				// PLANNING a configuration change, not applying one. It logs in to
+				// every device in scope and reads the configuration, so it is a write
+				// for the same reason an on-demand backup is -- and it changes nothing
+				// else. Applying is an administrator action below, and the split is the
+				// only review step in the process: an operator prepares the change, an
+				// administrator decides it happens.
+				wr.Post("/push/templates", s.handleSaveTemplate)
+				wr.Put("/push/templates/{id}", s.handleSaveTemplate)
+				wr.Delete("/push/templates/{id}", s.handleDeleteTemplate)
+				wr.Post("/push/jobs", s.handleCreatePushJob)
+				// Stopping a change is always allowed at this tier. It is the safe
+				// direction, and a product that needs an administrator to be found
+				// before a bad change can be halted has the gate on the wrong side.
+				wr.Post("/push/jobs/{id}/cancel", s.handleCancelPushJob)
 			})
 
 			// Credential and user management require admin.
@@ -275,6 +309,18 @@ func (s *Server) routes() chi.Router {
 				// Clearing a recorded host key is what somebody interposing themselves
 				// between the collector and a device would need done.
 				ad.Delete("/devices/{id}/config/host-key", s.handleForgetHostKey)
+
+				// APPLYING a configuration change. The one call in this product that
+				// changes a network, and the only reason it is not in a tier of its own
+				// is that there is no higher one. With push.four_eyes on, the applier
+				// must also not be whoever asked for the change.
+				ad.Post("/push/jobs/{id}/apply", s.handleApplyPushJob)
+				// Deleting a job deletes the record of what was done to a network.
+				ad.Delete("/push/jobs/{id}", s.handleDeletePushJob)
+				// A template's unredacted body, for the same reason an unredacted
+				// configuration sits here: it is the credentials, not a rendering of
+				// them, and the audit row is written before the first byte.
+				ad.Get("/push/templates/{id}/raw", s.handleTemplateRaw)
 
 				// A notification channel stores a credential that can post as this
 				// product indefinitely, and names an address this server will then

@@ -73,3 +73,53 @@ config:
     # syslog tag is the process name; the pid is parsed off separately.
     tags: ["mgd"]
     pattern: "UI_COMMIT.*User '(?P<who>[^']+)'"
+
+  push:
+    enabled: true
+    # "configure exclusive" takes the configuration lock. On a platform that has one,
+    # taking it is not optional: two engineers committing at once on Junos produces a
+    # configuration that is the union of two intentions, and the lock is the only thing
+    # that turns that into "somebody else is editing" instead.
+    enter: ["configure exclusive"]
+    exit: ["exit"]
+    # Junos is the one common platform where typing a line does nothing until it is
+    # committed -- which is also why a failed push here has not half-happened.
+    commit: "commit"
+    # A commit on Junos writes through to the configuration that survives a reboot, so
+    # there is nothing further to save. Left empty deliberately; see the backup
+    # subsystem's treatment of the same fact.
+    save: ""
+
+    # Junos can be told to make its configuration equal to a given text, atomically,
+    # with "load override". That makes a restore here EXACT rather than derived -- the
+    # device ends up holding the stored version, not the product's reading of it -- and
+    # it is why this driver does not use the diff strategy even though it could.
+    #
+    # It works because the stored artifact is already in the format the loader wants:
+    # "show configuration" returns the curly-brace form, and that is exactly what
+    # "load override terminal" consumes.
+    restore: replace
+    replace_begin: "load override terminal"
+    # Ctrl-D ends a terminal load. Sent without a newline, which is why the executor
+    # has a separate path for it.
+    replace_end: "\x04"
+    # Read only for a snippet whose plan removes a line.
+    negate: "delete "
+
+    # The original confirmed commit, and still the best. "commit confirmed 5" applies
+    # the change and starts a five-minute clock; a plain "commit" within the window
+    # keeps it, and silence rolls it back.
+    confirm: native
+    confirm_enter: ["configure exclusive"]
+    confirm_begin: "commit confirmed {minutes}"
+    confirm_commit: "commit"
+    confirm_abort: "rollback 1"
+
+    errors:
+      - "^error:"
+      - "^warning: .*not committed"
+      - "syntax error"
+      - "unknown command"
+      - "missing argument"
+      - "statement not found"
+      - "configuration database locked"

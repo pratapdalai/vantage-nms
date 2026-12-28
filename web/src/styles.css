@@ -1398,3 +1398,206 @@ input.cfg-pattern { flex: 1; width: auto; min-width: 220px; }
   display: grid; gap: 16px 24px;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
 }
+
+/* --- Configuration push -----------------------------------------------------
+   The one part of this product that writes to a network, so the styling has one job
+   above all others: a plan must be readable as a plan, and never as decoration.
+
+   Three rules hold throughout.
+
+   The GUTTER CARRIES THE MEANING, not the colour. Every plan line is marked +, - or
+   · in a monospace gutter, so the shape of a change survives a greyscale print, a
+   screenshot pasted into a ticket, and a reader who cannot separate the two hues.
+   The tint is the second encoding, never the first.
+
+   RISK IS TEXT. A dangerous line carries the sentence explaining why beside it, not a
+   red background alone. "shutdown" with a red wash tells somebody a colour; "takes
+   the interface down" tells them what will happen.
+
+   NOTHING ABOUT AN UNVERIFIED RESULT LOOKS CALM. A read-back that found a difference
+   and a read-back that never happened are both warnings, and neither is allowed to
+   resemble the green of one that matched. */
+
+/* Used by nine call sites across four files, in this slice and in reporting, and
+   never defined -- so every one of them has been rendering in the primary ink,
+   which is exactly the emphasis the word "muted" exists to avoid. Same defect as
+   .low-confidence was before the reporting slice; defined once, here. */
+.muted { color: var(--text-tertiary); }
+
+/* Risk. Four steps, from the product's own vocabulary, and they share the status
+   ramp with alert severity on purpose: an operator has already learnt what amber
+   means here, and a second palette for the same idea would be a second thing to
+   learn. */
+.risk-badge {
+  display: inline-flex; align-items: center;
+  padding: 1.5px 7px; border-radius: 10px;
+  font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  border: 1px solid transparent;
+}
+.risk-badge.risk-safe { color: var(--good); background: rgba(10, 172, 35, 0.12); border-color: rgba(10, 172, 35, 0.3); }
+.risk-badge.risk-sensitive { color: var(--warning); background: rgba(251, 179, 21, 0.12); border-color: rgba(251, 179, 21, 0.3); }
+.risk-badge.risk-dangerous { color: var(--serious); background: rgba(241, 138, 89, 0.12); border-color: rgba(241, 138, 89, 0.3); }
+.risk-badge.risk-refused { color: var(--critical); background: rgba(220, 60, 61, 0.14); border-color: rgba(220, 60, 61, 0.34); }
+
+/* Job and device states. Fourteen device states is more than any other object in the
+   product has, because the outcomes genuinely differ -- but only four of them need to
+   be loud, so the rest resolve to the neutral treatment and let those four carry the
+   page. */
+.state-badge {
+  display: inline-flex; align-items: center;
+  padding: 1.5px 7px; border-radius: 10px;
+  font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  border: 1px solid var(--border); background: var(--surface-3); color: var(--text-secondary);
+}
+/* Qualified by .state-badge throughout, because a device card wears its state as a
+   class too (.push-task .push-task-failed) and an unqualified modifier would paint
+   the whole card the colour of its badge. */
+.state-badge.push-state-applied, .state-badge.push-task-applied {
+  color: var(--good); background: rgba(10, 172, 35, 0.12); border-color: rgba(10, 172, 35, 0.3);
+}
+.state-badge.push-state-applying, .state-badge.push-task-applying,
+.state-badge.push-state-planning, .state-badge.push-task-planning {
+  color: var(--series-1); background: var(--accent-wash); border-color: rgba(51, 140, 237, 0.3);
+}
+.state-badge.push-state-paused, .state-badge.push-task-stale,
+.state-badge.push-task-blocked, .state-badge.push-task-unverified {
+  color: var(--warning); background: rgba(251, 179, 21, 0.12); border-color: rgba(251, 179, 21, 0.3);
+}
+.state-badge.push-state-partial, .state-badge.push-task-drifted,
+.state-badge.push-task-reverted {
+  color: var(--serious); background: rgba(241, 138, 89, 0.12); border-color: rgba(241, 138, 89, 0.3);
+}
+.state-badge.push-state-failed, .state-badge.push-task-failed {
+  color: var(--critical); background: rgba(220, 60, 61, 0.14); border-color: rgba(220, 60, 61, 0.34);
+}
+
+/* The notes a plan carries: short sentences about how it was derived and what it
+   leaves undone. Stacked as banners rather than folded into one paragraph, because
+   each is a separate claim and a reader skims for the one that worries them. */
+.plan-notes { display: flex; flex-direction: column; gap: 6px; }
+.plan-notes .banner { margin: 0; }
+
+/* The plan. Set in the same monospace frame as the configuration diff, so the two
+   read as the same kind of object -- which they are: one says what changed, the
+   other says what will. */
+.plan-listing {
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface-1); overflow: hidden;
+}
+.plan-listing pre {
+  margin: 0; padding: 8px 0; font-family: var(--mono); font-size: 12.5px;
+  line-height: 1.55; overflow-x: auto;
+}
+.plan-listing > p { padding: 8px 12px; margin: 0; font-size: 12px; }
+.plan-listing > .banner { margin: 8px 12px; }
+
+.plan-line {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 0 12px 0 0; white-space: pre-wrap;
+}
+.plan-gutter {
+  width: 22px; flex-shrink: 0; text-align: center;
+  color: var(--text-tertiary); user-select: none;
+}
+.plan-text { overflow-wrap: anywhere; }
+
+.plan-add { background: rgba(10, 172, 35, 0.07); }
+.plan-add .plan-gutter { color: var(--good-ink); }
+.plan-remove { background: rgba(220, 60, 61, 0.08); }
+.plan-remove .plan-gutter { color: var(--critical-ink); }
+
+/* A section header is not a command the operator typed -- it is the product telling
+   the device where to put the next few lines. Set as a heading inside the listing so
+   the indented commands beneath it read as belonging to something. */
+.plan-section {
+  color: var(--text-primary); font-weight: 600;
+  margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--border);
+}
+.plan-section:first-child { margin-top: 0; border-top: none; padding-top: 0; }
+
+/* Scaffolding: "configure terminal", "end", "write memory". Dimmed, never hidden.
+   An operator should be able to count every command that will reach the device, and
+   a listing that quietly drops the ones the product added is a listing that does not
+   account for what happens. */
+.plan-control { color: var(--text-tertiary); }
+
+/* The risk tint on a line, under the row's own add/remove tint. Kept to a left edge
+   rather than a background wash: a dangerous line inside a removal should still read
+   as a removal first. */
+.plan-risk-sensitive { box-shadow: inset 2px 0 0 var(--warning); }
+.plan-risk-dangerous { box-shadow: inset 2px 0 0 var(--serious); }
+.plan-risk-refused { box-shadow: inset 2px 0 0 var(--critical); background: rgba(220, 60, 61, 0.1); }
+
+/* Why the line is flagged, in words, on the line itself. */
+.plan-flag {
+  font-family: var(--font); font-size: 11px; font-weight: 500;
+  margin-left: auto; padding-left: 12px; white-space: nowrap;
+  color: var(--text-tertiary);
+}
+.plan-flag.risk-sensitive { color: var(--warning-ink); }
+.plan-flag.risk-dangerous { color: var(--serious-ink); }
+.plan-flag.risk-refused { color: var(--critical-ink); }
+
+/* The read-back. */
+.verification { display: flex; flex-direction: column; gap: 8px; }
+.verification h4 { margin: 2px 0 0; font-size: 12.5px; color: var(--text-secondary); }
+
+/* One device in a change. The left edge carries the outcome, so a job of forty
+   devices can be scanned down the margin for the ones that need somebody. */
+.push-task { border-left: 3px solid var(--border); }
+.push-task-no_change { border-left-color: var(--border); }
+.push-task.push-task-applied { border-left-color: var(--good); }
+.push-task.push-task-unverified, .push-task.push-task-stale,
+.push-task.push-task-blocked { border-left-color: var(--warning); }
+.push-task.push-task-drifted, .push-task.push-task-reverted { border-left-color: var(--serious); }
+.push-task.push-task-failed { border-left-color: var(--critical); }
+.push-task summary { cursor: pointer; font-size: 12.5px; color: var(--text-secondary); }
+.push-task summary:hover { color: var(--text-primary); }
+
+/* What the product actually said to the device, and what came back. Scrolled rather
+   than clipped: the useful part of a transcript is usually its last few lines. */
+.transcript {
+  margin: 6px 0 0; padding: 10px 12px; max-height: 360px; overflow: auto;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-1); color: var(--text-secondary);
+  font-family: var(--mono); font-size: 12px; line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* Preparing one. */
+.push-composer { border-color: var(--border-strong); }
+.push-options > summary, .push-capabilities > summary {
+  cursor: pointer; padding: 12px 16px; font-size: 13px; font-weight: 600;
+  color: var(--text-secondary);
+}
+.push-options > summary:hover, .push-capabilities > summary:hover { color: var(--text-primary); }
+.push-options[open] > summary, .push-capabilities[open] > summary {
+  border-bottom: 1px solid var(--border);
+}
+.push-options > .stack-sm { padding: 12px 16px; }
+
+.push-var { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.push-var code { flex-shrink: 0; min-width: 120px; }
+.push-var input { flex: 1; }
+
+.template-preview {
+  margin: 6px 0 0; padding: 10px 12px; max-height: 220px; overflow: auto;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-1); font-size: 12px; line-height: 1.5; white-space: pre-wrap;
+}
+
+/* Naming devices one by one. Bounded and scrolled, because an estate of four hundred
+   would otherwise push the options and the button off the screen -- and the button is
+   the thing this form exists to reach. */
+.device-picker {
+  max-height: 240px; overflow: auto; margin: 6px 0;
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 2px 16px;
+}
+
+/* The devices holding an unconfirmed change, named inside the banner that reports
+   them. Named rather than counted: "three devices" sends somebody hunting, and the
+   timer is measured in minutes. */
+.armed-list { margin: 6px 0 0; padding-left: 18px; }
+.armed-list li { margin: 2px 0; }

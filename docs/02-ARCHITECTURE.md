@@ -884,6 +884,73 @@ Sequentially because reports are not urgent to the minute and polling is; and no
 because computing November's report in mid-December and announcing it as though it were
 on time is worse than not producing it.
 
+## Why a paste is not a restore
+
+`internal/devconf` reads devices and, since this slice, writes to them. The two are not
+two directions of the same feature, and the push side is built around four facts that
+make the obvious implementation wrong.
+
+**A configuration CLI is additive.** Re-sending a stored running config does not remove
+the lines added since; it merges with them, and the device ends in a state matching
+neither side. So a restore is either *native* — the platform has a real whole-configuration
+replace, as Junos does with `load override terminal`, and the result is exactly the stored
+version — or *derived* from a diff between what the device holds **now** and the target,
+with negations for what has to go. There is no third option, and the product publishes
+which one applies per platform rather than hiding both behind one Restore button.
+
+FortiOS gets push and no generated restore, and the refusal is written into the driver
+file with its reasoning. A line-oriented diff of a block-structured configuration
+produces something that *looks* like a plan and is not one, and a plausible wrong plan is
+worse than none, because somebody would approve it.
+
+**A plan is made against a specific configuration, and the device may move.** Each task
+records the comparable hash of the capture it was planned from. Applying re-reads the
+device and refuses as `stale` on a mismatch: optimistic concurrency against a network
+device. The hash is the stored `content_hash` — over the normalised, redacted text —
+rather than the planner's own, because only that one can be compared with a later
+capture.
+
+**"Accepted" is not "applied", and the read-back must use a new connection.** Every reply
+is matched against the platform's declared refusal markers, because devices report
+refusals in-band and then carry on accepting. Afterwards the configuration is captured
+again and compared with intent — over a *third* connection. An access list on the VTY
+lines, a management-address change or an SSH transport change does not disturb a TCP
+session established before the change, so reading back down the session that made it
+would report success on a device nobody can reach again. Three connections per device is
+not caution; it is the only arrangement that can detect the failure.
+
+**A revert timer is confirmed last and only on evidence.** Arm, change, disconnect,
+reconnect, read, compare, then confirm. Anything that goes wrong leaves the timer to
+expire and the device restores itself. Which command arms it is a per-platform fact:
+IOS-XE arms as it enters configuration mode, EOS and Junos arm on the way out. Getting
+that distinction wrong had the product recording untouched devices as holding an
+unconfirmed change.
+
+Four smaller decisions follow from the same reasoning:
+
+- **Risk classification is compiled into Go**, not declared in the driver YAML — the same
+  reasoning as the redaction baseline. No data edit can switch off a warning that an
+  interface is about to go down.
+- **Refusals are absolute.** `reload`, `erase`, `format`, `boot system`, `configure
+  replace` and file deletion are refused at plan time whatever the operator typed,
+  because none of them can be diffed, verified by read-back, or undone by a timer.
+- **A plan is rendered redacted and executed raw**, sealed exactly like a configuration
+  version. Executing the redacted form would push `[secret:password:a1b2c3]` into a device
+  as somebody's password; rendering the raw form would publish the password. The
+  redaction has to follow a negation too — every rule is anchored at the start of a line,
+  so `no snmp-server community …` matches none of them, and a snippet's rollback is built
+  by negating what it added.
+- **Presence is qualified by block.** Whether a line is "already there" cannot be asked of
+  a flat set: `shutdown` under `interface Vlan1` is on nearly every switch in existence,
+  and reading that as "this interface is already shut" makes the product decline a real
+  change and report that the device matched. Every short configuration command has this
+  shape.
+
+Authorisation reuses the roles that exist rather than adding a third. Planning is a
+writer's act, applying an administrator's, cancelling a writer's again — stopping is the
+safe direction, which is why it needs no approval. `push.four_eyes` adds the one rule a
+change window actually needs: the applier is not the requester.
+
 ## Path trace without probes
 
 `internal/pathtrace` walks the routing tables already collected, so it answers for
@@ -893,20 +960,27 @@ answer from a stale table is worse than an honest one, so staleness is on screen
 
 ## What is deliberately not here
 
-gNMI streaming, intent verification, and configuration push and restore. Those are the
-rest of Phase 2 and beyond.
+gNMI streaming, and compliance policy — asserting that an estate's configurations match
+a declared standard, and reporting it. Those are beyond this phase.
 
-Five things that were on that list have since been built and have moved into the
-sections above: syslog and SNMP trap ingestion, an event rule that can raise, group and
-clear an alert, configuration backup with diff and search, and notification channels.
-The last of those stayed separate from the alerting engine on purpose — deciding that
-something matters and deciding where to send it are different decisions, and a product
-that conflates them ends up with a notifier that cannot be reasoned about. The seam is
-visible in the code: `internal/alerting` declares a one-method `Notifier` interface and
-never imports `internal/notify`.
+Six things that were on that list have since been built and have moved into the sections
+above: syslog and SNMP trap ingestion, an event rule that can raise, group and clear an
+alert, configuration backup with diff and search, notification channels, reporting over
+a period, and configuration push and restore. Notification stayed separate from the
+alerting engine on purpose — deciding that something matters and deciding where to send
+it are different decisions, and a product that conflates them ends up with a notifier
+that cannot be reasoned about. The seam is visible in the code: `internal/alerting`
+declares a one-method `Notifier` interface and never imports `internal/notify`.
 
-Configuration *push* is on the not-here list on purpose rather than for want of time.
-Reading a device and writing one are not two directions of the same feature: a read that
-goes wrong costs a failed backup, and a write that goes wrong costs the network. It
-needs its own model of approval, staging and rollback, and that is a slice, not an
-afternoon.
+Configuration push was on this list for most of the project's life, and the entry said
+reading a device and writing one are not two directions of the same feature: a read that
+goes wrong costs a failed backup, and a write that goes wrong costs the network. That
+turned out to be exactly right, and it is why the subsystem has its own model of
+planning, approval, verification and rollback rather than a flag on the backup code. The
+reasoning is in *Why a paste is not a restore* above.
+
+What it still will not do is write a configuration it cannot reason about. FortiOS gets
+no generated restore; `reload`, `erase` and `format` are refused on every platform; and
+with `push.enabled` off — the default — a change can be planned and read but not sent.
+Those are not gaps waiting to be filled in a later version. They are the shape of the
+feature.

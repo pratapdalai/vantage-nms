@@ -86,6 +86,12 @@ retention:
   # and why shortening this throws away numbers that cannot be got back. A run still
   # computing is never pruned whatever this says.
   report_days: 730
+  # Configuration changes — the plan, the read-back and the transcript of what the
+  # product said to each device. Three years, the longest retention in this file, and
+  # for one reason: this is the only record of who changed a network and what they
+  # changed it to. An audit asking that question is asking about last year. A change
+  # still planning or applying is never pruned whatever this says.
+  push_days: 1095
 
 # --- Configuration backup -----------------------------------------------------
 #
@@ -208,6 +214,48 @@ reporting:
   # would otherwise write a row per interface per run, which is how a reporting table
   # outgrows the metrics it reports on.
   max_rows: 20000
+
+# --- Configuration push -------------------------------------------------------
+#
+# OFF by default, and this is the one switch in the file that should stay off until
+# somebody has read what it does. Everything else in this product reads the network.
+# This writes to it.
+#
+# With push.enabled false a change can still be prepared, planned against the live
+# devices, and reviewed line by line; only the act of sending is refused. That is the
+# intended posture for most of a deployment's life: the plan is the valuable part, and
+# an operator who can see exactly what would be sent has most of the benefit with none
+# of the risk.
+#
+# What the product refuses to do at all, however this is set: reload, erase, reformat,
+# or repoint a boot image. Those are refused at plan time whatever an operator typed,
+# because none of them can be diffed, read back, or undone by a revert timer — the
+# three things that make every other change here recoverable.
+#
+# Requires backup.enabled. Not a convenience: a push is planned against the device's
+# CURRENT configuration, read fresh, and verified by reading it again afterwards. With
+# no backup subsystem there is nothing to plan against and nothing to verify with, and
+# a push that cannot verify is a push that reports "accepted" and means nothing.
+
+push:
+  enabled: false
+  tick: 10s                 # how often the worker looks for an approved change
+  jobs: 2                   # changes running at once; devices WITHIN one are set per change
+  # One change's budget, over every device in it. A push still running after this is
+  # abandoned, and the devices holding an unconfirmed revert timer will put their own
+  # configurations back — which is the correct outcome, and the reason the timer exists.
+  timeout: 10m
+  # The most devices one change may cover. The real limit is how many plans a person
+  # will read before approving, which is well under a hundred.
+  max_devices: 100
+  # Require that the person who applies a change is not the person who asked for it.
+  # Off by default because a two-person rule needs two people on shift; on in any
+  # estate where a change window has a reviewer.
+  four_eyes: false
+  # A channel name from the notification routes. Every finished change is announced
+  # there with what was sent, what verified and what did not. Paging channels are
+  # refused: a configuration change is a record, not something to wake somebody with.
+  announce_channel: ""
 
 # --- Push ingestion -----------------------------------------------------------
 #

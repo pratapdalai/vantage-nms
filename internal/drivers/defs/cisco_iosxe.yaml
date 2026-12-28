@@ -87,3 +87,37 @@ config:
     # is where this product got it wrong once already.
     tags: ["%SYS-5-CONFIG_I", "%SYS-6-CONFIG_I"]
     pattern: "by (?P<who>\\S+) on (?P<from>[^ )]+)"
+
+  # Writing to the device. Everything here is declared rather than guessed, because the
+  # cost of guessing wrong is a Catalyst that stops forwarding.
+  push:
+    enabled: true
+    enter: ["configure terminal"]
+    exit: ["end"]
+    # IOS applies a line the moment it is accepted. There is no commit; "write memory"
+    # only decides whether the change survives a reload.
+    save: "write memory"
+    restore: diff
+    negate: "no "
+
+    # IOS-XE 16.x and later can arm a revert timer as it enters configuration mode: if
+    # nobody runs "configure confirm" before it expires, the device puts its old
+    # configuration back by itself. This is the property that makes it safe to change an
+    # ACL on a device you reach through that ACL.
+    #
+    # Classic IOS -- the cisco_ios driver -- does not have it, which is why that driver
+    # declares confirm: none rather than copying this block.
+    confirm: native
+    confirm_enter: ["configure terminal revert timer {minutes}"]
+    confirm_commit: "configure confirm"
+    confirm_abort: "configure revert now"
+
+    errors:
+      - "^%\\s"
+      - "^ERROR:"
+      - "Invalid input detected"
+      - "Incomplete command"
+      - "Ambiguous command"
+      - "Unknown command"
+      - "Command rejected"
+      - "Authorization failed"

@@ -356,3 +356,39 @@ func (e *Enqueuer) AnnounceReport(ctx context.Context, channelID int64, run mode
 	})
 	return err
 }
+
+// AnnouncePush records the obligation to tell somebody about a finished configuration
+// change.
+//
+// Addressed to a channel, like a report, and refused on a paging channel for a reason
+// the report's refusal does not have: a change that arrives on a pager looks like an
+// incident, and the alerts this change may genuinely cause are already on their way
+// through the suppression engine. Two pages for one event, the first of them wrong
+// about what it is, is how an integration gets muted.
+func (e *Enqueuer) AnnouncePush(ctx context.Context, channelID int64,
+	job model.PushJob, tasks []model.PushTask) error {
+
+	ch, err := e.st.GetChannel(ctx, job.TenantID, channelID)
+	if err != nil {
+		return err
+	}
+	if !ch.Enabled {
+		return nil
+	}
+	if ch.Kind.Paging() {
+		return fmt.Errorf("a %s channel pages someone; a configuration change must not be delivered to it", ch.Kind)
+	}
+
+	n := renderPush(job, tasks, e.cfg.BaseURL, time.Now)
+	jobID := job.ID
+	_, _, err = e.st.Enqueue(ctx, model.OutboxItem{
+		TenantID:      job.TenantID,
+		ChannelID:     channelID,
+		Kind:          model.NotifyPushFinished,
+		Severity:      model.SevInfo,
+		PushJobID:     &jobID,
+		Payload:       n,
+		NextAttemptAt: time.Now(),
+	})
+	return err
+}

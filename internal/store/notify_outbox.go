@@ -33,13 +33,13 @@ func (s *Store) Enqueue(ctx context.Context, it model.OutboxItem) (int64, bool, 
 	err = s.pool.QueryRow(ctx, `
 		INSERT INTO notify_outbox
 		    (tenant_id, channel_id, route_id, kind, dedup_key, alert_id, incident_id,
-		     report_run_id, device_id, severity, payload, next_attempt_at)
-		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		     report_run_id, push_job_id, device_id, severity, payload, next_attempt_at)
+		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 		ON CONFLICT DO NOTHING
 		RETURNING id`,
 		it.TenantID, it.ChannelID, it.RouteID, string(it.Kind), it.DedupKey,
-		it.AlertID, it.IncidentID, it.ReportRunID, it.DeviceID, string(it.Severity),
-		payload, it.NextAttemptAt).Scan(&id)
+		it.AlertID, it.IncidentID, it.ReportRunID, it.PushJobID, it.DeviceID,
+		string(it.Severity), payload, it.NextAttemptAt).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -121,7 +121,7 @@ func (s *Store) UnnotifiedFiringAlerts(ctx context.Context, tenantID int64, maxA
 
 const outboxColumns = `
 	o.id, o.tenant_id, o.channel_id, COALESCE(o.route_id, 0), o.kind, o.dedup_key,
-	o.alert_id, o.incident_id, o.report_run_id, o.device_id, o.severity, o.payload,
+	o.alert_id, o.incident_id, o.report_run_id, o.push_job_id, o.device_id, o.severity, o.payload,
 	o.state, o.attempts, o.next_attempt_at, o.last_error, o.created_at, o.sent_at,
 	c.name, c.kind, COALESCE(r.name, '')`
 
@@ -129,7 +129,8 @@ func scanOutbox(row pgx.Row) (model.OutboxItem, error) {
 	var it model.OutboxItem
 	var payload []byte
 	if err := row.Scan(&it.ID, &it.TenantID, &it.ChannelID, &it.RouteID, &it.Kind,
-		&it.DedupKey, &it.AlertID, &it.IncidentID, &it.ReportRunID, &it.DeviceID, &it.Severity,
+		&it.DedupKey, &it.AlertID, &it.IncidentID, &it.ReportRunID, &it.PushJobID,
+		&it.DeviceID, &it.Severity,
 		&payload, &it.State, &it.Attempts, &it.NextAttemptAt, &it.LastError,
 		&it.CreatedAt, &it.SentAt,
 		&it.ChannelName, &it.ChannelKind, &it.RouteName); err != nil {

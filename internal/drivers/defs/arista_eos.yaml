@@ -63,3 +63,32 @@ config:
   change_event:
     tags: ["%SYS-5-CONFIG_E", "%SYS-5-CONFIG_I", "Aaa"]
     pattern: "by (?P<who>\\S+) on (?P<from>[^ )]+)"
+
+  push:
+    enabled: true
+    enter: ["configure terminal"]
+    exit: ["end"]
+    save: "write memory"
+    restore: diff
+    negate: "no "
+
+    # EOS does confirmed commits through a named configuration session: changes made
+    # inside one are staged, "commit timer" arms the revert, and the session is
+    # committed by name afterwards. The {session} placeholder is filled in with a name
+    # derived from the job and task, so two concurrent pushes cannot land in the same
+    # session -- and so an abandoned session on the device can be traced back to the
+    # job that left it.
+    confirm: native
+    confirm_enter: ["configure session {session}"]
+    confirm_begin: "commit timer {hhmmss}"
+    confirm_commit: "configure session {session} commit"
+    confirm_abort: "configure session {session} abort"
+
+    errors:
+      - "^%\\s"
+      - "^! Error"
+      - "Invalid input"
+      - "Incomplete command"
+      - "Ambiguous command"
+      - "Invalid command"
+      - "not authorized"

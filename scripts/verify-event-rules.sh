@@ -100,7 +100,7 @@ cleanup() {
   sql "DELETE FROM event_listener_stats WHERE listener IN ('syslog','trap','pipeline')" >/dev/null
   sql "DELETE FROM maintenance_windows WHERE name LIKE '${MARK}%'" >/dev/null
   sql "DELETE FROM audit_log WHERE object_kind IN ('alert','alert_rule')
-       AND created_at > now() - interval '1 hour'" >/dev/null
+       AND at > now() - interval '1 hour'" >/dev/null
   sql "DELETE FROM users WHERE email = '${MARK}-viewer@local'" >/dev/null
   sql "DELETE FROM devices WHERE hostname LIKE '${MARK}%'" >/dev/null
   # Put the estate's own rules back exactly as they were found.

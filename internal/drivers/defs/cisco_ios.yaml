@@ -63,3 +63,25 @@ config:
   change_event:
     tags: ["%SYS-5-CONFIG_I", "%SYS-6-CONFIG_I"]
     pattern: "by (?P<who>\\S+) on (?P<from>[^ )]+)"
+
+  push:
+    enabled: true
+    enter: ["configure terminal"]
+    exit: ["end"]
+    save: "write memory"
+    restore: diff
+    negate: "no "
+    # Classic IOS has no revert timer. Stated rather than left blank: the plan a product
+    # builds for this platform carries the warning that the device cannot undo the
+    # change by itself, and that warning is the difference between an operator who
+    # schedules a console visit and one who finds out the hard way.
+    confirm: none
+    errors:
+      - "^%\\s"
+      - "^ERROR:"
+      - "Invalid input detected"
+      - "Incomplete command"
+      - "Ambiguous command"
+      - "Unknown command"
+      - "Command rejected"
+      - "Authorization failed"

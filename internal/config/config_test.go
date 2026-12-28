@@ -150,6 +150,42 @@ func TestTheShippedExampleActuallyLoads(t *testing.T) {
 		t.Errorf("retention.report_days = %d, want 730 -- a report outlives its samples, "+
 			"which is the only reason it is evidence", got)
 	}
+
+	// The push section. Two of these are not ordinary assertions about key binding.
+	//
+	// enabled MUST be false. It is the only setting in this file that makes the product
+	// write to a network, and an example that shipped with it on would turn a copied
+	// config into a collector with a privileged account and permission to use it.
+	//
+	// max_devices MUST bind, because the one in the example is lower than nothing and
+	// the server's own cap is 500. A key that failed to bind would leave a change
+	// covering five hundred devices looking approved by a file that said a hundred.
+	if cfg.Push.Enabled {
+		t.Error("push.enabled is true in the shipped example; this is the one switch " +
+			"that lets the product write to a network, and copying the example must " +
+			"never be how somebody turns it on")
+	}
+	if got := cfg.Push.Tick; got != 10*time.Second {
+		t.Errorf("push.tick = %v, want 10s as the example says", got)
+	}
+	if got := cfg.Push.Jobs; got != 2 {
+		t.Errorf("push.jobs = %d, want 2", got)
+	}
+	if got := cfg.Push.Timeout; got != 10*time.Minute {
+		t.Errorf("push.timeout = %v, want 10m", got)
+	}
+	if got := cfg.Push.MaxDevices; got != 100 {
+		t.Errorf("push.max_devices = %d, want 100 -- the example deliberately sits "+
+			"below the server's own cap, so this value binding is the whole point", got)
+	}
+	if cfg.Push.FourEyes {
+		t.Error("push.four_eyes is true in the shipped example; a two-person rule " +
+			"needs two people on shift, so it is opt-in")
+	}
+	if got := cfg.Retention.PushDays; got != 1095 {
+		t.Errorf("retention.push_days = %d, want 1095 -- the longest retention in the "+
+			"file, because it is the only record of who changed a network", got)
+	}
 }
 
 // TestTheExampleDoesNotOpenAnUnauthenticatedPort guards the default that matters.

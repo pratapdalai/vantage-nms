@@ -61,3 +61,23 @@ config:
   change_event:
     tags: ["%VSHD-5-VSHD_SYSLOG_CONFIG_I"]
     pattern: "by (?P<who>\\S+) on (?P<from>[^ )]+)"
+
+  push:
+    enabled: true
+    enter: ["configure terminal"]
+    exit: ["end"]
+    save: "copy running-config startup-config"
+    restore: diff
+    negate: "no "
+    # NX-OS has checkpoint and rollback, which is a genuine safety net -- but it is
+    # driven by named checkpoints on the device's own filesystem rather than by a timer,
+    # so nothing reverts on its own if the session is lost. That is not a confirmed
+    # commit and it is not described as one.
+    confirm: none
+    errors:
+      - "^ERROR:"
+      - "^%\\s"
+      - "Invalid command"
+      - "syntax error"
+      - "Invalid number"
+      - "permission denied"

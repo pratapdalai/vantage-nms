@@ -232,6 +232,29 @@ func run() error {
 			"note", "reports can still be run by hand from the UI or the API")
 	}
 
+	// --- Configuration push --------------------------------------------------
+	//
+	// Built on every node, like the backup service and for a related reason: PLANNING a
+	// change reads devices and alters nothing, and an operator evaluating this
+	// subsystem should be able to see exactly what it would send before granting
+	// anything the power to send it. cfg.Push.Enabled gates APPLYING, and the apply
+	// endpoint refuses with that explanation rather than silently accepting a request
+	// nothing will act on.
+	//
+	// It reuses cfg.Backup.SSH for the transport. One host-key policy, one set of
+	// credentials, one place to get it wrong -- a second SSH configuration block for
+	// the write path would be a second place to leave host-key checking off.
+	pushSvc := devconf.NewPush(st, vlt, reg, backupSvc, cfg.Push, cfg.Backup.SSH,
+		log.With("subsystem", "push"))
+	pushSvc.SetAnnouncer(notifyEnq)
+	if cfg.Push.Enabled {
+		go pushSvc.Run(ctx)
+	} else {
+		log.Info("configuration push is off",
+			"enable", "set push.enabled",
+			"note", "changes can still be planned and reviewed; applying one is refused")
+	}
+
 	// --- Event ingestion ---------------------------------------------------
 	pipeline := startEventIngestion(ctx, st, tenantID, cfg, log)
 
@@ -248,6 +271,7 @@ func run() error {
 		Backup:                 backupSvc,
 		Notify:                 notifyForAPI,
 		Reports:                reportSvc,
+		Push:                   pushSvc,
 		Log:                    log.With("subsystem", "api"),
 		WebFS:                  web.Handler(cfg.WebRoot),
 		MaxDiscoveryTargets:    cfg.Discovery.MaxTargets,
@@ -536,6 +560,14 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 					log.Error("report cleanup failed", "error", err)
 				} else if n > 0 {
 					log.Info("pruned expired report runs", "count", n)
+				}
+			}
+			if cfg.Retention.PushDays > 0 {
+				age := time.Duration(cfg.Retention.PushDays) * 24 * time.Hour
+				if n, err := st.PrunePushJobs(ctx, age); err != nil {
+					log.Error("configuration change cleanup failed", "error", err)
+				} else if n > 0 {
+					log.Info("pruned expired configuration change records", "count", n)
 				}
 			}
 		}

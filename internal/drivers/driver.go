@@ -164,7 +164,126 @@ type ConfigSpec struct {
 	// version name a person instead of appearing from nowhere.
 	ChangeEvent ChangeEventSpec `yaml:"change_event,omitempty"`
 
+	// Push says how -- and whether -- this platform may be written to. Everything
+	// about writing is declared here rather than inferred, because the inference a
+	// product would have to make is "this platform probably accepts the commands I
+	// generated", and the cost of being wrong about that is a device off the network.
+	Push PushSpec `yaml:"push,omitempty"`
+
 	compiledVolatile []*regexp.Regexp
+}
+
+// RestoreStrategy says how a stored version can be put back on a device.
+//
+// This is the decision the whole subsystem turns on, and it is the one thing almost
+// every tool in this space gets wrong. A configuration CLI is ADDITIVE: pasting a
+// stored running-config into "configure terminal" does not remove the lines that were
+// added since it was taken. It merges them. The device ends up in a state that matches
+// neither the backup nor what it had before, and the product reports success.
+//
+// So a restore is either native -- the platform has a real whole-configuration replace,
+// and then it is exact -- or it is derived from a diff, and then the product says it
+// was derived. There is no third option in which pasting a file is a restore.
+const (
+	// RestoreReplace means the platform can be told to make its configuration equal to
+	// a given text, in one operation, atomically. Junos "load override" is the real
+	// example. Preferred wherever it exists, because the result is exactly the stored
+	// version rather than the product's reading of it.
+	RestoreReplace = "replace"
+	// RestoreDiff means the product computes the difference between what the device
+	// has now and the target, and emits the commands to close it -- negations for what
+	// must go, the lines themselves for what must come back. Correct, but derived: the
+	// plan is the product's reasoning and has to be read as such.
+	RestoreDiff = "diff"
+	// RestoreNone means this product will not generate a restore for this platform.
+	// FortiOS is the case: its configuration is block-structured, a line-oriented
+	// negation is not meaningful in it, and a plausible-looking plan would be the
+	// dangerous outcome. A snippet an operator wrote by hand still pushes.
+	RestoreNone = "none"
+)
+
+// ConfirmMode says whether the device can undo a change on its own.
+const (
+	// ConfirmNative means the platform has a real confirmed-commit: the change is
+	// applied with a timer, and the device reverts it by itself unless the product
+	// comes back and confirms. This is the single most valuable safety property in
+	// configuration management, because the change that locks you out is the one you
+	// cannot undo by hand.
+	ConfirmNative = "native"
+	// ConfirmNone means it does not. Not hidden and not worked around: a plan against
+	// such a platform carries the warning, in the words an operator needs, that if this
+	// change removes the collector's path to the device then nothing here can put it
+	// back.
+	ConfirmNone = "none"
+)
+
+// PushSpec is how a platform is written to.
+//
+// The placeholders {minutes}, {hhmmss} and {session} are substituted by the executor.
+// They exist because the three platforms with a real confirmed-commit spell it three
+// different ways -- IOS-XE arms a revert timer as it enters configuration mode, Junos
+// commits with a timer on the way out, and EOS does the work in a named session -- and
+// a single pair of enter/confirm hooks with substitution covers all three without the
+// executor knowing which vendor it is talking to.
+type PushSpec struct {
+	// Enabled is declared, not derived. A platform whose push commands nobody has
+	// filled in and a platform somebody decided not to write to look identical from
+	// the outside, and only one of them should accept a push.
+	Enabled bool `yaml:"enabled"`
+
+	// Enter and Exit bracket configuration mode. Empty Enter is legitimate: FortiOS has
+	// no global configuration mode and every block brackets itself.
+	Enter []string `yaml:"enter,omitempty"`
+	Exit  []string `yaml:"exit,omitempty"`
+
+	// Commit makes the change take effect, on a platform where typing it does not.
+	// Junos is the only common one. Empty everywhere else, and that emptiness is
+	// meaningful: on IOS the line is live the moment it is accepted, which is why a
+	// failed push there has already half-happened and a failed commit on Junos has not.
+	Commit string `yaml:"commit,omitempty"`
+
+	// Save persists the running configuration across a reload. Empty on a platform
+	// where the commit already did that. This is the counterpart of the "unsaved"
+	// finding the backup subsystem reports: a push that is not saved is a change that
+	// disappears at the next power cut.
+	Save string `yaml:"save,omitempty"`
+	// SaveConfirm answers the confirmation prompt some platforms print after a save.
+	SaveConfirm string `yaml:"save_confirm,omitempty"`
+
+	// Restore is one of the RestoreStrategy constants.
+	Restore string `yaml:"restore,omitempty"`
+	// ReplaceBegin opens a whole-configuration load, ReplaceEnd closes it. Only read
+	// when Restore is "replace".
+	ReplaceBegin string `yaml:"replace_begin,omitempty"`
+	ReplaceEnd   string `yaml:"replace_end,omitempty"`
+
+	// Negate is the prefix that removes a configuration line: "no " nearly everywhere,
+	// "delete " on Junos. Only read when Restore is "diff".
+	Negate string `yaml:"negate,omitempty"`
+
+	// Confirm is one of the ConfirmMode constants.
+	Confirm string `yaml:"confirm,omitempty"`
+	// ConfirmEnter replaces Enter when the push is being made with a timer.
+	ConfirmEnter []string `yaml:"confirm_enter,omitempty"`
+	// ConfirmBegin is sent after the body and before leaving configuration mode, on a
+	// platform that arms its timer on the way out rather than on the way in.
+	ConfirmBegin string `yaml:"confirm_begin,omitempty"`
+	// ConfirmCommit makes an armed change permanent. Sent only after the device has
+	// been seen to still be reachable and the result verified.
+	ConfirmCommit string `yaml:"confirm_commit,omitempty"`
+	// ConfirmAbort gives the change up immediately rather than waiting for the timer.
+	ConfirmAbort string `yaml:"confirm_abort,omitempty"`
+
+	// Errors are the platform's in-band error markers.
+	//
+	// Network CLIs report a rejected command on the same stream as everything else and
+	// then carry on accepting the next one. A pusher that does not read them will send
+	// forty lines, have the device refuse the third, and report success -- which is how
+	// a half-applied configuration gets called a successful change. Every command's
+	// reply is matched against these, and a match stops the batch.
+	Errors []string `yaml:"errors,omitempty"`
+
+	compiledErrors []*regexp.Regexp
 }
 
 // RedactSpec masks a secret in one line, or a block of them.
@@ -211,6 +330,66 @@ func (d *Driver) SupportsConfig() bool { return strings.TrimSpace(d.Config.Runni
 // configuration. False means "there is nothing to compare", which the product must say
 // rather than reporting the device as saved.
 func (d *Driver) HasStartupConfig() bool { return strings.TrimSpace(d.Config.Startup) != "" }
+
+// SupportsPush reports whether this platform may be written to at all.
+//
+// It also requires the read path, and that is not belt-and-braces: a push verifies
+// itself by capturing the configuration afterwards and comparing it with what was
+// intended. A platform that cannot be read can still be written to, but nothing could
+// then say whether the write worked -- and an unverifiable change to a production
+// device is exactly what this subsystem exists not to make.
+func (d *Driver) SupportsPush() bool { return d.Config.Push.Enabled && d.SupportsConfig() }
+
+// RestoreStrategy is how a stored version can be put back, or "none".
+func (d *Driver) RestoreStrategy() string {
+	if !d.SupportsPush() {
+		return RestoreNone
+	}
+	switch d.Config.Push.Restore {
+	case RestoreReplace, RestoreDiff:
+		return d.Config.Push.Restore
+	default:
+		return RestoreNone
+	}
+}
+
+// ConfirmSupported reports whether the device can undo a change by itself.
+func (d *Driver) ConfirmSupported() bool {
+	return d.SupportsPush() && d.Config.Push.Confirm == ConfirmNative &&
+		d.Config.Push.ConfirmCommit != ""
+}
+
+// NeedsSave reports whether a pushed change is lost at the next reload unless saved.
+func (d *Driver) NeedsSave() bool { return strings.TrimSpace(d.Config.Push.Save) != "" }
+
+// IsCommandError reports whether a device's reply to a configuration command is a
+// refusal.
+//
+// Matched per line rather than against the whole reply, because the markers are
+// anchored to the start of a line and a device that echoes a long banner before its
+// error would otherwise defeat an anchored pattern run over the join.
+func (d *Driver) IsCommandError(reply string) bool {
+	if len(d.Config.Push.compiledErrors) == 0 {
+		return false
+	}
+	for _, ln := range strings.Split(reply, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		for _, re := range d.Config.Push.compiledErrors {
+			if re.MatchString(ln) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PushErrorPatternCount is how many refusal markers this platform declares, for the
+// capability page. Zero on a push-enabled platform is a driver bug and the API says so
+// rather than letting a push run blind.
+func (d *Driver) PushErrorPatternCount() int { return len(d.Config.Push.compiledErrors) }
 
 // IsVolatile reports whether a configuration line is one the device rewrites by itself
 // and should therefore not count as a change.
@@ -482,6 +661,84 @@ func compileConfigSpec(d *Driver) error {
 		// is almost certainly a half-finished edit, and it would present as "this
 		// platform has no configuration support" with no clue why.
 		return fmt.Errorf("driver %s: config patterns are defined but no running command is", d.Key)
+	}
+	return compilePushSpec(d)
+}
+
+// compilePushSpec validates the write path at load time.
+//
+// Every check here refuses to start rather than degrading, and they are the strictest
+// in the file on purpose. A driver that cannot read a configuration yields no backups
+// and somebody notices. A driver whose push spec is subtly wrong yields a change that
+// was sent to a production device and reported as successful, and nobody notices until
+// the device does something unexpected. The asymmetry is the whole argument.
+func compilePushSpec(d *Driver) error {
+	p := &d.Config.Push
+	if !p.Enabled {
+		// Still refuse a spec that is filled in but switched off, because the likeliest
+		// reading of one is that somebody wrote the commands and forgot the flag, and
+		// the symptom -- "this platform cannot be pushed to" with a complete spec
+		// sitting in the file -- is the kind of thing that costs an afternoon.
+		if len(p.Enter) > 0 || p.Commit != "" || p.Save != "" || p.Restore != "" {
+			return fmt.Errorf("driver %s: push commands are defined but push.enabled is false", d.Key)
+		}
+		return nil
+	}
+	if d.Config.Running == "" {
+		// Verification reads the configuration back. Without a read command the product
+		// could send a change and never be able to say whether it took.
+		return fmt.Errorf("driver %s: push is enabled but no running command is defined, so a push could never be verified", d.Key)
+	}
+
+	switch p.Restore {
+	case "", RestoreNone:
+		p.Restore = RestoreNone
+	case RestoreDiff:
+		if strings.TrimSpace(p.Negate) == "" {
+			// A diff-derived restore with no negation prefix would emit the additions
+			// and silently drop every removal, which is precisely the merge-instead-of-
+			// restore failure this strategy exists to avoid.
+			return fmt.Errorf("driver %s: restore is %q but no negate prefix is defined", d.Key, RestoreDiff)
+		}
+	case RestoreReplace:
+		if strings.TrimSpace(p.ReplaceBegin) == "" {
+			return fmt.Errorf("driver %s: restore is %q but no replace_begin command is defined", d.Key, RestoreReplace)
+		}
+	default:
+		return fmt.Errorf("driver %s: unknown restore strategy %q", d.Key, p.Restore)
+	}
+
+	switch p.Confirm {
+	case "", ConfirmNone:
+		p.Confirm = ConfirmNone
+		if p.ConfirmBegin != "" || p.ConfirmCommit != "" || len(p.ConfirmEnter) > 0 {
+			return fmt.Errorf("driver %s: confirmed-commit commands are defined but confirm is %q", d.Key, ConfirmNone)
+		}
+	case ConfirmNative:
+		if p.ConfirmCommit == "" {
+			// A timer that is armed and never confirmed reverts every change this
+			// product makes, a few minutes after making it. Refusing to start is far
+			// kinder than letting an operator discover that one device at a time.
+			return fmt.Errorf("driver %s: confirm is %q but no confirm_commit command is defined", d.Key, ConfirmNative)
+		}
+		if len(p.ConfirmEnter) == 0 && p.ConfirmBegin == "" {
+			return fmt.Errorf("driver %s: confirm is %q but nothing arms the timer", d.Key, ConfirmNative)
+		}
+	default:
+		return fmt.Errorf("driver %s: unknown confirm mode %q", d.Key, p.Confirm)
+	}
+
+	if len(p.Errors) == 0 {
+		// Without these the executor cannot tell an accepted command from a refused
+		// one, and a push would report success on a device that rejected every line.
+		return fmt.Errorf("driver %s: push is enabled but no error patterns are defined", d.Key)
+	}
+	for _, pat := range p.Errors {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return fmt.Errorf("driver %s: bad push error pattern %q: %w", d.Key, pat, err)
+		}
+		p.compiledErrors = append(p.compiledErrors, re)
 	}
 	return nil
 }

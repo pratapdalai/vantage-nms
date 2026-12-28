@@ -338,3 +338,136 @@ func summaryFloat(summary map[string]any, key string) (float64, bool) {
 	}
 	return 0, false
 }
+
+// renderPush turns a finished configuration change into a message.
+//
+// The one notification in this product that reports on what WE did rather than on what
+// the network did, and it is written for the reader who is about to be paged by it:
+// somebody who will see alerts from these devices in the next few minutes and needs to
+// know in one line whether they were caused by this.
+//
+// So the devices that went wrong are named, and the ones that worked are counted. Forty
+// hostnames is a message nobody reads; "38 changed, 2 failed: core-sw-3, core-sw-7" is
+// one somebody acts on.
+func renderPush(job model.PushJob, tasks []model.PushTask, baseURL string, now timeNow) model.Notification {
+	n := model.Notification{
+		Kind: model.NotifyPushFinished,
+		// Info even on a partial result. The severity scale in this product means "how
+		// broken is the network", and a failed push has not broken anything by itself;
+		// what it may have broken will arrive as its own alerts, with their own
+		// severity, through the suppression engine that exists to group them.
+		Severity:       model.SevInfo,
+		Title:          fmt.Sprintf("Configuration %s %s: %s", job.Kind.Noun(), pushVerb(job.State), job.Name),
+		PushJobID:      job.ID,
+		PushKind:       string(job.Kind),
+		PushRisk:       string(job.Risk),
+		DevicesChanged: job.DevicesChanged,
+		DevicesFailed:  job.DevicesFailed,
+		Actor:          job.ApprovedBy,
+		At:             now(),
+	}
+	if n.Actor == "" {
+		n.Actor = job.RequestedBy
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n", job.Outcome())
+	if job.ApprovedBy != "" && job.ApprovedBy != job.RequestedBy {
+		fmt.Fprintf(&b, "Asked for by %s, applied by %s\n", job.RequestedBy, job.ApprovedBy)
+	} else if job.RequestedBy != "" {
+		fmt.Fprintf(&b, "By %s\n", job.RequestedBy)
+	}
+	if job.Kind == model.PushRestore && job.SourceLabel != "" {
+		fmt.Fprintf(&b, "Restored from: %s\n", job.SourceLabel)
+	}
+	if job.TemplateName != "" {
+		fmt.Fprintf(&b, "Template: %s\n", job.TemplateName)
+	}
+	if job.DevicesNoChange > 0 {
+		fmt.Fprintf(&b, "Already correct: %d\n", job.DevicesNoChange)
+	}
+	if job.DevicesBlocked > 0 {
+		fmt.Fprintf(&b, "Blocked before anything was sent: %d\n", job.DevicesBlocked)
+	}
+	if job.DevicesSkipped > 0 {
+		fmt.Fprintf(&b, "Not attempted: %d\n", job.DevicesSkipped)
+	}
+
+	// The devices somebody has to do something about, worst first. The caller has
+	// already sorted them; this only decides how many to name.
+	named := 0
+	for _, t := range tasks {
+		if t.State.Succeeded() || t.State == model.PushTaskSkipped ||
+			t.State == model.PushTaskCancelled {
+			continue
+		}
+		if named == 0 {
+			b.WriteString("\nNeeds attention:\n")
+		}
+		if named >= maxNamedDevices {
+			fmt.Fprintf(&b, "  … and %d more\n", countNeedingAttention(tasks)-named)
+			break
+		}
+		fmt.Fprintf(&b, "  %s — %s\n", t.Hostname, t.State.Describe())
+		named++
+	}
+
+	// The sentence that stops a 3am misdiagnosis. A device nobody could read after a
+	// change is the single most urgent line this product can print, and it is said in
+	// those words rather than left to be inferred from a state name.
+	if unverified := countState(tasks, model.PushTaskUnverified); unverified > 0 {
+		fmt.Fprintf(&b, "\n%d device(s) were changed and could not then be read. "+
+			"Nobody can say what state they are in.\n", unverified)
+	}
+	if reverted := countState(tasks, model.PushTaskReverted); reverted > 0 {
+		fmt.Fprintf(&b, "\n%d device(s) are putting their own configuration back, "+
+			"because the change was not confirmed.\n", reverted)
+	}
+
+	n.Body = strings.TrimRight(b.String(), "\n")
+	if baseURL != "" {
+		n.URL = fmt.Sprintf("%s/changes/%d", strings.TrimRight(baseURL, "/"), job.ID)
+	}
+	return n
+}
+
+// maxNamedDevices is how many hostnames a message carries before it starts counting.
+const maxNamedDevices = 10
+
+func pushVerb(s model.PushJobState) string {
+	switch s {
+	case model.PushJobApplied:
+		return "applied"
+	case model.PushJobPartial:
+		return "partly applied"
+	case model.PushJobFailed:
+		return "failed"
+	case model.PushJobCancelled:
+		return "cancelled"
+	case model.PushJobPaused:
+		return "paused for review"
+	default:
+		return string(s)
+	}
+}
+
+func countState(tasks []model.PushTask, want model.PushTaskState) int {
+	n := 0
+	for _, t := range tasks {
+		if t.State == want {
+			n++
+		}
+	}
+	return n
+}
+
+func countNeedingAttention(tasks []model.PushTask) int {
+	n := 0
+	for _, t := range tasks {
+		if !t.State.Succeeded() && t.State != model.PushTaskSkipped &&
+			t.State != model.PushTaskCancelled {
+			n++
+		}
+	}
+	return n
+}

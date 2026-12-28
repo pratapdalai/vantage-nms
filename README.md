@@ -14,19 +14,21 @@ never `down`, because what was lost was the view and not the device.
 **Phase 1 vertical slice — complete and building. Phase 2 complete: syslog and SNMP
 trap ingestion is built and verified, an event can now raise an alert, device
 configurations are backed up, diffed and searched, an alert worth sending reaches a
-webhook, Slack, a mailbox or a paging vendor, and availability, capacity and inventory
-are reported over a period and exportable.**
+webhook, Slack, a mailbox or a paging vendor, availability, capacity and inventory are
+reported over a period and exportable, and a configuration can now be written back —
+planned against the live device, reviewed command by command, applied by a second
+person, and proved by reading the device again afterwards.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~38,000 lines across 102 files |
-| Schema | PostgreSQL, 15 migrations |
+| Backend | Go, ~55,000 lines across 148 files |
+| Schema | PostgreSQL, 16 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 20 pages |
-| Tests | 36 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 1,049 checks across eleven harnesses — 169 configuration backup, 159 notification delivery, 116 event rules, 112 reporting, 85 rule editor, 84 push ingestion, 77 accounts, 74 audit trail, 72 correlation and suppression, 57 against live SNMP agents, 44 API |
+| Frontend | React + TypeScript, 22 pages |
+| Tests | 39 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 1,196 checks across twelve harnesses — 169 configuration backup, 159 notification delivery, 137 configuration push, 116 event rules, 112 reporting, 85 rule editor, 84 push ingestion, 80 audit trail, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -51,16 +53,16 @@ Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
 
 ## Verification
 
-Ten harnesses, all against a real database — none of them mocks anything, and three of
+Twelve harnesses, all against a real database — none of them mocks anything, and four of
 them do not mock what is on the other end of the wire either:
 
 ```bash
 export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmode=disable"
 
-scripts/verify-e2e.sh          # 44 checks: schema, auth, every endpoint, the UI bundle
+scripts/verify-e2e.sh          # 48 checks: schema, auth, every endpoint, the UI bundle
 PSQL=psql scripts/verify-suppression.sh   # 72 checks: the suppression claims themselves
 PSQL=psql scripts/verify-devices.sh       # 57 checks: the pipeline against live SNMP agents
-PSQL=psql scripts/verify-audit.sh         # 74 checks: the trail, and who may read it
+PSQL=psql scripts/verify-audit.sh         # 80 checks: the trail, and who may read it
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
 PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
@@ -68,6 +70,7 @@ PSQL=psql scripts/verify-event-rules.sh   # 116 checks: firing, grouping and cle
 PSQL=psql scripts/verify-config.sh        # 169 checks: configuration backup, diff, and what must not leak
 PSQL=psql scripts/verify-notify.sh        # 159 checks: what is delivered, and what is withheld
 PSQL=psql scripts/verify-reports.sh       # 112 checks: the figures, and what the report refuses to say
+PSQL=psql scripts/verify-push.sh          # 137 checks: writing to a network, and everything it declines to do
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -354,6 +357,51 @@ hide the first. The count of refusals is published in the run's summary, because
 often a product declined to project is the figure that says whether its projections are
 worth anything.
 
+`verify-push.sh` proves the only part of this product that writes to a network, and
+almost every check in it is a check that it declined to do something. It drives six
+simulated devices over real SSH, three of which misbehave on purpose: one accepts every
+command and applies none of them, one refuses a command mid-batch, and one stops
+accepting connections the moment its configuration changes.
+
+Four claims carry the subsystem, and the harness is built around them.
+
+**Planning changes nothing.** A plan is made by reading the device, diffing and writing
+commands into a table, so the first thing the harness does is plan a change on a node
+with `push.enabled` off, read the plan back, confirm applying is refused in those words,
+and then read the device's configuration from the simulator to prove the line is not on
+it. That posture — plan everything, apply nothing, read the plans — is what the product
+recommends, and it is only safe if this is true.
+
+**Pasting a configuration back is not a restore.** A configuration CLI is additive:
+re-sending last month's running config merges with what is there now and leaves the
+device in a state matching neither. The harness captures a device, changes it, restores
+it, and asserts the added line is **gone** — which no paste could achieve.
+
+**"The commands were accepted" is not "the change was made."** The device that accepts
+and ignores is the central test. Nothing in the exchange reports a problem: no error, no
+complaint, the prompt comes back. Only reading the configuration back over a fresh
+connection catches it, and the product must report that device as `drifted` — never as
+applied.
+
+**A revert timer is confirmed last and only on evidence.** The simulated devices really
+do revert. The device that stops answering gets its change, is unreachable for the
+read-back, is reported as `reverted` rather than applied, and then puts its own
+configuration back while the harness watches.
+
+It found four real defects, every one of them the kind that passes a unit test. The
+presence check that decides whether a line is already on a device was a flat set, so
+" shutdown" — which sits under `interface Vlan1` on nearly every switch in existence —
+made a snippet shutting down a different interface plan to nothing and report that the
+device **already matched**. The same flatness was in verification, where a line found in
+any block counted as evidence for a line intended for one specific block. Every
+redaction rule is anchored at the start of a line, so `no snmp-server community s3cr3t`
+matched none of them — and a snippet's rollback is built by negating what it added,
+which published the credential through the plan people read before approving. And a
+driver that arms its revert timer on the way out had been recorded as armed on the way
+in, which put untouched devices in the loudest banner in the product and reported a
+clean refusal as a revert. All four have regression tests; the harness also had its own
+reckoning, since two of its assertions were passing vacuously on an empty pipe.
+
 The devices harness is where most of the real bugs were found, because they were the kind
 that only appear end to end and over time: role inference that rooted the dependency tree on
 an access switch and left the core a leaf, OSPF routes reported as BGP from the wrong
@@ -397,7 +445,8 @@ internal/topology/     link resolution and the dependency tree
 internal/poller/       scheduling, counter rates, status determination
 internal/alerting/     the state machine, event rules and dependency suppression
 internal/pathtrace/    forwarding path from collected routing state
-internal/devconf/      configuration capture over SSH, redaction, normalisation, diff
+internal/devconf/      configuration capture over SSH, redaction, normalisation, diff,
+                       and the push side: risk, planning, execution, verification
 internal/sshsim/       simulated device CLIs on real SSH sockets, for the harness
 internal/notify/       channels, the delivery outbox, the SSRF guard, the senders
 internal/notifysim/    HTTP and SMTP sinks on real sockets, for the harness
@@ -414,13 +463,17 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Configuration push and restore. The product now holds every version and can show you
-   exactly what changed; writing one back is a separate and much more dangerous act, and
-   it is deliberately out of the backup slice.
-2. On-call rotations and escalation policies are deliberately not on this list. That is
+1. Compliance policy: assert that every device in a scope carries — or does not carry —
+   a set of configuration lines, and report the estate against it. The pieces are all
+   here now (versions, normalisation, selectors, risk, a planner that can produce the
+   remediation), and a policy that can only report is a safe first half.
+2. FortiOS restore. The platform is pushable and its block-structured configuration
+   defeats the line-oriented diff, so this build refuses to generate one rather than
+   offer a plausible wrong plan. Doing it properly means a structural diff.
+3. On-call rotations and escalation policies are deliberately not on this list. That is
    a paging product, and the honest thing is to integrate with the ones that exist —
    which is what the PagerDuty channel does.
-3. Re-quote competitor pricing before committing to the pricing wedge.
+4. Re-quote competitor pricing before committing to the pricing wedge.
 
 Done since the first draft of this list: SNMP collection, driver identification and
 neighbour discovery are now proven against live agents rather than by unit test alone
@@ -433,8 +486,12 @@ webhook, Slack, email and PagerDuty, through a transactional outbox that records
 attempt and withholds everything the suppression engine withheld (`verify-notify.sh`,
 159 checks); availability, capacity and inventory are reported over a period, kept as
 evidence rather than recomputed, exportable, and honest about what they do not know
-(`verify-reports.sh`, 112 checks); and the module path is settled at
-`github.com/pratapdalai/vantage-nms`.
+(`verify-reports.sh`, 112 checks); a configuration can now be written back as well as
+read — planned against the live device, rendered command by command with its risk
+stated, refused outright where it would reload or erase, applied by a second person,
+armed with a revert timer the device itself enforces, and proved by reading the device
+again over a new connection (`verify-push.sh`, 137 checks); and the module path is
+settled at `github.com/pratapdalai/vantage-nms`.
 
 ## Licence
 

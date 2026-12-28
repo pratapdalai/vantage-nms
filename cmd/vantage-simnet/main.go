@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -62,8 +63,23 @@ func main() {
 		sshPassword = flag.String("ssh-password", "simulated-device-password", "password the simulated devices accept")
 		sshEnable   = flag.String("ssh-enable", "simulated-enable-password", "enable password; empty means no enable step")
 		sshPager    = flag.Bool("ssh-pager", false, "leave the pager on, so output arrives interrupted by --More--")
-		dumpDir     = flag.String("dump-snmprec", "", "write each device's MIB as .snmprec here and exit")
-		quiet       = flag.Bool("quiet", false, "only log errors")
+
+		// Misbehaviour on the WRITE path, per device. Each of these reproduces a way
+		// real equipment defeats a configuration push, and the point of naming one
+		// device is that a harness can prove the product treats it differently from
+		// the devices beside it rather than failing the whole estate.
+		pushRefuse = flag.String("push-refuse", "",
+			"host=text: this device rejects any configuration line containing text")
+		pushIgnore = flag.String("push-ignore", "",
+			"host=text: this device ACCEPTS such a line and does not apply it, silently")
+		pushDrop = flag.String("push-drop", "",
+			"comma-separated hosts that stop accepting new connections once changed")
+		pushNoSave = flag.String("push-nosave", "",
+			"comma-separated hosts whose save command fails")
+		pushRevert = flag.Duration("push-revert", 0,
+			"how long an unconfirmed change survives before the device puts its own configuration back")
+		dumpDir = flag.String("dump-snmprec", "", "write each device's MIB as .snmprec here and exit")
+		quiet   = flag.Bool("quiet", false, "only log errors")
 
 		// Trap sending. A simulated estate that can answer a poll but cannot push a
 		// notification only exercises half the collector, and the half it leaves out
@@ -163,9 +179,16 @@ func main() {
 	var clis *cliEstate
 	if *withSSH {
 		var err error
+		refuseHost, refuseText := splitHostText(*pushRefuse)
+		ignoreHost, ignoreText := splitHostText(*pushIgnore)
 		clis, err = startCLIs(campus, cliOptions{
 			Port: *sshPort, Username: *sshUser, Password: *sshPassword,
 			EnablePassword: *sshEnable, Pager: *sshPager, Quiet: *quiet,
+			RefuseHost: refuseHost, RefuseText: refuseText,
+			IgnoreHost: ignoreHost, IgnoreText: ignoreText,
+			DropHosts:   splitHosts(*pushDrop),
+			NoSaveHosts: splitHosts(*pushNoSave),
+			RevertAfter: *pushRevert,
 		})
 		if err != nil {
 			fatal("%v\n\nIf this is an address-in-use error, something is already "+
@@ -235,6 +258,46 @@ type cliOptions struct {
 	EnablePassword string
 	Pager          bool
 	Quiet          bool
+
+	RefuseHost, RefuseText string
+	IgnoreHost, IgnoreText string
+	DropHosts              []string
+	NoSaveHosts            []string
+	RevertAfter            time.Duration
+}
+
+// splitHostText reads a "host=text" flag. A missing "=" is taken as a host with an
+// empty text, which matches nothing -- a silent no-op is better here than a parse error
+// that stops a simulator somebody is using to debug something else.
+func splitHostText(v string) (string, string) {
+	host, text, ok := strings.Cut(v, "=")
+	if !ok {
+		return strings.TrimSpace(v), ""
+	}
+	return strings.TrimSpace(host), text
+}
+
+func splitHosts(v string) []string {
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func hostIn(list []string, host string) bool {
+	for _, h := range list {
+		if strings.EqualFold(h, host) {
+			return true
+		}
+	}
+	return false
 }
 
 // cliEstate is one simulated CLI per simulated device.
@@ -254,11 +317,20 @@ func (e *cliEstate) Stop() {
 }
 
 // Device returns one device's CLI by hostname.
+// Device finds a simulated CLI by hostname, in either form.
+//
+// The map is keyed by the full name ("dist1.sim.local"), but every behaviour flag on
+// the command line names the short one ("dist1"), so a harness that got the flag right
+// would get the lookup wrong -- and the answer is a 400 that reads like a missing
+// device rather than a naming mismatch. Both forms resolve.
 func (e *cliEstate) Device(host string) *sshsim.Device {
 	if e == nil {
 		return nil
 	}
-	return e.devices[host]
+	if d := e.devices[host]; d != nil {
+		return d
+	}
+	return e.devices[host+".sim.local"]
 }
 
 // startCLIs serves a CLI on each device's own management address, so the collector
@@ -270,14 +342,20 @@ func startCLIs(c *snmpsim.Campus, o cliOptions) (*cliEstate, error) {
 		devices: make(map[string]*sshsim.Device, len(c.Devices)),
 	}
 	for _, d := range c.Devices {
+		short := strings.TrimSuffix(d.Hostname, ".sim.local")
 		dev := &sshsim.Device{
-			Hostname:       strings.TrimSuffix(d.Hostname, ".sim.local"),
+			Hostname:       short,
 			Platform:       string(d.Platform),
 			Username:       o.Username,
 			Password:       o.Password,
 			EnablePassword: o.EnablePassword,
 			Behaviour: sshsim.Behaviour{
-				Pager: o.Pager,
+				Pager:           o.Pager,
+				RefuseConfig:    textFor(o.RefuseHost, o.RefuseText, short),
+				IgnoreConfig:    textFor(o.IgnoreHost, o.IgnoreText, short),
+				DropAfterConfig: hostIn(o.DropHosts, short),
+				NoSave:          hostIn(o.NoSaveHosts, short),
+				RevertAfter:     o.RevertAfter,
 				// Only the platforms that have one. Junos and FortiOS have no enable
 				// step at all, and a simulator that asked for an enable password on a
 				// Juniper device would be testing the collector against equipment that
@@ -334,6 +412,38 @@ func serveControl(c *snmpsim.Campus, opts snmpsim.CampusOptions, addr string, qu
 			log.Printf("config-edit: %s replaced a line matching %q", host, find)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"host": host, "edited": true})
+	})
+
+	// What the device actually holds right now, as plain text.
+	//
+	// This exists for one reason: the product's own read-back is the thing under test
+	// in the push harness, so it cannot also be the source of truth. A harness that
+	// asked the product whether the product's change worked would pass on a build that
+	// never connected to anything.
+	mux.HandleFunc("/config", func(w http.ResponseWriter, r *http.Request) {
+		host := r.URL.Query().Get("host")
+		dev := clis.Device(host)
+		if dev == nil {
+			http.Error(w, "no simulated CLI for host "+host, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, dev.RunningConfig())
+	})
+
+	// Whether the device is sitting on an unconfirmed change, and whether the change
+	// was applied at all -- the two facts a revert-timer test turns on.
+	mux.HandleFunc("/push-state", func(w http.ResponseWriter, r *http.Request) {
+		host := r.URL.Query().Get("host")
+		dev := clis.Device(host)
+		if dev == nil {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"error": "no simulated CLI for host " + host})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"host": host, "armed": dev.Armed(), "applied": dev.Applied(),
+		})
 	})
 
 	// Copying running over startup, as "write memory" does -- so a harness can create
@@ -423,4 +533,14 @@ func writeJSON(w http.ResponseWriter, code int, body any) {
 func fatal(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "vantage-simnet: "+format+"\n", args...)
 	os.Exit(1)
+}
+
+// textFor returns the misbehaviour text for a device, or empty if this is not the
+// named device. Matched on the short hostname, which is what an operator reads in the
+// product and therefore what they will type into the flag.
+func textFor(namedHost, text, host string) string {
+	if namedHost == "" || !strings.EqualFold(namedHost, host) {
+		return ""
+	}
+	return text
 }

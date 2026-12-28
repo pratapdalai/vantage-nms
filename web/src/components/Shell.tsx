@@ -29,6 +29,11 @@ const nav: { group: string; items: NavItem[] }[] = [
   { group: 'Configure', items: [
     { to: '/discovery', label: 'Discovery', glyph: '◎' },
     { to: '/configuration', label: 'Configuration', glyph: '❏' },
+    // Directly under Configuration, because it is the same subject read the other way
+    // round: that page says what a device holds, this one changes it. Kept as its own
+    // entry rather than a tab there, since everything else in this product reads and
+    // this is the one place that writes.
+    { to: '/changes', label: 'Change', glyph: '✎' },
     { to: '/rules', label: 'Alert rules', glyph: '☰' },
     // Beside the alert rules rather than under Settings: a route is the same kind of
     // judgement as a rule -- what is worth telling somebody about -- and the two are

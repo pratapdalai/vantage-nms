@@ -183,7 +183,7 @@ func (r NotifyRoute) WantsKind(kind NotifyKind) bool {
 		return r.OnAck
 	case NotifyIncidentOpen, NotifyIncidentResolve:
 		return r.OnIncident
-	case NotifyTest, NotifyReportReady:
+	case NotifyTest, NotifyReportReady, NotifyPushFinished:
 		// Addressed, not matched. A test is sent to a channel by a person who just
 		// asked for it, and refusing it because the route filters on severity would
 		// teach the operator that the button is broken; a report is sent to the
@@ -213,7 +213,14 @@ const (
 	// refuses it at save time -- the first report to arrive at 06:00 on a pager is the
 	// last thing anybody reads from that integration before muting it.
 	NotifyReportReady NotifyKind = "report.ready"
-	NotifyTest        NotifyKind = "test"
+	// NotifyPushFinished announces a finished configuration change. Like a report it is
+	// addressed rather than routed, and like a report it is kept off paging channels --
+	// but for the opposite reason. A report on a pager is noise; a CHANGE on a pager is
+	// an incident that has not happened yet, and the product should not be the thing
+	// that cries wolf before the alerting does. The change is announced where people
+	// read, and the alerts it causes page on their own.
+	NotifyPushFinished NotifyKind = "push.finished"
+	NotifyTest         NotifyKind = "test"
 )
 
 // Addressed reports whether this kind goes to a channel somebody named rather than to
@@ -221,7 +228,7 @@ const (
 // decide which of many faults reach a destination, and neither of these is one of many
 // faults.
 func (k NotifyKind) Addressed() bool {
-	return k == NotifyTest || k == NotifyReportReady
+	return k == NotifyTest || k == NotifyReportReady || k == NotifyPushFinished
 }
 
 // Resolving reports whether the kind closes something rather than opening it. The
@@ -291,6 +298,15 @@ type Notification struct {
 	ReportKind  string `json:"report_kind,omitempty"`
 	ReportRows  int    `json:"report_rows,omitempty"`
 
+	// PushJobID and the fields beside it are set on a finished configuration change.
+	// DevicesChanged is the number that matters in a channel: everything else in this
+	// product reports on what the network did, and this reports on what we did to it.
+	PushJobID      int64  `json:"push_job_id,omitempty"`
+	PushKind       string `json:"push_kind,omitempty"`
+	PushRisk       string `json:"push_risk,omitempty"`
+	DevicesChanged int    `json:"devices_changed,omitempty"`
+	DevicesFailed  int    `json:"devices_failed,omitempty"`
+
 	// URL is a deep link back into this product, so the message is a starting point
 	// rather than a dead end.
 	URL string `json:"url,omitempty"`
@@ -314,6 +330,7 @@ type OutboxItem struct {
 	AlertID     *int64   `json:"alert_id,omitempty"`
 	IncidentID  *int64   `json:"incident_id,omitempty"`
 	ReportRunID *int64   `json:"report_run_id,omitempty"`
+	PushJobID   *int64   `json:"push_job_id,omitempty"`
 	DeviceID    *int64   `json:"device_id,omitempty"`
 	Severity    Severity `json:"severity"`
 

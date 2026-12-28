@@ -164,6 +164,14 @@ check "configuration changes"  "/config/changes"           '"changes"'
 check "reporting catalogue"    "/reports/catalog"          '"capacity_metrics"'
 check "saved reports"          "/reports/defs"             '"reports"'
 check "report runs"            "/reports/runs"             '"runs"'
+# The configuration-push reads. The capabilities answer is the one that matters here:
+# every control on the change page is built from it, and it is also the product's own
+# published statement of what it can and cannot do to each platform. If this returned
+# an empty list the UI would offer an apply button for devices nothing can be sent to.
+check "push capabilities"      "/push/capabilities"        '"restore"'
+check "push overview"          "/push/overview"            '"summary"'
+check "push changes"           "/push/jobs"                '"jobs"'
+check "push templates"         "/push/templates"           '"templates"'
 
 say "5. Seeded alert rules"
 rules="$(curl -s -b "$COOKIES" "${BASE}/alert-rules")"

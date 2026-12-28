@@ -48,6 +48,14 @@ type Config struct {
 	// an operator's estate because it was installed has made that decision for them.
 	Backup devconf.Config `yaml:"backup"`
 
+	// Push WRITES to devices. The only subsystem here whose default is off for a
+	// reason other than cost or noise: a monitoring product that can reconfigure the
+	// estate the moment it is installed is one that was given that power without
+	// anybody deciding it should have it. It reuses backup.ssh for the transport and
+	// the same credentials, because it is the same connection to the same device --
+	// there is no second place to get the host-key policy wrong.
+	Push devconf.PushConfig `yaml:"push"`
+
 	// Notify delivers alerts to chat, mail and paging. Off by default, for a reason
 	// closer to the listeners below than to Backup: it makes this server issue outbound
 	// requests to addresses an operator supplies, and the server sits where it can
@@ -275,6 +283,13 @@ type RetentionConfig struct {
 	// survives the measurements, so that an availability number quoted in November can
 	// still be produced in March when the raw samples are long gone.
 	ReportDays int `yaml:"report_days"`
+
+	// PushDays is how long the record of a configuration change is kept. The longest
+	// retention in the product by default, and deliberately: every other table here
+	// records something the network did, and this one records something we did to it.
+	// "Who changed this, and what did they change it from" is a question that gets
+	// asked years later, usually by somebody who was not there.
+	PushDays int `yaml:"push_days"`
 }
 
 // Default returns a configuration that is safe and useful out of the box.
@@ -322,8 +337,10 @@ func Default() Config {
 			BackupRunDays:   30,
 			NotifyDays:      30,
 			ReportDays:      730,
+			PushDays:        1095,
 		},
 		Backup:    devconf.DefaultConfig(),
+		Push:      devconf.DefaultPushConfig(),
 		Notify:    notify.DefaultConfig(),
 		Reporting: reporting.DefaultConfig(),
 		Syslog: SyslogConfig{
@@ -421,6 +438,12 @@ func Load(path string) (Config, error) {
 	// a notification sink on the same host -- is commonest exactly there.
 	envList("VANTAGE_NOTIFY_ALLOW_HOSTS", &cfg.Notify.AllowHosts)
 
+	envBool("VANTAGE_PUSH_ENABLED", &cfg.Push.Enabled)
+	envBool("VANTAGE_PUSH_FOUR_EYES", &cfg.Push.FourEyes)
+	envInt("VANTAGE_PUSH_MAX_DEVICES", &cfg.Push.MaxDevices)
+	envDur("VANTAGE_PUSH_TIMEOUT", &cfg.Push.Timeout)
+	envStr("VANTAGE_PUSH_ANNOUNCE_CHANNEL", &cfg.Push.AnnounceChannel)
+
 	envBool("VANTAGE_REPORTING_ENABLED", &cfg.Reporting.Enabled)
 	envDur("VANTAGE_REPORTING_TICK", &cfg.Reporting.Tick)
 	envDur("VANTAGE_REPORTING_TIMEOUT", &cfg.Reporting.Timeout)
@@ -515,6 +538,36 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("backup.interval is %s; the floor is 5m, because a "+
 			"configuration read holds an interactive session open on the device",
 			cfg.Backup.Interval)
+	}
+
+	// Pushing without the ability to read a configuration back is the one combination
+	// this product refuses outright. A push is verified by capturing the configuration
+	// afterwards and comparing it with what was intended; with the backup subsystem off
+	// there is nothing to capture with, and every change would be recorded as
+	// "unverified" -- which is to say the product would be writing to a production
+	// estate and unable to say what it had done. Refused at startup rather than
+	// discovered one device at a time.
+	if cfg.Push.Enabled && !cfg.Backup.Enabled {
+		return cfg, fmt.Errorf("push.enabled is true but backup.enabled is false; a " +
+			"configuration change is verified by reading the configuration back, so " +
+			"pushing without the backup subsystem would mean changing devices and " +
+			"being unable to say what state they ended in")
+	}
+	if cfg.Push.MaxDevices < 0 {
+		return cfg, fmt.Errorf("push.max_devices is %d; it cannot be negative",
+			cfg.Push.MaxDevices)
+	}
+	if cfg.Push.Timeout > 0 && cfg.Push.Timeout < time.Minute {
+		// Three sessions, a capture at each end and a configuration load in the middle.
+		// A minute is not a budget for that, and a timeout that fires mid-push is the
+		// one failure mode the whole design is arranged to avoid.
+		return cfg, fmt.Errorf("push.timeout is %s; the floor is 1m, because one device "+
+			"means a capture, a configuration session, a reconnection and a second capture",
+			cfg.Push.Timeout)
+	}
+	if cfg.Retention.PushDays < 0 {
+		return cfg, fmt.Errorf("retention.push_days is %d; it cannot be negative",
+			cfg.Retention.PushDays)
 	}
 	return cfg, nil
 }

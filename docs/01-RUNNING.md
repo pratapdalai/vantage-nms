@@ -422,6 +422,142 @@ point. Past `raw_days`, the figures in a stored run cannot be recomputed from an
 shortening this throws away numbers that cannot be got back. A run still computing is
 never pruned.
 
+## 10. Changing a configuration
+
+Everything above this point reads the network. This writes to it, and it is off by
+default.
+
+With `push.enabled` false a change can still be prepared, planned against the live
+devices, and reviewed line by line; only the act of sending is refused, and the refusal
+says so in those words. **That is the intended posture for most of a deployment's life.**
+The plan is the valuable part — an engineer who can see the exact commands, in order,
+with the risky ones named, has most of the benefit and none of the risk. Turn sending on
+when somebody is ready to be accountable for it.
+
+It requires `backup.enabled`, and the loader refuses to start otherwise. Not a
+convenience: a change is planned against the device's configuration read **fresh**, and
+verified by reading it **again** afterwards. Without the backup subsystem there is
+nothing to plan against and nothing to verify with, and a push that cannot verify is a
+push that reports "accepted" and means nothing.
+
+**Change > Prepare a change.** Two kinds:
+
+- **Apply configuration lines** — a snippet you write or a saved template, sent as
+  written. Indent a line to put it inside the block above it, exactly as at the console.
+- **Restore a stored version** — make a device match a stored configuration again.
+
+### Why a restore is not a paste
+
+This is the single most important thing to understand about this subsystem. A
+configuration CLI is **additive**. Re-sending last month's running config does not remove
+the lines added since; it merges with them, and the device ends in a state matching
+neither the stored version nor what it had. A product that calls that a restore is
+telling you something untrue at the worst possible moment.
+
+So a restore here is one of two things, and the product tells you which per platform
+under **What this build can do to each platform**:
+
+- **Exact.** Junos has a real whole-configuration replace (`load override terminal`), so
+  the device ends up holding precisely the stored version.
+- **Derived.** On IOS, IOS-XE, NX-OS and EOS there is no such operation, so the product
+  diffs what the device has **now** against the target and writes negations for what has
+  to go. The result is correct, but it is the product's reasoning rather than a copy.
+  **Read the plan.**
+- **Refused.** FortiOS is pushable and gets no generated restore at all. Its
+  block-structured configuration defeats a line-oriented diff, and a plausible wrong plan
+  is worse than no plan, because somebody would approve it.
+
+### What it will not do, however you type it
+
+`reload`, `write erase`, `format`, `boot system`, `configure replace`, `rollback N`,
+copying a file over the running configuration, deleting files. These are **refused at
+plan time** and no setting enables them. The reason is uniform: none of them can be
+diffed, verified by reading the configuration back, or undone by a revert timer — the
+three things that make every other change here recoverable.
+
+### Reviewing one
+
+The plan page is built for the person who did **not** prepare the change. Every line is
+shown with a gutter mark (`+` added, `-` removed, `·` scaffolding the product added), in
+the order it will be sent, with the risky ones carrying the sentence explaining why — not
+a colour. Scaffolding like `configure terminal` and `write memory` is dimmed, never
+hidden: you should be able to count every command that will reach the device.
+
+Each device also shows the **rollback**. For a snippet it is an estimate at plan time
+(negating what was added cannot restore a value the snippet overwrote), labelled as one.
+For a restore it is the reverse diff, where both sides are known. After the push it is
+**recomputed** from the configuration captured before against the one captured after,
+which is two facts rather than a guess.
+
+### Applying one
+
+Applying needs an **administrator**. Anyone who can write may prepare a change and anyone
+may read it; sending configuration is a separate permission on purpose. Set
+`push.four_eyes` and the person who applies must additionally not be the person who asked
+— four eyes on a production change, built from the two roles that already exist. Cancelling
+needs only a writer, because stopping is the safe direction.
+
+Then, per device, in this order:
+
+1. **Capture** the configuration as it is, and check its hash against the one the plan was
+   made from. A device that moved since planning is reported `stale` and **nothing is
+   sent** — the plan describes a device that no longer exists.
+2. **Arm a revert timer**, where the platform has one. IOS-XE, EOS and Junos do; classic
+   IOS and NX-OS do not, and the capabilities table says so.
+3. **Send the commands**, matching every reply against the platform's declared refusal
+   markers. Devices report refusals in-band and then carry on accepting, so a batch that
+   is "going fine" has to be checked line by line.
+4. **Disconnect.**
+5. **Reconnect on a new connection** and read the configuration back. This is not
+   fastidiousness: an access list on the VTY lines, a management-address change or an SSH
+   transport change does not disturb a session established *before* the change. Reading
+   back down the session that made it would report success on a device nobody can reach
+   again.
+6. **Compare** it with what was intended.
+7. **Confirm the revert timer** — last, and only on that evidence. Anything that goes
+   wrong leaves the timer to expire and the device puts its own configuration back.
+8. **Save**, after it verifies and never before. Saving a wrong change removes the last
+   remedy, which is a power cycle.
+
+A device that accepted every command and applied none of them is reported `drifted`, with
+the lines still missing listed. That is not a rare case — an unlicensed feature, a missing
+module, or a platform quietly declining all look exactly like success on the wire — and
+step 5 is the only thing in the product that catches it.
+
+### The banner you must not ignore
+
+If a collector stops between arming a timer and confirming it, devices are left minutes
+away from changing underneath whoever is looking at them: the job still says "applying",
+the devices still look fine, and then they revert. The change page names every such
+device at the top, loudly. It is the only banner in this product that reports on the
+product itself rather than on the network.
+
+### Templates and credentials
+
+A template is stored **sealed**, like a device credential, and rendered redacted. A
+template that sets a community or a key is credential material the moment it is saved.
+The unredacted body is an administrator-only, audited read — and the editor asks for it
+explicitly before editing, because saving the redacted copy would store the masking
+tokens as the body.
+
+The same split runs through the push itself: a plan is **rendered redacted and executed
+raw**. Executing the redacted form would push the literal string `[secret:password:a1b2c3]`
+into a device as somebody's password.
+
+### Settings worth knowing
+
+| | |
+|---|---|
+| `push.max_devices` | the most devices one change may cover. The real limit is how many plans a person will read before approving, which is well under a hundred. |
+| `options.concurrency` | devices at a time, **1** by default. Across an estate that shares a path, the twentieth device is being changed through a network the first nineteen have just altered. |
+| `options.canary` | stop after N devices and wait for somebody to look at the network. |
+| `options.confirm_minutes` | how long the device waits before undoing it. |
+| `push.announce_channel` | a channel name; every finished change is announced there with what verified and what did not. Paging channels are refused. |
+| `retention.push_days` | **1095**, the longest in the file. This is the only record of who changed a network and what they changed it to, and an audit asking that question is asking about last year. |
+
+Every plan, apply, cancel and raw-template read is in the audit log, with the risk, the
+device count and the options the change was applied with.
+
 ## Scaling out
 
 The binary is stateless. Run more of it against the same database:

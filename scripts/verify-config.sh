@@ -119,7 +119,7 @@ cleanup() {
   sql "DELETE FROM config_redaction_keys" >/dev/null
   sql "DELETE FROM users WHERE email = '${VIEWER_EMAIL}'" >/dev/null
   sql "DELETE FROM audit_log WHERE object_kind IN ('config_version','device','credential')
-       AND created_at > now() - interval '2 hours'" >/dev/null
+       AND at > now() - interval '2 hours'" >/dev/null
   rm -rf "$SCRATCH"
 }
 trap cleanup EXIT

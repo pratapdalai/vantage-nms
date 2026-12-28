@@ -72,3 +72,39 @@ config:
   change_event:
     tags: ["system"]
     pattern: "cfg_attr.*user=\"(?P<who>[^\"]+)\""
+
+  push:
+    enabled: true
+    # FortiOS has no global configuration mode: every block opens with "config <path>"
+    # and closes with "end", so a snippet brackets itself and there is nothing for the
+    # product to wrap it in. An empty enter is a fact about the platform, not a gap.
+    enter: []
+    exit: []
+    # FortiOS writes each change to flash as it is entered. Nothing to commit, nothing
+    # to save -- which is also why it reports no separate startup configuration.
+    commit: ""
+    save: ""
+
+    # No generated restore on this platform, and this is a deliberate refusal rather
+    # than a missing feature.
+    #
+    # FortiOS configuration is a tree of config/edit/next/end blocks in which "no" means
+    # nothing and removal is "delete <object>" against a path. A line-oriented diff of
+    # two FortiOS configurations produces output that looks like a plan and is not one:
+    # it would unset attributes without entering their block, and the device would
+    # accept some of it. A plan that is plausible and wrong is worse here than no plan,
+    # because somebody would approve it.
+    #
+    # A snippet an operator wrote themselves still pushes, and is still verified.
+    restore: none
+
+    confirm: none
+
+    errors:
+      - "^Command fail"
+      - "^command parse error"
+      - "^Unknown action"
+      - "^node_check_object fail"
+      - "^value parse error"
+      - "^entry not found"
+      - "^-1$"

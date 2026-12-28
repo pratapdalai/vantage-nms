@@ -1027,6 +1027,181 @@ export interface NotifyCycle {
 // run is read under arrive WITH the run, so a page never renders last quarter's
 // numbers under this quarter's headings.
 
+// --- Configuration push ---------------------------------------------------
+//
+// The states are wider than any other object in this product because the outcomes
+// genuinely are. "Applied" and "failed" would hide the three that matter most:
+// unverified (changed, and nobody can say into what), drifted (accepted and not what
+// was asked for) and reverted (the device undid it by itself).
+
+export type PushKind = 'snippet' | 'restore'
+
+export type PushJobState =
+  | 'planning' | 'planned' | 'applying' | 'paused'
+  | 'applied' | 'partial' | 'failed' | 'cancelled'
+
+export type PushTaskState =
+  | 'pending' | 'planning' | 'planned' | 'no_change' | 'blocked' | 'applying'
+  | 'applied' | 'unverified' | 'drifted' | 'reverted' | 'failed' | 'stale'
+  | 'skipped' | 'cancelled'
+
+export type PushRisk = 'safe' | 'sensitive' | 'dangerous' | 'refused'
+
+export type PushPlanOp = 'section' | 'add' | 'remove' | 'control'
+
+export interface PushPlanLine {
+  op: PushPlanOp
+  text: string
+  section?: string
+  risk?: PushRisk
+  why?: string
+  secret?: boolean
+}
+
+export interface PushPlan {
+  strategy: string
+  lines: PushPlanLine[] | null
+  adds: number
+  removes: number
+  risk: PushRisk
+  notes?: string[] | null
+  refusals?: string[] | null
+  base_hash?: string
+  secrets: number
+  truncated?: boolean
+}
+
+export interface PushOptions {
+  confirm: boolean
+  confirm_minutes: number
+  save: boolean
+  stop_on_error: boolean
+  canary: number
+  concurrency: number
+  verify: boolean
+}
+
+export interface PushVerification {
+  checked: boolean
+  matches: boolean
+  residual?: PushPlanLine[] | null
+  residual_adds: number
+  residual_removes: number
+  reason?: string
+}
+
+export interface PushTemplate {
+  id: number
+  tenant_id: number
+  name: string
+  notes?: string
+  platform?: string
+  body: string
+  lines: number
+  secrets: number
+  risk: PushRisk
+  variables?: string[] | null
+  created_by?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface PushJob {
+  id: number
+  tenant_id: number
+  name: string
+  kind: PushKind
+  state: PushJobState
+  template_id?: number
+  source_version_id?: number
+  template_name?: string
+  source_label?: string
+  selector: Selector
+  options: PushOptions
+  variables?: Record<string, string> | null
+  requested_by: string
+  requested_at: string
+  planned_at?: string
+  approved_by?: string
+  approved_at?: string
+  started_at?: string
+  finished_at?: string
+  risk: PushRisk
+  devices_total: number
+  devices_changed: number
+  devices_no_change: number
+  devices_failed: number
+  devices_blocked: number
+  devices_skipped: number
+  error?: string
+}
+
+export interface PushTask {
+  id: number
+  job_id: number
+  tenant_id: number
+  device_id: number
+  hostname: string
+  platform: string
+  seq: number
+  state: PushTaskState
+  plan: PushPlan
+  rollback: PushPlan
+  confirm_mode: string
+  confirm_armed_at?: string
+  confirmed_at?: string
+  pre_version_id?: number
+  post_version_id?: number
+  verification: PushVerification
+  transcript?: string
+  started_at?: string
+  finished_at?: string
+  error?: string
+  reason?: string
+}
+
+export interface PushPlatform {
+  platform: string
+  display_name: string
+  push: boolean
+  restore: string
+  confirm: boolean
+  needs_save: boolean
+  error_patterns: number
+  note?: string
+}
+
+export interface PushCapabilities {
+  platforms: PushPlatform[] | null
+  enabled: boolean
+  four_eyes: boolean
+  max_devices: number
+  risks: { risk: PushRisk; describe: string }[]
+  defaults: PushOptions
+  variables: Record<string, string>
+}
+
+export interface PushArmedDevice {
+  task_id: number
+  job_id: number
+  hostname: string
+  since: string | null
+}
+
+export interface PushOverview {
+  summary: {
+    templates: number
+    pending: number
+    running: number
+    armed: number
+    last_24h: number
+    failed_24h: number
+  }
+  armed: PushArmedDevice[] | null
+  enabled: boolean
+  four_eyes: boolean
+}
+
 export type ReportKind = 'availability' | 'capacity' | 'inventory'
 
 export type ReportPeriod =
@@ -1589,6 +1764,48 @@ export const api = {
   // Content-Disposition, and putting a CSV through the JSON helper would mean holding
   // an estate's worth of rows in a string first.
   reportExportURL: (id: number) => `/api/v1/reports/runs/${id}/export.csv`,
+
+  // --- Configuration push ---------------------------------------------
+  pushCapabilities: () => get<PushCapabilities>('/push/capabilities'),
+  pushOverview: () => get<PushOverview>('/push/overview'),
+
+  pushTemplates: () => get<{ templates: PushTemplate[] | null }>('/push/templates'),
+  pushTemplate: (id: number) => get<PushTemplate>(`/push/templates/${id}`),
+  savePushTemplate: (body: Record<string, unknown>, id?: number) =>
+    id
+      ? put<PushTemplate>(`/push/templates/${id}`, body)
+      : post<PushTemplate>('/push/templates', body),
+  deletePushTemplate: (id: number) => del<void>(`/push/templates/${id}`),
+  // The unredacted body, served as a plain fetch to an administrator-only route that
+  // writes its audit row before the first byte. Named "reveal" rather than "get"
+  // because that is what it is.
+  revealPushTemplate: (id: number) =>
+    get<{ id: number; name: string; body: string }>(`/push/templates/${id}/raw`),
+
+  // Creating a job PLANS it. Nothing is sent. 202, because the plan is not ready when
+  // this returns and a 201 implying it was would have the page render an empty plan
+  // once before the real one arrives.
+  createPushJob: (body: Record<string, unknown>) => post<PushJob>('/push/jobs', body),
+  pushJobs: (f: { state?: PushJobState; kind?: PushKind; limit?: number } = {}) => {
+    const p = new URLSearchParams()
+    if (f.state) p.set('state', f.state)
+    if (f.kind) p.set('kind', f.kind)
+    if (f.limit) p.set('limit', String(f.limit))
+    const q = p.toString()
+    return get<{ jobs: PushJob[] | null }>(`/push/jobs${q ? `?${q}` : ''}`)
+  },
+  pushJob: (id: number) => get<{
+    job: PushJob
+    tasks: PushTask[] | null
+    can_apply: boolean
+    four_eyes: boolean
+  }>(`/push/jobs/${id}`),
+  pushTask: (id: number) => get<{ task: PushTask; describe: string }>(`/push/tasks/${id}`),
+  // The one call in this product that changes a network.
+  applyPushJob: (id: number) => post<PushJob>(`/push/jobs/${id}/apply`),
+  cancelPushJob: (id: number) =>
+    post<{ cancelled: boolean; was: PushJobState; note: string }>(`/push/jobs/${id}/cancel`),
+  deletePushJob: (id: number) => del<void>(`/push/jobs/${id}`),
 
   pathTrace: (src: string, dst: string, startDeviceId?: number) => {
     const q = new URLSearchParams({ src, dst })
