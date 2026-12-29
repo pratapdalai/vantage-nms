@@ -11,6 +11,9 @@
 package devconf
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"regexp"
 	"strings"
 
@@ -191,6 +194,35 @@ func NewRedactor(key []byte, extra []drivers.RedactSpec) *Redactor {
 		rs = append(rs, r)
 	}
 	return &Redactor{key: key, rules: rs}
+}
+
+// CallerTextKey is the key for masking text that somebody SUPPLIED -- a push template, a
+// snippet, the plan made from one -- as opposed to text read off a device.
+//
+// It must not be the tenant's own redaction key. A token is only opaque while nobody can
+// choose the input: mask a caller's text under the key the configurations are masked
+// under, show them the result, and one template of two thousand lines reading
+// "snmp-server community <guess>" is two thousand guesses at every device in the estate
+// at once, answered by comparing tokens on two screens. The keyed fingerprint exists
+// precisely so that a dictionary does not work against it.
+//
+// Derived and not random, so that the same value reads the same on every device in one
+// job. scope keeps two callers' texts apart, for the same reason: a template somebody
+// else wrote holds secrets too.
+func CallerTextKey(tenantKey []byte, scope string) []byte {
+	mac := hmac.New(sha256.New, tenantKey)
+	mac.Write([]byte("vantage/caller-text/v1\x00" + scope))
+	return mac.Sum(nil)
+}
+
+// NewOneTimeRedactor masks under a key that is made here and kept nowhere. Equal secrets
+// in one body still read as equal; nothing about the tokens means anything outside it.
+func NewOneTimeRedactor(extra []drivers.RedactSpec) (*Redactor, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	return NewRedactor(key, extra), nil
 }
 
 // fingerprint is a keyed MAC of the secret, truncated. The implementation moved to

@@ -3,10 +3,14 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // AuditEntry is one append-only record of a privileged action.
@@ -24,7 +28,38 @@ type AuditEntry struct {
 
 // Audit appends an audit record. Failures are returned but callers generally log and
 // continue: losing an audit row must not break an operation, though it must be noisy.
+//
+// Where losing the row is NOT acceptable -- the entry is the only record that an
+// exception was granted, or that a guess at a credential was answered -- the write that
+// needs recording takes the entry with it and both go in one transaction. See inAudited.
 func (s *Store) Audit(ctx context.Context, e AuditEntry) error {
+	return appendAudit(ctx, s.pool, e)
+}
+
+// ErrNotAudited is returned when something was not done because it could not be recorded.
+var ErrNotAudited = errors.New("could not be written to the audit log")
+
+// inAudited runs fn in a transaction and appends the audit entry it returns to the same
+// one, so that neither can happen without the other. A nil entry records nothing.
+func (s *Store) inAudited(ctx context.Context, fn func(tx pgx.Tx) (*AuditEntry, error)) error {
+	return s.InTx(ctx, func(tx pgx.Tx) error {
+		e, err := fn(tx)
+		if err != nil || e == nil {
+			return err
+		}
+		if err := appendAudit(ctx, tx, *e); err != nil {
+			return fmt.Errorf("%w: %w", ErrNotAudited, err)
+		}
+		return nil
+	})
+}
+
+// execer is what a pool and a transaction have in common.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func appendAudit(ctx context.Context, q execer, e AuditEntry) error {
 	detail, err := json.Marshal(orEmptyAny(e.Detail))
 	if err != nil {
 		return err
@@ -35,7 +70,7 @@ func (s *Store) Audit(ctx context.Context, e AuditEntry) error {
 			ip = &a
 		}
 	}
-	_, err = s.pool.Exec(ctx, `
+	_, err = q.Exec(ctx, `
 		INSERT INTO audit_log (tenant_id, actor, action, object_kind, object_id, detail, source_ip)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
 		e.TenantID, e.Actor, e.Action, e.ObjectKind, e.ObjectID, detail, ip)

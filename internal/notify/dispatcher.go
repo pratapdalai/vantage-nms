@@ -243,6 +243,26 @@ func (d *Dispatcher) dispatchChannel(ctx context.Context, channelID int64) Repor
 		return rep
 	}
 
+	if ch.Kind.Paging() {
+		// The channel was something quieter when these were queued. See NotifyKind.Pages.
+		page, quiet := items[:0:0], items[:0:0]
+		for _, it := range items {
+			if it.Kind.Pages() {
+				page = append(page, it)
+			} else {
+				quiet = append(quiet, it)
+			}
+		}
+		if ids := idsOf(quiet); len(ids) > 0 {
+			_ = d.st.MarkTerminal(ctx, ids, model.OutboxDropped,
+				"the channel now pages somebody, and this is not something to page anybody about")
+			rep.Dropped += len(ids)
+		}
+		if items = page; len(items) == 0 {
+			return rep
+		}
+	}
+
 	sender, ok := d.senders[ch.Kind]
 	if !ok {
 		ids := idsOf(items)

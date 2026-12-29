@@ -406,6 +406,55 @@ func (e *Enqueuer) AnnounceSLA(ctx context.Context, channelID int64, kind model.
 	return err
 }
 
+// AnnounceCompliance tells a policy's channel about the violations it has not been told
+// about, and reports how many devices the message covered.
+//
+// Addressed to the channel the policy names and refused on a paging channel, like the
+// three kinds above; the argument for this one is in model.NotifyComplianceViolation.
+//
+// The channel is examined BEFORE anything is claimed, and that order is the point. A
+// violation is marked as announced in the same transaction that queues its message, so
+// returning here -- no channel, a disabled one, one that pages -- leaves every violation
+// still owed. When the channel is put right the next sweep sends one message for the
+// policy covering all of them, which is the whole catch-up and cannot be more than one.
+func (e *Enqueuer) AnnounceCompliance(ctx context.Context, p model.CompliancePolicy,
+	posture model.CompliancePosture) (int, error) {
+
+	if p.ChannelID == nil {
+		return 0, nil
+	}
+	channelID := *p.ChannelID
+	ch, err := e.st.GetChannel(ctx, p.TenantID, channelID)
+	if err != nil {
+		return 0, err
+	}
+	if !ch.Enabled {
+		// Not an error. Somebody turned the channel off; the page still shows the
+		// violations, and they are announced if it is turned back on.
+		return 0, nil
+	}
+	if ch.Kind.Paging() {
+		return 0, fmt.Errorf(
+			"a %s channel pages someone; a compliance violation must not be delivered to it", ch.Kind)
+	}
+
+	return e.st.AnnounceComplianceViolations(ctx, p.TenantID, p.ID, channelID,
+		func(vs []store.ComplianceViolation) model.OutboxItem {
+			names := make([]string, len(vs))
+			for i, v := range vs {
+				names[i] = v.Hostname
+			}
+			n := renderCompliance(p, names, posture, e.cfg.BaseURL, time.Now)
+			return model.OutboxItem{
+				ChannelID:     channelID,
+				Kind:          model.NotifyComplianceViolation,
+				Severity:      n.Severity,
+				Payload:       n,
+				NextAttemptAt: time.Now(),
+			}
+		})
+}
+
 // AnnouncePush records the obligation to tell somebody about a finished configuration
 // change.
 //

@@ -79,6 +79,15 @@ export function formatDateTime(iso?: string): string {
   })
 }
 
+/** With the year, for a date that may be a year away: an exception granted today for a
+ *  year otherwise reads as ending the moment it began. */
+export function formatDateTimeYear(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  return new Date(iso).toLocaleString(undefined, {
+    year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  })
+}
+
 /** Formats a metric value using the unit implied by its name. */
 export function formatMetric(metric: string, value: number): string {
   if (metric.endsWith('_pct')) return `${value.toFixed(1)}%`

@@ -186,6 +186,19 @@ func TestTheShippedExampleActuallyLoads(t *testing.T) {
 		t.Errorf("retention.push_days = %d, want 1095 -- the longest retention in the "+
 			"file, because it is the only record of who changed a network", got)
 	}
+
+	// Compliance. These equal the defaults, so they prove the example is not
+	// contradicting itself rather than that the keys bind; see
+	// TestTheComplianceKeysBind for that.
+	if !cfg.Compliance.Enabled {
+		t.Error("the example turns the compliance sweep off; it touches no device and ships on")
+	}
+	if got := cfg.Compliance.SweepInterval; got != 10*time.Minute {
+		t.Errorf("compliance.sweep_interval = %v, want 10m as the example says", got)
+	}
+	if got := cfg.Retention.ComplianceRunDays; got != 30 {
+		t.Errorf("retention.compliance_run_days = %d, want 30", got)
+	}
 }
 
 // TestTheExampleDoesNotOpenAnUnauthenticatedPort guards the default that matters.
@@ -394,5 +407,103 @@ func TestABackupIntervalBelowTheFloorRefusesToStart(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("a 30s backup interval was accepted; the floor is 5m")
+	}
+}
+
+// TestTheComplianceKeysBind pins the compliance section, whose example values all equal
+// the defaults -- so the example-loads test cannot see whether any of them bound. Every
+// value here differs from the default on purpose.
+//
+// `enabled: false` is the one that matters most. An operator who turned the sweep off
+// and had the key ignored would have policies evaluated they had declined to have
+// evaluated, and nothing would say so.
+func TestTheComplianceKeysBind(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vantage.yaml")
+	body := `
+database_url: "postgres://localhost/test"
+compliance:
+  enabled: false
+  sweep_interval: 47m
+  poll_interval: 11s
+  workers: 7
+  batch_size: 41
+retention:
+  compliance_run_days: 12
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("a file setting every compliance key does not load: %v", err)
+	}
+	checks := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"compliance.enabled", cfg.Compliance.Enabled, false},
+		{"compliance.sweep_interval", cfg.Compliance.SweepInterval, 47 * time.Minute},
+		{"compliance.poll_interval", cfg.Compliance.PollInterval, 11 * time.Second},
+		{"compliance.workers", cfg.Compliance.Workers, 7},
+		{"compliance.batch_size", cfg.Compliance.BatchSize, 41},
+		{"retention.compliance_run_days", cfg.Retention.ComplianceRunDays, 12},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %v -- the key did not bind", c.name, c.got, c.want)
+		}
+	}
+}
+
+// TestTheComplianceEnvironmentKeysBind is the same question for a container deployment,
+// which has no file.
+func TestTheComplianceEnvironmentKeysBind(t *testing.T) {
+	t.Setenv("VANTAGE_DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("VANTAGE_COMPLIANCE_ENABLED", "false")
+	t.Setenv("VANTAGE_COMPLIANCE_SWEEP_INTERVAL", "33m")
+	t.Setenv("VANTAGE_COMPLIANCE_POLL_INTERVAL", "9s")
+	t.Setenv("VANTAGE_COMPLIANCE_WORKERS", "5")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Compliance.Enabled {
+		t.Error("VANTAGE_COMPLIANCE_ENABLED=false did not turn the sweep off")
+	}
+	if got := cfg.Compliance.SweepInterval; got != 33*time.Minute {
+		t.Errorf("sweep interval = %v, want 33m", got)
+	}
+	if got := cfg.Compliance.PollInterval; got != 9*time.Second {
+		t.Errorf("poll interval = %v, want 9s", got)
+	}
+	if got := cfg.Compliance.Workers; got != 5 {
+		t.Errorf("workers = %d, want 5", got)
+	}
+}
+
+// TestAComplianceIntervalBelowTheFloorRefusesToStart: refused, not clamped. A file that
+// says five seconds and quietly gets thirty is a file whose author cannot find out why
+// nothing happens at the rate they asked for.
+func TestAComplianceIntervalBelowTheFloorRefusesToStart(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"a 5s sweep", "compliance:\n  sweep_interval: 5s\n"},
+		{"a 100ms poll", "compliance:\n  poll_interval: 100ms\n"},
+		{"negative workers", "compliance:\n  workers: -1\n"},
+		{"a negative batch", "compliance:\n  batch_size: -5\n"},
+		{"negative retention", "retention:\n  compliance_run_days: -1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "vantage.yaml")
+			body := "database_url: \"postgres://localhost/test\"\n" + tc.body
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("%s was accepted", tc.name)
+			}
+		})
 	}
 }

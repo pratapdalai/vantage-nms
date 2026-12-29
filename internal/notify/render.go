@@ -332,6 +332,93 @@ func renderSLA(kind model.NotifyKind, obj model.SLAObjective, p model.SLAPeriod,
 	return n
 }
 
+// renderCompliance is the message a policy's new violations are announced with.
+//
+// Three decisions, each of which is a thing this message declines to do.
+//
+// It names devices and never quotes configuration. The finding that explains the
+// violation is one click away, behind the same permission as the configuration it cites;
+// a chat room has no such permission, and a line of configuration pasted into one is
+// there for good.
+//
+// It carries the policy's whole position and not only what is new. "3 devices in
+// violation" reads very differently beside "of 4 assessed" than beside "of 900", and
+// differently again beside "600 not assessed" -- a reader given only the 3 will supply
+// the reassuring denominator themselves.
+//
+// It is never critical, whatever the policy's severity. Critical in this product means
+// something is down, and nothing is: the scale tops out one step below for a message
+// whose remedy is a change request.
+func renderCompliance(p model.CompliancePolicy, hostnames []string,
+	posture model.CompliancePosture, baseURL string, now timeNow) model.Notification {
+
+	total := len(hostnames)
+	named := hostnames
+	if len(named) > maxNamedDevices {
+		named = named[:maxNamedDevices]
+	}
+	n := model.Notification{
+		Kind:               model.NotifyComplianceViolation,
+		Severity:           complianceNotifySeverity(p.Severity),
+		Title:              fmt.Sprintf("Compliance: %s in violation of %s", deviceCount(total), p.Name),
+		CompliancePolicyID: p.ID,
+		CompliancePolicy:   p.Name,
+		ComplianceStandard: p.Standard,
+		ComplianceDevices:  append([]string(nil), named...),
+		ComplianceCount:    total,
+		At:                 now(),
+	}
+
+	var b strings.Builder
+	if p.Standard != "" {
+		fmt.Fprintf(&b, "Standard: %s\n", p.Standard)
+	}
+	fmt.Fprintf(&b, "Policy severity: %s\n", p.Severity.Label())
+	// "Newly reported" and not "newly in violation": a policy that was given a channel
+	// after its violations began reports them once, here, and they are not new.
+	fmt.Fprintf(&b, "Newly reported: %s", strings.Join(named, ", "))
+	if more := total - len(named); more > 0 {
+		fmt.Fprintf(&b, " and %d more", more)
+	}
+	b.WriteString("\n")
+
+	fmt.Fprintf(&b, "Policy now: %d in violation, %d compliant, %d waived, of %s assessed.\n",
+		posture.Fail, posture.Pass, posture.Waived, deviceCount(posture.Assessed()))
+	if gap := posture.Unknown + posture.Errored; gap > 0 {
+		// Said separately and in so many words, because it is the half of the estate
+		// the figures above say nothing about.
+		fmt.Fprintf(&b, "Not assessed: %s.\n", deviceCount(gap))
+	}
+
+	if baseURL != "" {
+		n.URL = fmt.Sprintf("%s/compliance/%d", strings.TrimRight(baseURL, "/"), p.ID)
+		fmt.Fprintf(&b, "\n%s", n.URL)
+	}
+	n.Body = strings.TrimRight(b.String(), "\n")
+	return n
+}
+
+// complianceNotifySeverity maps a policy's severity onto the notification scale, one
+// step down: see renderCompliance for why the top of that scale is not used.
+func complianceNotifySeverity(s model.ComplianceSeverity) model.Severity {
+	switch s {
+	case model.ComplianceCritical:
+		return model.SevMajor
+	case model.ComplianceHigh:
+		return model.SevMinor
+	case model.ComplianceMedium:
+		return model.SevWarning
+	}
+	return model.SevInfo
+}
+
+func deviceCount(n int) string {
+	if n == 1 {
+		return "1 device"
+	}
+	return fmt.Sprintf("%d devices", n)
+}
+
 // renderReport is the message a finished report announces itself with.
 //
 // The headline figures are rendered here, once, in the operator's terms -- so that a

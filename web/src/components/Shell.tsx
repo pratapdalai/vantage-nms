@@ -40,6 +40,9 @@ const nav: { group: string; items: NavItem[] }[] = [
     // entry rather than a tab there, since everything else in this product reads and
     // this is the one place that writes.
     { to: '/changes', label: 'Change', glyph: '✎' },
+    // Third of the same three: what a device holds, changing it, and whether what it
+    // holds is what somebody decided it should.
+    { to: '/compliance', label: 'Compliance', glyph: '§' },
     { to: '/rules', label: 'Alert rules', glyph: '☰' },
     // Beside the alert rules rather than under Settings: a route is the same kind of
     // judgement as a rule -- what is worth telling somebody about -- and the two are

@@ -15,20 +15,22 @@ never `down`, because what was lost was the view and not the device.
 trap ingestion is built and verified, an event can now raise an alert, device
 configurations are backed up, diffed and searched, an alert worth sending reaches a
 webhook, Slack, a mailbox or a paging vendor, availability, capacity and inventory are
-reported over a period and exportable, and a configuration can now be written back —
-planned against the live device, reviewed command by command, applied by a second
-person, and proved by reading the device again afterwards.**
+reported over a period and exportable, and held against a service level with an error
+budget, a configuration can be written back — planned against the live device, reviewed
+command by command, applied by a second person, and proved by reading the device again
+afterwards — and every stored configuration can be checked against a policy, with a
+report that says how much of the estate it could not read.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~55,000 lines across 148 files |
-| Schema | PostgreSQL, 16 migrations |
+| Backend | Go, ~72,000 lines across 176 files |
+| Schema | PostgreSQL, 18 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 22 pages |
-| Tests | 39 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 1,196 checks across twelve harnesses — 169 configuration backup, 159 notification delivery, 137 configuration push, 116 event rules, 112 reporting, 85 rule editor, 84 push ingestion, 80 audit trail, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
+| Frontend | React + TypeScript, 26 pages |
+| Tests | 51 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 1,578 checks across fourteen harnesses — 245 configuration compliance, 169 configuration backup, 159 notification delivery, 137 configuration push, 126 service levels, 116 event rules, 112 reporting, 91 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -53,7 +55,7 @@ Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
 
 ## Verification
 
-Twelve harnesses, all against a real database — none of them mocks anything, and four of
+Fourteen harnesses, all against a real database — none of them mocks anything, and four of
 them do not mock what is on the other end of the wire either:
 
 ```bash
@@ -62,7 +64,7 @@ export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmo
 scripts/verify-e2e.sh          # 48 checks: schema, auth, every endpoint, the UI bundle
 PSQL=psql scripts/verify-suppression.sh   # 72 checks: the suppression claims themselves
 PSQL=psql scripts/verify-devices.sh       # 57 checks: the pipeline against live SNMP agents
-PSQL=psql scripts/verify-audit.sh         # 80 checks: the trail, and who may read it
+PSQL=psql scripts/verify-audit.sh         # 91 checks: the trail, and who may read it
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
 PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
@@ -71,6 +73,8 @@ PSQL=psql scripts/verify-config.sh        # 169 checks: configuration backup, di
 PSQL=psql scripts/verify-notify.sh        # 159 checks: what is delivered, and what is withheld
 PSQL=psql scripts/verify-reports.sh       # 112 checks: the figures, and what the report refuses to say
 PSQL=psql scripts/verify-push.sh          # 137 checks: writing to a network, and everything it declines to do
+PSQL=psql scripts/verify-sla.sh           # 126 checks: the promise, and whether it can still be kept
+PSQL=psql scripts/verify-compliance.sh    # 245 checks: whether "compliant" can be believed
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -402,6 +406,28 @@ in, which put untouched devices in the loudest banner in the product and reporte
 clean refusal as a revert. All four have regression tests; the harness also had its own
 reckoning, since two of its assertions were passing vacuously on an empty pipe.
 
+`verify-sla.sh` proves that an objective is more than a report with a target on it. The
+same scope and window must give the same availability on both pages to the last decimal,
+because the first thing anybody does with a missed objective is open the report to see
+which device caused it. The error budget must be exactly the minutes the target buys. A
+month the collector mostly did not watch must be certified neither way: calling it met
+invents a good month, and calling it breached declares a failure nobody can prove. And a
+closed period never moves again, whatever is later done to the objective.
+
+`verify-compliance.sh` proves the subsystem whose failures look like good news. It
+captures real configurations from the simulated estate and then tries to make the product
+say "compliant" without grounds: a device whose backup never worked, a rule for another
+platform, a rule that can never match because the line it looks for is masked, an
+evaluation that has not reached every device. Each must come out as something other than a
+pass, and the percentage must be withheld when too little was read. It checks that an
+accepted violation returns on its date with nobody touching anything, that an operator
+cannot use a credential check to test guesses, that no cited line is copied into the
+results table, that a quiet sweep reads no configuration, and that a violation is
+announced once and never to a pager.
+
+What the harness could not show, tests against a database do: a policy corrected, a waiver
+granted, a device deleted or the sweep cut short half-way through an evaluation.
+
 The devices harness is where most of the real bugs were found, because they were the kind
 that only appear end to end and over time: role inference that rooted the dependency tree on
 an access switch and left the core a leaf, OSPF routes reported as BGP from the wrong
@@ -445,8 +471,9 @@ internal/topology/     link resolution and the dependency tree
 internal/poller/       scheduling, counter rates, status determination
 internal/alerting/     the state machine, event rules and dependency suppression
 internal/pathtrace/    forwarding path from collected routing state
-internal/devconf/      configuration capture over SSH, redaction, normalisation, diff,
-                       and the push side: risk, planning, execution, verification
+internal/devconf/      configuration capture over SSH, redaction, normalisation, diff;
+                       the push side: risk, planning, execution, verification; and
+                       compliance: the rule engine, its linter, templates, the sweep
 internal/sshsim/       simulated device CLIs on real SSH sockets, for the harness
 internal/notify/       channels, the delivery outbox, the SSRF guard, the senders
 internal/notifysim/    HTTP and SMTP sinks on real sockets, for the harness
@@ -463,10 +490,11 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Compliance policy: assert that every device in a scope carries — or does not carry —
-   a set of configuration lines, and report the estate against it. The pieces are all
-   here now (versions, normalisation, selectors, risk, a planner that can produce the
-   remediation), and a policy that can only report is a safe first half.
+1. Redaction coverage. The patterns that mask credentials in stored configurations miss
+   many real line shapes, and a missed credential is readable by anyone who may view the
+   configuration. The patterns need widening against captured output from each platform,
+   and history already stored needs masking again. Do this before storing a real estate's
+   configurations.
 2. FortiOS restore. The platform is pushable and its block-structured configuration
    defeats the line-oriented diff, so this build refuses to generate one rather than
    offer a plausible wrong plan. Doing it properly means a structural diff.
@@ -490,7 +518,10 @@ evidence rather than recomputed, exportable, and honest about what they do not k
 read — planned against the live device, rendered command by command with its risk
 stated, refused outright where it would reload or erase, applied by a second person,
 armed with a revert timer the device itself enforces, and proved by reading the device
-again over a new connection (`verify-push.sh`, 137 checks); and the module path is
+again over a new connection (`verify-push.sh`, 137 checks); availability is held
+against an objective with an error budget (`verify-sla.sh`, 126 checks); every stored
+configuration is checked against policies that say what they could not assess, with
+exceptions that expire (`verify-compliance.sh`, 245 checks); and the module path is
 settled at `github.com/pratapdalai/vantage-nms`.
 
 ## Licence

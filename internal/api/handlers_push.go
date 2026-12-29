@@ -241,7 +241,7 @@ func (s *Server) handleSaveTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	risk, _ := devconf.ClassifyPlan(planLines)
 
-	redacted, secrets, err := s.redactPushBody(r, tenantID, req.Platform, lines)
+	redacted, secrets, err := s.redactPushBody(req.Platform, lines)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -476,7 +476,7 @@ func (s *Server) handleCreatePushJob(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			lines := pushBodyLines(req.Body)
-			redacted, _, err := s.redactPushBody(r, tenantID, "", lines)
+			redacted, _, err := s.redactPushBody("", lines)
 			if err != nil {
 				writeStoreError(w, err)
 				return
@@ -813,20 +813,21 @@ func (s *Server) pushScope(r *http.Request, tenantID int64, sel model.Selector) 
 }
 
 // redactPushBody masks the secrets in a body for storage and display.
-func (s *Server) redactPushBody(r *http.Request, tenantID int64, platform string,
-	lines []string) (string, int, error) {
-
-	key, err := s.d.Store.RedactionKey(r.Context(), tenantID, s.d.Vault)
-	if err != nil {
-		return "", 0, err
-	}
+//
+// Under a key of its own, never the tenant's: whoever wrote the body chose the values, and
+// showing them those values under the key the configurations are masked with would let them
+// read a device's credential off by comparing tokens. See devconf.CallerTextKey.
+func (s *Server) redactPushBody(platform string, lines []string) (string, int, error) {
 	var extra []drivers.RedactSpec
 	if platform != "" {
 		if d := s.d.Drivers.Get(platform); d != nil {
 			extra = d.Config.Redact
 		}
 	}
-	red := devconf.NewRedactor(key, extra)
+	red, err := devconf.NewOneTimeRedactor(extra)
+	if err != nil {
+		return "", 0, err
+	}
 	masked, n := red.Redact(lines)
 	return strings.Join(masked, "\n"), n, nil
 }

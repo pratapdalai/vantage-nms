@@ -499,11 +499,17 @@ has '"busiest"' && ok "it names the busiest target" \
 # The replay must say how much of the rule it covered. The display sample is capped at
 # twenty rows; replaying only those and reporting the episode count as the answer
 # would understate a large rule by a factor nobody would think to apply.
+#
+# So there have to be more than twenty. The three fixtures are not, and on a database with
+# nothing else in it this check could only fail.
+sql "INSERT INTO devices (tenant_id, hostname, mgmt_ip, status, role, platform, vendor)
+     SELECT 1, '${MARK}-extra-' || g, ('192.0.2.' || (100 + g))::inet, 'up', 'access', 'cisco_ios', 'cisco'
+       FROM generate_series(1, 25) g ON CONFLICT DO NOTHING" >/dev/null
 req POST "/alert-rules/preview?backtest=24h" "$(draft 200)"
 rep="$(num devices_replayed)"; mat="$(num devices_matched)"
 [ -n "$rep" ] && [ -n "$mat" ] && ok "the replay reports its coverage (${rep} of ${mat} devices)" \
   || bad "the replay does not say how many devices it covered"
-[ "${rep:-0}" -gt 3 ] \
+[ "${rep:-0}" -gt 20 ] \
   && ok "an estate-wide rule replays more than the twenty-row display sample" \
   || bad "the replay covered only ${rep} devices; it is reading the display sample"
 [ "${rep:-0}" -le "${mat:-0}" ] && ok "it never claims to have replayed more than it matched" \

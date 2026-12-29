@@ -513,11 +513,14 @@ func (s *Store) FinishBackup(ctx context.Context, r model.BackupRun, nextDue tim
 		INSERT INTO config_state (
 		    device_id, tenant_id, last_checked_at, last_outcome, last_error,
 		    consec_failures, unsaved, next_due_at, claimed_at, claimed_by,
-		    last_changed_at)
+		    last_changed_at, last_ok_at, startup_ok_at)
 		VALUES ($1, $2, $3::timestamptz, $4, $5,
 		        CASE WHEN $4 = 'failed' THEN 1 ELSE 0 END,
 		        $6, $7::timestamptz, NULL, '',
-		        CASE WHEN $4 = 'stored' THEN $3::timestamptz ELSE NULL END)
+		        CASE WHEN $4 = 'stored' THEN $3::timestamptz ELSE NULL END,
+		        CASE WHEN $4 IN ('stored', 'unchanged') THEN $3::timestamptz ELSE NULL END,
+		        CASE WHEN $4 IN ('stored', 'unchanged') AND $6::boolean IS NOT NULL
+		             THEN $3::timestamptz ELSE NULL END)
 		ON CONFLICT (device_id) DO UPDATE SET
 		    last_checked_at = EXCLUDED.last_checked_at,
 		    last_outcome    = EXCLUDED.last_outcome,
@@ -529,7 +532,9 @@ func (s *Store) FinishBackup(ctx context.Context, r model.BackupRun, nextDue tim
 		    claimed_at      = NULL,
 		    claimed_by      = '',
 		    last_changed_at = CASE WHEN $4 = 'stored' THEN EXCLUDED.last_checked_at
-		                          ELSE config_state.last_changed_at END`,
+		                          ELSE config_state.last_changed_at END,
+		    last_ok_at      = COALESCE(EXCLUDED.last_ok_at, config_state.last_ok_at),
+		    startup_ok_at   = COALESCE(EXCLUDED.startup_ok_at, config_state.startup_ok_at)`,
 		r.DeviceID, r.TenantID, r.FinishedAt, string(r.Outcome), r.Error, r.Unsaved, nextDue)
 	if err != nil {
 		return 0, err

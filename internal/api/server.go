@@ -66,9 +66,15 @@ type Deps struct {
 	// would be sent -- and an operator evaluating this subsystem should be able to see
 	// a plan before granting anything the power to apply one. Applying is refused with
 	// that explanation when the flag is off. Nil is a node that declines to plan at all.
-	Push   *devconf.PushService
-	Signer *auth.Signer
-	Log    *slog.Logger
+	Push *devconf.PushService
+	// Compliance evaluates policies against stored configurations. Present whether or
+	// not its sweep loop is enabled: with the loop off nothing is evaluated on a timer,
+	// but saving a policy, asking for an evaluation and previewing a draft all still
+	// work, for the reason an on-demand backup does. Nil is a node that declines to
+	// evaluate compliance at all; the pages still read whatever verdicts are stored.
+	Compliance *devconf.ComplianceService
+	Signer     *auth.Signer
+	Log        *slog.Logger
 
 	// WebFS serves the UI. When nil, only the API is served.
 	WebFS http.Handler
@@ -214,6 +220,23 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/sla/objectives/{id}", s.handleGetSLAObjective)
 			priv.Get("/sla/periods/{id}/export.csv", s.handleExportSLAPeriod)
 
+			// Compliance. Open to any signed-in reader, including the lines of
+			// configuration a finding cites: those come from the same redacted
+			// rendering the configuration routes above already serve at this tier, are
+			// read from it at the moment of asking, and are never held anywhere else.
+			// The export is a read for the reason the SLA export is, and carries no
+			// configuration text at all.
+			priv.Get("/compliance/catalog", s.handleComplianceCatalog)
+			priv.Get("/compliance/overview", s.handleComplianceOverview)
+			priv.Get("/compliance/policies", s.handleListCompliancePolicies)
+			priv.Get("/compliance/policies/{id}", s.handleGetCompliancePolicy)
+			priv.Get("/compliance/policies/{id}/results", s.handleListComplianceResults)
+			priv.Get("/compliance/policies/{id}/results/{device}", s.handleGetComplianceResult)
+			priv.Get("/compliance/policies/{id}/export.csv", s.handleExportCompliancePolicy)
+			priv.Get("/compliance/waivers", s.handleListComplianceWaivers)
+			priv.Get("/compliance/runs", s.handleListComplianceRuns)
+			priv.Get("/devices/{id}/compliance", s.handleDeviceCompliance)
+
 			priv.Get("/discovery/jobs", s.handleListDiscoveryJobs)
 			priv.Get("/discovery/jobs/{id}", s.handleGetDiscoveryJob)
 
@@ -296,6 +319,27 @@ func (s *Server) routes() chi.Router {
 				// writes a period, and it can be the act that first records a breach and
 				// sends the message announcing it. A browser prefetch must not do that.
 				wr.Post("/sla/objectives/{id}/evaluate", s.handleEvaluateSLAObjective)
+
+				// A policy is the product's definition of "configured correctly", so
+				// saving one is the same judgement as saving an alert rule and sits at
+				// the same tier. So does a waiver, and that placement is deliberate
+				// rather than convenient: anybody who may edit a policy can already
+				// make a violation disappear by narrowing its scope, so putting waivers
+				// a tier higher would only push people towards the edit that leaves no
+				// reason and no expiry behind.
+				wr.Post("/compliance/policies", s.handleSaveCompliancePolicy)
+				wr.Put("/compliance/policies/{id}", s.handleSaveCompliancePolicy)
+				wr.Delete("/compliance/policies/{id}", s.handleDeleteCompliancePolicy)
+				// Evaluating writes verdicts and can be the act that first announces a
+				// violation, so a browser prefetch must not be able to cause it.
+				wr.Post("/compliance/policies/{id}/evaluate", s.handleEvaluateCompliancePolicy)
+				// A preview stores nothing, but it reads configuration text across the
+				// scope of a policy nobody has saved -- more of the estate than a
+				// reader asks for in one request -- and it is a drafting tool. It sits
+				// with the save it belongs to, as the rule and maintenance previews do.
+				wr.Post("/compliance/preview", s.handlePreviewCompliancePolicy)
+				wr.Post("/compliance/waivers", s.handleGrantComplianceWaiver)
+				wr.Post("/compliance/waivers/{id}/revoke", s.handleRevokeComplianceWaiver)
 
 				// PLANNING a configuration change, not applying one. It logs in to
 				// every device in scope and reads the configuration, so it is a write

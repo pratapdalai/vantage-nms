@@ -181,14 +181,18 @@ for code in auth.login.failed maintenance.create credential.delete topology.set_
             notify.channel.save notify.channel.delete notify.test \
             report.save report.run report.export \
             push.template.save push.template.delete push.plan push.apply \
-            push.cancel push.delete; do
+            push.cancel push.delete \
+            sla.save sla.delete sla.evaluate sla.export \
+            compliance.policy.save compliance.policy.delete compliance.evaluate \
+            compliance.probe compliance.waiver.grant compliance.waiver.revoke \
+            compliance.export; do
   grep -q "\"$code\"" "$BODY" \
     && ok "catalog publishes ${code}" \
     || bad "catalog is missing ${code}"
 done
 n_actions="$(grep -o '"code":"[^"]*"' "$BODY" | wc -l | tr -d ' ')"
-[ "$n_actions" = "45" ] && ok "catalog lists all 45 actions" \
-  || bad "catalog lists ${n_actions} actions, expected 45"
+[ "$n_actions" = "56" ] && ok "catalog lists all 56 actions" \
+  || bad "catalog lists ${n_actions} actions, expected 56"
 grep -q '"suppression"' "$BODY" \
   && ok "catalog groups actions into areas" || bad "catalog has no categories"
 

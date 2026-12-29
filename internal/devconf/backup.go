@@ -89,7 +89,17 @@ type Service struct {
 	who  string
 	tnt  int64
 	last time.Time // high-water mark for the change-event scan
+
+	// onStored is called after a capture stores a configuration that differs from the
+	// last one. Optional, and deliberately knows nothing about who is listening: the
+	// backup service reports that the estate changed, and what follows from that is not
+	// its business.
+	onStored func()
 }
+
+// OnStored registers a function to call whenever a changed configuration is stored. It
+// must return quickly and must not block: it runs on a capture worker.
+func (s *Service) OnStored(fn func()) { s.onStored = fn }
 
 // New builds the service.
 func New(st *store.Store, vlt *vault.Vault, reg *drivers.Registry, tenantID int64,
@@ -400,6 +410,9 @@ func (s *Service) capture(ctx context.Context, t store.ConfigTarget, run *model.
 	}
 
 	if storedAny {
+		if s.onStored != nil {
+			s.onStored()
+		}
 		return model.BackupStored, nil
 	}
 	return model.BackupUnchanged, nil

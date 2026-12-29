@@ -5,7 +5,7 @@ import {
   type AuditActionInfo, type AuditBucket, type AuditEntry, type AuditFilters, type User,
 } from '../lib/api'
 import { Banner, Card, Empty, Spinner, Stat } from '../components/Primitives'
-import { formatDateTime, formatRelative, titleCase } from '../lib/format'
+import { formatDateTime, formatDateTimeYear, formatRelative, titleCase } from '../lib/format'
 
 type Range = '24h' | '7d' | '30d' | '90d' | 'custom' | 'all'
 
@@ -124,15 +124,58 @@ function ActivityBars({
 // empty fields would bury the single most consequential fact an audit row can carry,
 // so it is named outright.
 function isEmptySelector(v: Record<string, unknown>): boolean {
-  const keys = ['device_ids', 'site_ids', 'platforms', 'roles', 'labels']
+  const keys = ['device_ids', 'site_ids', 'platforms', 'roles']
   return keys.every((k) => !Array.isArray(v[k]) || (v[k] as unknown[]).length === 0)
+    && !(isObject(v.labels) && Object.keys(v.labels).length > 0)
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v)
+
+/** A value on one line. */
+function plain(v: unknown): string {
+  if (v === null || v === undefined) return 'not set'
+  if (Array.isArray(v)) return v.map(plain).join('/')
+  if (isObject(v)) return Object.entries(v).map(([k, x]) => `${k}=${plain(x)}`).join(', ')
+  return String(v)
+}
+
+/** One entry of a list of things that were added, removed or changed. A change is recorded
+ *  as what the thing was and what it is, whole; what somebody reading it wants is the part
+ *  that differs, so that is what is shown. */
+function renderItem(v: unknown): ReactNode {
+  if (!isObject(v)) return plain(v)
+  const { name, was, now, ...rest } = v
+  const facts: ReactNode[] = Object.entries(rest).map(([k, x]) => (
+    <div key={k}><span className="text-tertiary">{titleCase(k)}</span> <span className="mono">{plain(x)}</span></div>
+  ))
+  if (isObject(was) && isObject(now)) {
+    for (const k of new Set([...Object.keys(was), ...Object.keys(now)])) {
+      if (JSON.stringify(was[k]) === JSON.stringify(now[k])) continue
+      facts.push(
+        <div key={`changed-${k}`}>
+          <span className="text-tertiary">{titleCase(k)}</span>{' '}
+          <del className="mono">{plain(was[k])}</del> <span aria-hidden="true">→</span>{' '}
+          <ins className="mono">{plain(now[k])}</ins>
+        </div>,
+      )
+    }
+  }
+  return <>{name !== undefined && <strong>{plain(name)}</strong>}{facts}</>
 }
 
 function renderValue(key: string, v: unknown): ReactNode {
   if (v === null || v === undefined) return <em style={{ color: 'var(--text-tertiary)' }}>not set</em>
   if (Array.isArray(v)) {
     if (v.length === 0) return <em style={{ color: 'var(--text-tertiary)' }}>none</em>
-    return v.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', ')
+    if (v.some((x) => x !== null && typeof x === 'object')) {
+      return (
+        <ul className="audit-items">
+          {v.map((x, i) => <li key={i}>{renderItem(x)}</li>)}
+        </ul>
+      )
+    }
+    return v.map(String).join(', ')
   }
   if (typeof v === 'object') {
     const obj = v as Record<string, unknown>
@@ -143,12 +186,12 @@ function renderValue(key: string, v: unknown): ReactNode {
     if (inner.length === 0) return <em style={{ color: 'var(--text-tertiary)' }}>empty</em>
     return (
       <span className="mono" style={{ fontSize: 12 }}>
-        {inner.map(([k, x]) => `${k}: ${Array.isArray(x) ? x.join('/') : String(x)}`).join('  ·  ')}
+        {inner.map(([k, x]) => `${k}: ${plain(x)}`).join('  ·  ')}
       </span>
     )
   }
   if (typeof v === 'boolean') return v ? 'yes' : 'no'
-  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v)) return formatDateTime(v)
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v)) return formatDateTimeYear(v)
   return String(v)
 }
 

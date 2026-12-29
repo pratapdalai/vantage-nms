@@ -97,6 +97,18 @@ func AllSecretClasses() []SecretClass {
 	}
 }
 
+// Valid reports whether c is a class this build recognises. Compliance policies let an
+// operator narrow a credential check to particular classes, so an unrecognised one has
+// to be refused at save time rather than silently matching nothing.
+func (c SecretClass) Valid() bool {
+	for _, k := range AllSecretClasses() {
+		if c == k {
+			return true
+		}
+	}
+	return false
+}
+
 // SecretToken renders a masked secret. The fingerprint is a keyed MAC of the value
 // truncated to six hex characters: enough that a rotation is visible as a different
 // token, not enough to confirm a guess, and keyed so that the common strings -- which
@@ -119,10 +131,38 @@ func SecretTokenFor(class SecretClass, fingerprint string) string {
 
 // secretTokenRe recognises the product's own masking in text, which is how the API
 // proves to itself that a redacted body carries no unmasked secret.
-var secretTokenRe = regexp.MustCompile(`\[secret:[a-z]+:[0-9a-f]{6}\]`)
+//
+// The capture groups were added when compliance checks needed to read the class and
+// fingerprint back out rather than only count the spans. One regular expression and not
+// two: a second pattern for "the same thing, with groups" is how the two drift until
+// one of them stops recognising a token the other masks.
+var secretTokenRe = regexp.MustCompile(`\[secret:([a-z]+):([0-9a-f]{6})\]`)
 
 // CountSecretTokens reports how many masked spans a redacted body holds.
 func CountSecretTokens(s string) int { return len(secretTokenRe.FindAllString(s, -1)) }
+
+// SecretTokenRef is one masked span, parsed back out of redacted text.
+type SecretTokenRef struct {
+	Class       SecretClass
+	Fingerprint string
+}
+
+// SecretTokensIn lists the masked spans on a line.
+//
+// This is what lets a compliance rule ask "is this credential one of the defaults"
+// without the configuration ever being decrypted: the candidate is fingerprinted under
+// the same tenant key and the two tokens are compared. See devconf.evaluateSecretRule.
+func SecretTokensIn(s string) []SecretTokenRef {
+	ms := secretTokenRe.FindAllStringSubmatch(s, -1)
+	if len(ms) == 0 {
+		return nil
+	}
+	out := make([]SecretTokenRef, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, SecretTokenRef{Class: SecretClass(m[1]), Fingerprint: m[2]})
+	}
+	return out
+}
 
 // ConfigVersion is one stored configuration. The body is not here: it is read
 // separately, because almost every screen needs the metadata and almost none needs the

@@ -19,6 +19,9 @@ func TestAuditCatalogIsComplete(t *testing.T) {
 		AuditPushTemplateSave, AuditPushTemplateDelete, AuditPushPlan,
 		AuditPushApply, AuditPushCancel, AuditPushDelete,
 		AuditSLASave, AuditSLADelete, AuditSLAEvaluate, AuditSLAExport,
+		AuditCompliancePolicySave, AuditCompliancePolicyDelete, AuditComplianceEvaluate,
+		AuditComplianceWaiverGrant, AuditComplianceWaiverRevoke, AuditComplianceExport,
+		AuditComplianceProbe,
 	}
 	for _, c := range codes {
 		info, ok := LookupAuditAction(c)

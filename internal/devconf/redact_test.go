@@ -248,3 +248,22 @@ func TestEverySecretClassExplainsItself(t *testing.T) {
 		}
 	}
 }
+
+func TestCallerTextIsMaskedUnderAKeyOfItsOwn(t *testing.T) {
+	tenant := []byte("verify-key-not-a-real-one")
+	line := []string{"snmp-server community Heron-Basalt-12 RO"}
+	device, _ := NewRedactor(tenant, nil).Redact(line)
+	job1, _ := NewRedactor(CallerTextKey(tenant, "push-job:1"), nil).Redact(line)
+	again, _ := NewRedactor(CallerTextKey(tenant, "push-job:1"), nil).Redact(line)
+	job2, _ := NewRedactor(CallerTextKey(tenant, "push-job:2"), nil).Redact(line)
+
+	if job1[0] == device[0] {
+		t.Error("a guess in a push body carries the same token as the device's own credential")
+	}
+	if job1[0] != again[0] {
+		t.Error("one job masks the same value two ways, so its devices cannot be compared")
+	}
+	if job1[0] == job2[0] {
+		t.Error("two jobs share a key, so one can be used to guess at the other")
+	}
+}

@@ -92,6 +92,10 @@ retention:
   # changed it to. An audit asking that question is asking about last year. A change
   # still planning or applying is never pruned whatever this says.
   push_days: 1095
+  # The log of compliance sweeps having run. Only the log: verdicts are a standing
+  # position and have no age, the daily posture history lasts as long as its policy, and
+  # waivers are kept for as long as their policy and their device both exist.
+  compliance_run_days: 30
 
 # --- Configuration backup -----------------------------------------------------
 #
@@ -267,6 +271,42 @@ push:
   # there with what was sent, what verified and what did not. Paging channels are
   # refused: a configuration change is a record, not something to wake somebody with.
   announce_channel: ""
+
+# --- Compliance ---------------------------------------------------------------
+#
+# ON by default, and it is the one subsystem in this part of the file that can be: it
+# touches no device. It reads the configurations the backup subsystem has stored and
+# judges them against the policies you write, and with no policies it does nothing.
+#
+# It is only as good as what backup gives it. A device that was never captured, or whose
+# last successful capture is older than max_config_age, is "not assessed" — never
+# "compliant" — and a policy
+# with too much of its scope unassessed shows its counts and withholds the percentage.
+#
+# What it reads is the REDACTED rendering, never the sealed configuration. A rule cannot
+# therefore match the value of a credential; it can match a listed default one, by
+# fingerprint, where the device stores that credential as typed.
+
+compliance:
+  enabled: true
+  # How often every policy is reconciled with the estate. A sweep compares hashes and
+  # reads a configuration only when it, or the policy, has changed since it was last
+  # judged, so this is cheap — and a configuration captured by this same process is judged
+  # about half a minute after it is stored whatever this says. Floor 30s.
+  sweep_interval: 10m
+  # How often the worker looks for a policy somebody has just edited. Floor 1s.
+  poll_interval: 5s
+  # Configurations judged at once by each evaluation. Pure CPU, so it competes with
+  # polling for cores: a late verdict is harmless and a missed poll is a hole in an
+  # availability figure. A node runs at most four evaluations, one per tenant, and two
+  # trials of a draft at the same time, so six times this is the most it can use.
+  workers: 2
+  # Configurations held in memory at once, again by each evaluation. This, not the size
+  # of the estate, bounds what a sweep uses.
+  batch_size: 100
+  # How long after the last capture that SUCCEEDED a stored configuration can still count
+  # as compliant. A device captured less often than this is given two of its own intervals.
+  max_config_age: 168h
 
 # --- Push ingestion -----------------------------------------------------------
 #

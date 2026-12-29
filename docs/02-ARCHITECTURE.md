@@ -975,6 +975,90 @@ writer's act, applying an administrator's, cancelling a writer's again — stopp
 safe direction, which is why it needs no approval. `push.four_eyes` adds the one rule a
 change window actually needs: the applier is not the requester.
 
+## Compliance is a claim, and most of the ways to make it are wrong
+
+A policy is a set of rules about what a configuration must or must not say; a sweep
+applies every enabled policy to the stored configuration of every device in scope. The
+matching is the easy part. What takes the work is that a compliance report is believed by
+people who cannot check it, and the obvious implementation is wrong in the direction
+nobody complains about: a device that was never read, a rule that can never match and a
+check that broke all look like good news.
+
+**Six verdicts, and only one of them is a pass.** A device with no stored configuration
+is `unknown`, never compliant. So is one whose configuration passes but was last read from
+the device more than a week ago: backups that break leave a text behind that would go on
+passing for years. The startup configuration has a date of its own, because a capture
+succeeds without one. One whose platform no rule speaks to is `not_applicable`.
+A check that could not finish is `error`. A percentage is served only when at least nine
+tenths of the scope was assessed or had nothing to assess, and is withheld, with the
+reason, below that; "100% compliant" over the three devices that happened to have a
+backup is the most persuasive wrong thing this product could put on a screen.
+It is withheld too while a policy's rules are newer than its last complete sweep, and
+devices no sweep has reached count against it: the rows a sweep leaves when it is cut
+short look exactly like a small estate that was gone over completely.
+
+**A rule that cannot fail is said to be one.** `forbidden: snmp-server community public`
+passes on every device for ever, because the stored text holds a fingerprint where the
+community was. So a rule is linted against the real redactor and the real shape of stored
+text (nothing in a block starts in column one, no line ends in a blank) each time it is
+shown, and the editor will run a draft against the estate before it is saved.
+
+**It reads the redacted rendering, and never the sealed one.** Evaluating a policy
+decrypts nothing. Known-default credentials are found by comparing fingerprints, and the
+finding says that one matched without saying which. A finding is stored as line *numbers*
+and turned back into text when somebody opens it: a copy of each cited line would freeze
+whatever the redactor missed that day into a table built to be mailed to an auditor. The
+schema has no place in a finding for a cited line; the one sentence it does hold is the
+engine's own, and that no line gets into it is the engine's job and is tested.
+
+**A credential check is a question about a secret, so choosing the question is
+privileged.** "Does this device use X" is answered to whoever chose X. Any writer may ask
+about the built-in defaults. Asking about anything else takes an administrator, who
+approves the whole question: these words, against these devices, on these platforms. An
+operator may go on editing the rest of that policy, but regrouping the words or moving
+the scope is a new question. Every preview that contains such a word is recorded.
+
+**An exception is a decision with an end date.** A waiver accepts a violation that
+exists, for at most a year, with a reason. The violation stays on record underneath.
+Waivers, policy edits and deletions are written in the same transaction as their audit
+row, so there is no such change without its record.
+
+**Verdicts are carried forward, and five things end that:** the policy's revision, the
+configuration's hash, the engine's revision, the device's platform, and a pass growing too
+old to vouch for. A quiet sweep
+reads no configuration and writes no result. Announcements are level-triggered and claimed
+row by row, so two collectors send one message, and a violation whose message was dropped
+undelivered is owed again. One that a failed check interrupted is the same violation when
+the check next runs, and is not announced twice. Compliance never pages: a paging channel is refused when a
+policy is saved, and again when a message is about to be sent.
+
+What it does not establish, all of which the interface also says where it matters:
+
+- **It is only as complete as redaction.** A credential on a line the redactor does not
+  recognise is in the stored text in clear, is shown in a cited line like any other, and
+  is not found by a credential check. A hashed or encoded password is compared as the hash
+  or the encoding, so a weak one behind either is not found.
+- **Blocks are one level deep.** A rule can be scoped to a Junos `system` stanza, not to
+  `system services`. Settings in Junos configuration groups are read where the group is
+  written, whether or not it is applied.
+- **Banner text and quoted values that run over several lines are not configuration.**
+  What a banner says, on its first line or a later one, can be checked with a block rule
+  on `^banner`. What a FortiOS quoted value says cannot be checked at all, past the line it
+  opens on. Where the end of either cannot be found, its lines are read as configuration
+  rather than hidden.
+- **It is given a budget.** A pattern too expensive to run is refused when it is saved. A
+  device that takes more than five seconds is an `error`, a policy is abandoned after three
+  of those or five minutes. Tenants are swept in turn, so a costly policy in one delays the
+  next.
+- **The push planner still answers a narrower question.** A plan omits what the device
+  already has, so an operator who may plan a change can confirm a guess at a credential on
+  an indented line. That takes a named device, an SSH session and a recorded job per
+  attempt, and it is not closed.
+
+Tests that depend on what two transactions do to each other need a real database. Set
+`VANTAGE_TEST_DATABASE_URL` to one that may be written to and `go test ./internal/devconf`
+runs them; without it they are skipped, and say so.
+
 ## Path trace without probes
 
 `internal/pathtrace` walks the routing tables already collected, so it answers for
@@ -984,13 +1068,14 @@ answer from a stale table is worse than an honest one, so staleness is on screen
 
 ## What is deliberately not here
 
-gNMI streaming, and compliance policy — asserting that an estate's configurations match
-a declared standard, and reporting it. Those are beyond this phase.
+gNMI streaming, and putting a compliance violation right automatically. A policy reports
+and says how to fix it; the change itself goes through a push, which somebody reads and
+approves.
 
-Six things that were on that list have since been built and have moved into the sections
+Seven things that were on that list have since been built and have moved into the sections
 above: syslog and SNMP trap ingestion, an event rule that can raise, group and clear an
 alert, configuration backup with diff and search, notification channels, reporting over
-a period, and configuration push and restore. Notification stayed separate from the
+a period, configuration push and restore, and compliance policy. Notification stayed separate from the
 alerting engine on purpose — deciding that something matters and deciding where to send
 it are different decisions, and a product that conflates them ends up with a notifier
 that cannot be reasoned about. The seam is visible in the code: `internal/alerting`

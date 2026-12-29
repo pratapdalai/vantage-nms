@@ -153,6 +153,11 @@ const KIND_WORDS: Record<NotifyKind, string> = {
   'alert.ack': 'acknowledged',
   'incident.open': 'incident opened',
   'incident.resolve': 'incident resolved',
+  'report.ready': 'report ready',
+  'push.finished': 'change finished',
+  'sla.breach': 'service level breached',
+  'sla.at_risk': 'service level at risk',
+  'compliance.violation': 'compliance violation',
   test: 'test',
 }
 

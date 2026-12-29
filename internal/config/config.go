@@ -56,6 +56,14 @@ type Config struct {
 	// there is no second place to get the host-key policy wrong.
 	Push devconf.PushConfig `yaml:"push"`
 
+	// Compliance evaluates standing policies against the configurations Backup stores.
+	// On by default, unlike the two subsystems above, because it touches no device: it
+	// reads what is already in the database and writes verdicts beside it. With no
+	// policies defined it does nothing at all, and with Backup off it reports every
+	// device as not assessed -- which is the truth, and a better first screen than an
+	// empty one.
+	Compliance devconf.ComplianceConfig `yaml:"compliance"`
+
 	// Notify delivers alerts to chat, mail and paging. Off by default, for a reason
 	// closer to the listeners below than to Backup: it makes this server issue outbound
 	// requests to addresses an operator supplies, and the server sits where it can
@@ -290,6 +298,12 @@ type RetentionConfig struct {
 	// "Who changed this, and what did they change it from" is a question that gets
 	// asked years later, usually by somebody who was not there.
 	PushDays int `yaml:"push_days"`
+
+	// ComplianceRunDays is how long the log of compliance sweeps is kept. Only the log:
+	// the verdicts are a standing position with no age, the daily posture history is
+	// kept for as long as its policy exists, and waivers for as long as their policy and device. This is the
+	// record that a sweep ran and what it changed, which is worth a month and not more.
+	ComplianceRunDays int `yaml:"compliance_run_days"`
 }
 
 // Default returns a configuration that is safe and useful out of the box.
@@ -338,11 +352,14 @@ func Default() Config {
 			NotifyDays:      30,
 			ReportDays:      730,
 			PushDays:        1095,
+
+			ComplianceRunDays: 30,
 		},
-		Backup:    devconf.DefaultConfig(),
-		Push:      devconf.DefaultPushConfig(),
-		Notify:    notify.DefaultConfig(),
-		Reporting: reporting.DefaultConfig(),
+		Backup:     devconf.DefaultConfig(),
+		Push:       devconf.DefaultPushConfig(),
+		Compliance: devconf.DefaultComplianceConfig(),
+		Notify:     notify.DefaultConfig(),
+		Reporting:  reporting.DefaultConfig(),
 		Syslog: SyslogConfig{
 			Listen: ":514",
 			// 8 MiB: enough to ride out a multi-second burst at tens of thousands of
@@ -443,6 +460,12 @@ func Load(path string) (Config, error) {
 	envInt("VANTAGE_PUSH_MAX_DEVICES", &cfg.Push.MaxDevices)
 	envDur("VANTAGE_PUSH_TIMEOUT", &cfg.Push.Timeout)
 	envStr("VANTAGE_PUSH_ANNOUNCE_CHANNEL", &cfg.Push.AnnounceChannel)
+
+	envBool("VANTAGE_COMPLIANCE_ENABLED", &cfg.Compliance.Enabled)
+	envDur("VANTAGE_COMPLIANCE_SWEEP_INTERVAL", &cfg.Compliance.SweepInterval)
+	envDur("VANTAGE_COMPLIANCE_POLL_INTERVAL", &cfg.Compliance.PollInterval)
+	envInt("VANTAGE_COMPLIANCE_WORKERS", &cfg.Compliance.Workers)
+	envDur("VANTAGE_COMPLIANCE_MAX_CONFIG_AGE", &cfg.Compliance.MaxConfigAge)
 
 	envBool("VANTAGE_REPORTING_ENABLED", &cfg.Reporting.Enabled)
 	envDur("VANTAGE_REPORTING_TICK", &cfg.Reporting.Tick)
@@ -569,6 +592,29 @@ func Load(path string) (Config, error) {
 	if cfg.Retention.PushDays < 0 {
 		return cfg, fmt.Errorf("retention.push_days is %d; it cannot be negative",
 			cfg.Retention.PushDays)
+	}
+
+	// Refused rather than clamped. The service clamps too, as a floor under anything
+	// that reaches it another way, but a file that says 5s and silently gets 30s is a
+	// file whose author will spend an afternoon working out why nothing is happening
+	// at the rate they asked for.
+	if d := cfg.Compliance.SweepInterval; d != 0 && d < 30*time.Second {
+		return cfg, fmt.Errorf("compliance.sweep_interval is %s; the floor is 30s. A sweep "+
+			"is also run about half a minute after a configuration changes, so a short interval "+
+			"buys nothing but load", d)
+	}
+	if d := cfg.Compliance.PollInterval; d != 0 && d < time.Second {
+		return cfg, fmt.Errorf("compliance.poll_interval is %s; the floor is 1s", d)
+	}
+	if d := cfg.Compliance.MaxConfigAge; d < 0 {
+		return cfg, fmt.Errorf("compliance.max_config_age is %s; it cannot be negative", d)
+	}
+	if cfg.Compliance.Workers < 0 || cfg.Compliance.BatchSize < 0 {
+		return cfg, fmt.Errorf("compliance.workers and compliance.batch_size cannot be negative")
+	}
+	if cfg.Retention.ComplianceRunDays < 0 {
+		return cfg, fmt.Errorf("retention.compliance_run_days is %d; it cannot be negative",
+			cfg.Retention.ComplianceRunDays)
 	}
 	return cfg, nil
 }

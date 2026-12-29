@@ -25,22 +25,35 @@ import (
 // about the same alert. The same index is what lets the reconciling sweep run every
 // cycle without having to work out what it already enqueued.
 func (s *Store) Enqueue(ctx context.Context, it model.OutboxItem) (int64, bool, error) {
+	return enqueueOn(ctx, s.pool, it)
+}
+
+// rowQuerier is the one method Enqueue needs, which a pool and a transaction both have.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// enqueueOn is Enqueue against a pool or inside a transaction. The second exists for the
+// obligations that are only safe to record together with the fact that produced them --
+// see AnnounceComplianceViolations.
+func enqueueOn(ctx context.Context, q rowQuerier, it model.OutboxItem) (int64, bool, error) {
 	payload, err := json.Marshal(it.Payload)
 	if err != nil {
 		return 0, false, err
 	}
 	var id int64
-	err = s.pool.QueryRow(ctx, `
+	err = q.QueryRow(ctx, `
 		INSERT INTO notify_outbox
 		    (tenant_id, channel_id, route_id, kind, dedup_key, alert_id, incident_id,
-		     report_run_id, push_job_id, sla_period_id, device_id, severity, payload,
-		     next_attempt_at)
-		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		     report_run_id, push_job_id, sla_period_id, compliance_policy_id, device_id,
+		     severity, payload, next_attempt_at)
+		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		ON CONFLICT DO NOTHING
 		RETURNING id`,
 		it.TenantID, it.ChannelID, it.RouteID, string(it.Kind), it.DedupKey,
 		it.AlertID, it.IncidentID, it.ReportRunID, it.PushJobID, it.SLAPeriodID,
-		it.DeviceID, string(it.Severity), payload, it.NextAttemptAt).Scan(&id)
+		it.CompliancePolicyID, it.DeviceID, string(it.Severity), payload,
+		it.NextAttemptAt).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -252,12 +265,32 @@ func (s *Store) MarkTerminal(ctx context.Context, ids []int64, state model.Outbo
 		return nil
 	}
 	_, err := s.pool.Exec(ctx, `
-		UPDATE notify_outbox
-		   SET state = $2, claimed_at = NULL, claimed_by = '',
-		       attempts = attempts + 1, last_error = left($3, 1000)
-		 WHERE id = ANY($1)`, ids, string(state), errText)
+		WITH ended AS (
+		    UPDATE notify_outbox
+		       SET state = $2, claimed_at = NULL, claimed_by = '',
+		           attempts = attempts + 1, last_error = left($3, 1000)
+		     WHERE id = ANY($1)
+		    RETURNING id, compliance_policy_id, state
+		), dropped AS (SELECT * FROM ended WHERE state = 'dropped'), `+unannounce+`
+		SELECT 1`, ids, string(state), errText)
 	return err
 }
+
+// unannounce is the rest of a WITH whose "dropped" holds outbox rows that will now never
+// be delivered. The compliance violations those rows carried are owed an announcement
+// again: they were marked as announced when the message was queued, which is what stops
+// two collectors announcing them twice, and nobody was told.
+//
+// Dropped messages only. One that FAILED was sent somewhere that refused it, and the
+// delivery log and the channel both say so; owing it again would put a fresh copy into
+// the same broken endpoint after every sweep, for as long as it stayed broken.
+const unannounce = `owed AS (
+	    UPDATE compliance_results r
+	       SET announced_since = NULL, announced_in = NULL
+	      FROM dropped
+	     WHERE r.policy_id = dropped.compliance_policy_id AND r.announced_in = dropped.id
+	    RETURNING r.device_id
+	)`
 
 // ReleaseStaleClaims returns messages claimed by a worker that never finished.
 //
@@ -283,17 +316,19 @@ func (s *Store) ReleaseStaleClaims(ctx context.Context, olderThan time.Duration)
 // Dropped, not failed. An operator who disabled a channel on purpose should not then
 // read that twelve messages to it failed and go looking for a broken endpoint.
 func (s *Store) DropForDisabledChannels(ctx context.Context, tenantID int64) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE notify_outbox o
-		   SET state = 'dropped', claimed_at = NULL, claimed_by = '',
-		       last_error = 'the channel was disabled before this message was delivered'
-		  FROM notify_channels c
-		 WHERE c.id = o.channel_id AND o.tenant_id = $1
-		   AND o.state = 'pending' AND NOT c.enabled`, tenantID)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+	var n int64
+	err := s.pool.QueryRow(ctx, `
+		WITH dropped AS (
+		    UPDATE notify_outbox o
+		       SET state = 'dropped', claimed_at = NULL, claimed_by = '',
+		           last_error = 'the channel was disabled before this message was delivered'
+		      FROM notify_channels c
+		     WHERE c.id = o.channel_id AND o.tenant_id = $1
+		       AND o.state = 'pending' AND NOT c.enabled
+		    RETURNING o.id, o.compliance_policy_id
+		), `+unannounce+`
+		SELECT count(*) FROM dropped`, tenantID).Scan(&n)
+	return n, err
 }
 
 // ---------------------------------------------------------------------------

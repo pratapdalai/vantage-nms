@@ -7,6 +7,7 @@ import { Banner, Card, Spinner } from '../components/Primitives'
 import { DeviceStatusBadge, InterfaceStatusBadge } from '../components/Status'
 import { TimeSeriesChart, type Series } from '../components/Chart'
 import { DeviceConfigPanel } from '../components/DeviceConfigPanel'
+import { DeviceCompliancePanel } from '../components/DeviceCompliancePanel'
 import { formatDateTime, formatRelative, formatSpeed, titleCase } from '../lib/format'
 
 const RANGES = [
@@ -199,6 +200,10 @@ export function DeviceDetailPage({ user }: { user: User }) {
       )}
 
       <DeviceConfigPanel deviceId={deviceId} user={user} />
+
+      {/* Keyed: following a link to another device must not carry this one's verdicts, or a
+          half-written exception for it, across. */}
+      <DeviceCompliancePanel key={deviceId} deviceId={deviceId} user={user} />
 
       <Card
         title={`Interfaces (${interfaces.length})`}

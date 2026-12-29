@@ -347,6 +347,10 @@ func (s *PushService) plan(ctx context.Context, j model.PushJob) {
 		"blocked", counts[model.PushTaskBlocked], "risk", string(worst))
 }
 
+// jobKeyScope is one job's masking scope: the same on every device in it, so a value reads
+// the same across the job, and different from every other job.
+func jobKeyScope(id int64) string { return fmt.Sprintf("push-job:%d", id) }
+
 // planOne plans one device, recording whatever it decides -- including a refusal.
 func (s *PushService) planOne(ctx context.Context, j model.PushJob, t model.PushTask,
 	body, target string) model.PushRisk {
@@ -385,6 +389,11 @@ func (s *PushService) planOne(ctx context.Context, j model.PushJob, t model.Push
 		return block(fmt.Sprintf("read the redaction key: %s", SafeError(err)))
 	}
 	red := NewRedactor(key, d.Config.Redact)
+	if j.Kind != model.PushRestore {
+		// Every line of a snippet's plan, and of the rollback estimated from it, is text
+		// the caller chose. See CallerTextKey.
+		red = NewRedactor(CallerTextKey(key, jobKeyScope(j.ID)), d.Config.Redact)
+	}
 
 	var p Plan
 	if j.Kind == model.PushRestore {
@@ -813,9 +822,10 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 
 	// The redactor for everything this step is about to store. Built once, because two
 	// separate things carry device text out of here.
-	var red *Redactor
+	var red, callerRed *Redactor
 	if key, kerr := s.st.RedactionKey(ctx, j.TenantID, s.vlt); kerr == nil {
 		red = NewRedactor(key, d.Config.Redact)
+		callerRed = NewRedactor(CallerTextKey(key, jobKeyScope(j.ID)), d.Config.Redact)
 	}
 
 	// The residual is masked before it is stored, and this is not a formality.
@@ -827,8 +837,15 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 	// through the verification card exactly what the plan, the transcript and the stored
 	// configuration all go to some trouble to mask. Found by the harness, which greps
 	// every response for the credential it pushed.
+	//
+	// A snippet's residual is masked as its plan was, for both reasons: the same command
+	// reads the same on both cards, and the text is still the caller's.
 	if red != nil && len(ver.Residual) > 0 {
-		ver.Residual = redactLines(ver.Residual, red, d.Config.Push.Negate)
+		masker := red
+		if j.Kind != model.PushRestore {
+			masker = callerRed
+		}
+		ver.Residual = redactLines(ver.Residual, masker, d.Config.Push.Negate)
 	}
 
 	// The exact rollback: the configuration before the change against the one after it.

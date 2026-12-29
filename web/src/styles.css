@@ -117,6 +117,10 @@ h3 { font-size: 14px; }
 
 code, .mono { font-family: var(--mono); font-size: 0.92em; }
 
+/* Quieter ink for text that supports a figure rather than being one. */
+.text-secondary { color: var(--text-secondary); }
+.text-tertiary { color: var(--text-tertiary); }
+
 /* --- App shell --------------------------------------------------------- */
 
 .shell { display: flex; min-height: 100vh; }
@@ -694,6 +698,11 @@ tbody tr.clickable:hover { background: var(--surface-2); }
   display: flex; flex-direction: column; gap: 11px;
   border-left: 2px solid var(--border-strong);
 }
+
+.audit-items { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+.audit-items .mono { font-size: 12px; overflow-wrap: anywhere; }
+.audit-items del { color: var(--text-secondary); }
+.audit-items ins { text-decoration: none; }
 
 .audit-detail-foot {
   display: flex; gap: 7px; flex-wrap: wrap; align-items: center;
@@ -1760,3 +1769,139 @@ input.cfg-pattern { flex: 1; width: auto; min-width: 220px; }
 .sla-check span { display: flex; flex-direction: column; gap: 2px; }
 .sla-check strong { font-size: 13px; font-weight: 550; }
 .sla-check small { font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
+
+/* ---------------------------------------------------------------------------
+   Configuration compliance
+   ---------------------------------------------------------------------------
+   One rule: nothing that means "we do not know" may look like "fine". Not assessed is
+   amber and says so; a withheld percentage is a word where the number would be; a day
+   nothing ran keeps its place in the history. */
+
+.state-badge.cmp-pass    { color: var(--good-ink); border-color: var(--good); }
+.state-badge.cmp-fail    { color: var(--critical-ink); border-color: var(--critical); }
+.state-badge.cmp-error   { color: var(--serious-ink); border-color: var(--serious); }
+.state-badge.cmp-unknown { color: var(--warning-ink); border-color: var(--warning); }
+.state-badge.cmp-waived  { color: var(--series-1); border-color: var(--series-1); }
+.state-badge.cmp-not_applicable { color: var(--text-secondary); }
+.state-badge.cmp-sev-critical { color: var(--critical-ink); border-color: var(--critical); }
+.state-badge.cmp-sev-high     { color: var(--serious-ink); border-color: var(--serious); }
+.state-badge.cmp-sev-medium   { color: var(--warning-ink); border-color: var(--warning); }
+.state-badge.cmp-sev-low      { color: var(--text-secondary); }
+
+.cmp-tag-warning { margin-left: 8px; border-color: var(--warning); color: var(--warning-ink); }
+
+/* A row that opens. A real button, so that the keyboard reaches it; the row itself is
+   only a larger target for the mouse. */
+.cmp-expand {
+  font: inherit; font-weight: 600; text-align: left; padding: 0; border: 0;
+  background: none; color: var(--text-primary); cursor: pointer; white-space: nowrap;
+}
+.cmp-expand > span { color: var(--text-tertiary); display: inline-block; width: 12px; }
+.cmp-open > td { background: var(--surface-2); padding: 14px 16px 16px; }
+.cmp-result { display: flex; flex-direction: column; gap: 10px; max-width: 900px; }
+.cmp-result .row-confirm { margin-left: 0; }
+
+/* --- What was found --- */
+
+.cmp-finding {
+  border: 1px solid var(--border); border-left: 3px solid var(--critical);
+  border-radius: var(--radius-sm); background: var(--surface-1); padding: 10px 12px;
+}
+.cmp-finding-error { border-left-color: var(--serious); }
+.cmp-finding header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cmp-finding-detail { margin: 3px 0 0; font-size: 12.5px; color: var(--text-secondary); }
+
+.cmp-evidence {
+  margin-top: 8px; padding: 5px 0; overflow-x: auto;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
+  font-family: var(--mono); font-size: 12px; line-height: 1.55;
+}
+.cmp-evidence-section { padding: 2px 10px 2px 64px; color: var(--text-tertiary); }
+.cmp-evidence-line { display: flex; gap: 10px; padding: 0 10px; white-space: pre-wrap; }
+
+.cmp-fix { display: flex; gap: 10px; align-items: baseline; margin-top: 8px; font-size: 12.5px; }
+.cmp-fix > span { flex: none; color: var(--text-tertiary); }
+.cmp-fix pre { margin: 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.cmp-passed > summary { cursor: pointer; font-size: 12.5px; color: var(--text-secondary); }
+.cmp-passed ul { margin: 6px 0 0; padding: 0; list-style: none; font-size: 12.5px; line-height: 1.7; }
+
+/* --- Rules --- */
+
+.cmp-rule + .cmp-rule { border-top: 1px solid var(--border); padding-top: 12px; }
+.cmp-rule-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cmp-rule-test { margin: 4px 0 0; font-size: 12.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.cmp-rule-test code { color: var(--text-primary); }
+
+.cmp-rule-edit {
+  margin: 0; padding: 12px 14px; min-width: 0;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.cmp-rule-edit legend { padding: 0 6px; font-size: 12px; font-weight: 600; color: var(--text-tertiary); }
+.cmp-rule-edit input, .cmp-rule-edit select, .cmp-rule-edit textarea { background: var(--surface-1); }
+.cmp-rule-edit .chip-row { margin-bottom: 12px; }
+.cmp-rule-edit > .btn-danger { margin-top: 10px; }
+
+.cmp-template {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-2); padding: 13px 15px;
+}
+.cmp-template p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); }
+.cmp-template .btn { margin-top: auto; }
+.cmp-template .cmp-caveat { padding-left: 9px; border-left: 2px solid var(--warning); margin-bottom: 6px; }
+
+/* --- The trial --- */
+
+.cmp-tally { display: grid; grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); gap: 8px; margin: 0; }
+.cmp-tally dt { font-size: 11.5px; color: var(--text-tertiary); }
+.cmp-tally dd { margin: 0; font-size: 20px; font-weight: 600; }
+.cmp-trial-device { border-top: 1px solid var(--border); padding-top: 7px; font-size: 12.5px; }
+.cmp-trial-device > summary { cursor: pointer; }
+.cmp-trial-device[open] > summary { margin-bottom: 8px; }
+
+/* --- The history ---
+   Violations stand on the baseline, so their height can be compared from day to day.
+   What nobody could assess is stacked on top and hatched: grey alone would read as
+   "less important", and hatching survives print and forced colours. */
+
+.cmp-history { display: flex; flex-direction: column; gap: 6px; }
+.cmp-history-plot { position: relative; display: flex; gap: 8px; height: 150px; }
+.cmp-history-axis {
+  flex: none; width: 34px; display: flex; flex-direction: column; justify-content: space-between;
+  text-align: right; font-size: 11px; line-height: 1; color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.cmp-history-cols {
+  flex: 1; min-width: 0; display: flex; border-bottom: 1px solid var(--axis);
+  background:
+    linear-gradient(var(--grid), var(--grid)) 0 0 / 100% 1px no-repeat,
+    linear-gradient(var(--grid), var(--grid)) 0 50% / 100% 1px no-repeat;
+}
+.cmp-day {
+  flex: 1 1 0; min-width: 0; height: 100%; padding: 0 1px;
+  display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 2px;
+}
+.cmp-day-on { background: color-mix(in srgb, var(--text-primary) 7%, transparent); }
+.cmp-day-seg { display: block; width: 100%; max-width: 24px; min-height: 2px; flex-shrink: 1; }
+.cmp-day > .cmp-day-seg:first-child { border-radius: 4px 4px 0 0; }
+.cmp-day-fail { background: var(--critical); }
+.cmp-day-open {
+  background: repeating-linear-gradient(135deg, var(--unknown) 0 3px, color-mix(in srgb, var(--unknown) 45%, var(--surface-1)) 3px 6px);
+}
+.cmp-day-gap { width: 100%; max-width: 24px; height: 0; border-top: 2px dotted var(--axis); }
+.cmp-history-days {
+  display: flex; justify-content: space-between; padding-left: 42px;
+  font-size: 11px; color: var(--text-secondary);
+}
+.cmp-history-tip {
+  position: absolute; top: 4px; pointer-events: none; z-index: 1;
+  background: var(--surface-1); border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  padding: 7px 10px; font-size: 12px; line-height: 1.5; box-shadow: var(--shadow);
+}
+
+@media (forced-colors: active) {
+  .cmp-finding { border-left: 3px solid CanvasText; }
+  .cmp-day-fail { background: CanvasText; }
+  .cmp-day-open { background: repeating-linear-gradient(135deg, CanvasText 0 1px, Canvas 1px 5px); }
+}

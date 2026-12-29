@@ -266,6 +266,28 @@ func run() error {
 			"note", "changes can still be planned and reviewed; applying one is refused")
 	}
 
+	// --- Compliance ----------------------------------------------------------
+	//
+	// Built on every node, and for the plainest reason of any service here: it reads
+	// nothing but the database. cfg.Compliance.Enabled decides whether policies are
+	// evaluated on a timer; saving a policy, asking for an evaluation and previewing a
+	// draft work either way.
+	//
+	// It is told whenever the backup service stores a configuration that differs from
+	// the last one, so that a device reconfigured at 09:14 is judged at 09:14 and not at
+	// the next sweep. The backup service does not know who is listening.
+	complianceSvc := devconf.NewComplianceService(st, vlt, reg, cfg.Compliance,
+		log.With("subsystem", "compliance"))
+	complianceSvc.SetAnnouncer(notifyEnq)
+	backupSvc.OnStored(complianceSvc.ConfigChanged)
+	if cfg.Compliance.Enabled {
+		go complianceSvc.Run(ctx)
+	} else {
+		log.Info("the compliance sweep is off",
+			"enable", "set compliance.enabled",
+			"note", "policies can still be saved, previewed and evaluated by hand")
+	}
+
 	// --- Event ingestion ---------------------------------------------------
 	pipeline := startEventIngestion(ctx, st, tenantID, cfg, log)
 
@@ -283,6 +305,7 @@ func run() error {
 		Notify:                 notifyForAPI,
 		Reports:                reportSvc,
 		Push:                   pushSvc,
+		Compliance:             complianceSvc,
 		Log:                    log.With("subsystem", "api"),
 		WebFS:                  web.Handler(cfg.WebRoot),
 		MaxDiscoveryTargets:    cfg.Discovery.MaxTargets,
@@ -579,6 +602,14 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 					log.Error("configuration change cleanup failed", "error", err)
 				} else if n > 0 {
 					log.Info("pruned expired configuration change records", "count", n)
+				}
+			}
+			if cfg.Retention.ComplianceRunDays > 0 {
+				age := time.Duration(cfg.Retention.ComplianceRunDays) * 24 * time.Hour
+				if n, err := st.PruneComplianceRuns(ctx, age); err != nil {
+					log.Error("compliance sweep log cleanup failed", "error", err)
+				} else if n > 0 {
+					log.Info("pruned old compliance sweep records", "count", n)
 				}
 			}
 		}

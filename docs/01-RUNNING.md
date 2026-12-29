@@ -558,6 +558,93 @@ into a device as somebody's password.
 Every plan, apply, cancel and raw-template read is in the audit log, with the risk, the
 device count and the options the change was applied with.
 
+## 11. Checking configurations against a policy
+
+**Compliance** holds policies: a scope, and rules about what a configuration there must
+or must not say. It touches no device. It reads what [section 7](#7-keeping-the-configurations)
+has stored, so it is on by default and does nothing until you write a policy. A device
+that has never been captured is "not assessed", and so, after a week, is one whose backups
+have stopped working. A violation found before they stopped stays a violation.
+
+1. **Start from a template** at the foot of the page. There are four: Cisco IOS
+   management access, default SNMP communities, remote logging and time, and Junos
+   management access. Each says what it does not cover. Read that before quoting its
+   figure to an auditor.
+2. **Set the scope** by role, platform or named device. Leave it empty for every device.
+3. **Try it before saving.** A trial runs the draft against stored configurations and
+   changes nothing. A warning under a rule means it may never be able to fail, or never
+   be able to pass, and says why.
+4. **Save.** The first evaluation starts within seconds. After that a changed
+   configuration is judged about half a minute after it is stored, if the node that captured
+   it also runs the sweep, and otherwise at the next one.
+
+### Writing a rule
+
+| Kind | Fails when |
+|---|---|
+| Must not appear | any line matches |
+| Must appear | no line matches |
+| Must appear in every matching block | a block whose first line matches has no matching line inside it |
+| Must not appear in any matching block | such a block has one |
+| Must not use a default credential | a masked credential matches one of a list of known defaults |
+
+Patterns are RE2 regular expressions, tested against one line at a time. Lines inside a
+block are indented as the device prints them, so `^ip http server` finds a global command
+and `^\s+transport input telnet` finds one under a `line`. Limit a rule to platforms
+unless its wording really is common to all of them: elsewhere it is "not applicable",
+which is not a pass.
+
+A rule reads the **redacted** text, so `snmp-server community public` can never match.
+That is what the credential kind is for. Any writer may use the built-in list. Checking
+for a word of your own takes an administrator, because the answer discloses whether a
+device uses it.
+
+### Reading the result
+
+| Verdict | Meaning |
+|---|---|
+| Compliant | every rule that applies was checked and passed |
+| In violation | at least one failed; the page cites the lines |
+| Waived | failed, and somebody accepted it until a date |
+| Not applicable | no rule speaks to this platform |
+| Not assessed | there is no stored configuration, or the one that passes is too old |
+| Check failed | the check did not finish, and says what stopped it |
+
+The percentage is **withheld** when under nine tenths of the scope could be checked, or
+when the policy has changed since its last complete evaluation. A device no sweep has
+reached yet counts as one that could not be checked. That is deliberate, and the CSV
+export says the same.
+
+### Accepting a violation
+
+A waiver covers one device under one policy, needs a reason, and lasts at most 366 days.
+On its last day the violation returns, and is announced again, without anybody touching
+anything. Exceptions about to end are listed on the Compliance page. Changing a policy,
+deleting one, and granting or withdrawing a waiver are all in the audit log, in the same
+transaction as the change.
+
+### Being told
+
+Give a policy a notification channel and each new violation is announced there once, in
+one message per sweep. Paging channels are refused: a line of configuration that has been
+wrong since March is not worth waking anybody for.
+
+### Settings worth knowing
+
+| | |
+|---|---|
+| `compliance.enabled` | off stops the timed sweep on this node. Saving a policy, trying a draft and pressing Evaluate still do their work here. |
+| `compliance.max_config_age` | **168h**. How long after its last successful capture a configuration can still count as compliant. A device captured less often than this gets two of its own intervals. |
+| `compliance.sweep_interval` | **10m**. How often every policy is reconciled. A quiet sweep reads no configurations, so this is cheap. |
+| `compliance.workers` | **2** configurations judged at once **by each evaluation**. It competes with polling for processor time. A node runs up to four evaluations at a time, one per tenant, and two trials beside them, so the most it can use is six times this. |
+| `retention.compliance_run_days` | **30**, for the log of sweeps only. History lasts as long as its policy, and waivers as long as both their policy and their device. The audit log keeps the grant after either is gone. |
+
+### Running the tests that need a database
+
+`go test ./...` skips the tests about what two sweeps do to each other unless
+`VANTAGE_TEST_DATABASE_URL` names a database. They create and delete tenants in it, so
+do not point it at one you care about.
+
 ## Scaling out
 
 The binary is stateless. Run more of it against the same database:
@@ -571,6 +658,8 @@ The binary is stateless. Run more of it against the same database:
 - `VANTAGE_REPORTING_ENABLED` belongs on exactly one node for the same reason, and for
   one more: two schedulers would compute the same monthly report twice and announce it
   twice. Reports can still be run by hand on every node, including API-only ones.
+- Compliance may run on every node. One at a time evaluates a policy, and one edited on an
+  API-only node is evaluated by whichever node gets to it first.
 - The listeners are per-process, so several nodes can each hold port 514 on their own
   address and write to the same `events` table. Per-sender rate limiting is also
   per-process, which means a sender reaching two nodes gets two budgets — point each

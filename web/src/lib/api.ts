@@ -854,7 +854,9 @@ export type OutboxState = 'pending' | 'sent' | 'failed' | 'dropped'
 
 export type NotifyKind =
   | 'alert.fire' | 'alert.resolve' | 'alert.ack'
-  | 'incident.open' | 'incident.resolve' | 'test'
+  | 'incident.open' | 'incident.resolve'
+  | 'report.ready' | 'push.finished' | 'sla.breach' | 'sla.at_risk'
+  | 'compliance.violation' | 'test'
 
 export interface ChannelConfig {
   url?: string
@@ -1468,6 +1470,226 @@ export interface ReportCatalog {
   scheduler_running: boolean
 }
 
+// --- Configuration compliance -------------------------------------------
+//
+// Whether each device is configured the way somebody decided it should be.
+//
+// Three verdicts here mean "nobody can say", and none of them is a pass: `unknown` is a
+// device with no stored configuration, `not_applicable` is a device no rule in the policy
+// speaks to, and `error` is a check that broke. `compliant_pct` is null whenever too
+// little of the scope was read for a percentage to mean anything, and a page that renders
+// that null as 100 -- or as 0 -- has invented a finding.
+
+export type ComplianceSeverity = 'low' | 'medium' | 'high' | 'critical'
+export type ComplianceVerdict =
+  | 'pass' | 'fail' | 'waived' | 'not_applicable' | 'unknown' | 'error'
+export type ComplianceRuleKind =
+  | 'forbidden' | 'required' | 'block_required' | 'block_forbidden' | 'weak_secret'
+export type ComplianceTrigger = 'schedule' | 'change' | 'manual' | 'policy'
+export type WaiverState = 'active' | 'expired' | 'revoked' | 'renewed'
+
+export interface ComplianceRule {
+  name: string
+  kind: ComplianceRuleKind
+  pattern?: string
+  /** The header of the blocks a block rule looks inside. */
+  within?: string
+  platforms?: string[]
+  /** Served only to accounts that may write policies. See `candidates`. */
+  wordlist?: string[]
+  /** How many credentials the rule checks for: what a viewer is told instead. */
+  candidates?: number
+  classes?: string[]
+  remediation?: string
+  /** Reasons this rule may never fail, recomputed by the server on every read. */
+  warnings?: string[]
+}
+
+export interface CompliancePosture {
+  pass: number
+  fail: number
+  waived: number
+  not_applicable: number
+  unknown: number
+  errored: number
+  /** In scope, and not reached by a sweep yet. */
+  pending: number
+  /** The policy has changed since some of these verdicts were reached. */
+  superseded: boolean
+  evaluated_at?: string
+  assessed: number
+  in_scope: number
+  /** Whether enough of the scope was read for a percentage to be quoted at all. */
+  certified: boolean
+  /** Null means withheld, never zero. */
+  compliant_pct: number | null
+  verdict: ComplianceVerdict
+}
+
+export interface CompliancePolicy {
+  id: number
+  name: string
+  standard?: string
+  description?: string
+  severity: ComplianceSeverity
+  selector: Selector
+  kind: ConfigKind
+  enabled: boolean
+  rules: ComplianceRule[]
+  channel_id?: number
+  channel_name?: string
+  revision?: number
+  /** Set while an evaluation somebody asked for is still owed. */
+  evaluate_requested_at?: string
+  created_at?: string
+  updated_at?: string
+  created_by?: string
+  posture?: CompliancePosture
+  /** Derived for display, and not accepted back. */
+  scope: string
+  platform_scope: string[]
+  warning_count: number
+}
+
+export interface ConfigCitation {
+  line: number
+  /** Absent when the stored rendering is no longer the one the verdict was reached on. */
+  text?: string
+  section?: string
+}
+
+export interface ComplianceFinding {
+  rule: string
+  kind: ComplianceRuleKind
+  verdict: ComplianceVerdict
+  detail?: string
+  evidence?: ConfigCitation[]
+  matches?: number
+  remediation?: string
+}
+
+export interface ComplianceResult {
+  policy_id: number
+  policy_name?: string
+  device_id: number
+  hostname?: string
+  platform?: string
+  verdict: ComplianceVerdict
+  severity?: ComplianceSeverity
+  checked: number
+  failed: number
+  skipped: number
+  findings?: ComplianceFinding[]
+  config_version_id?: number
+  config_captured_at?: string
+  evaluated_at: string
+  evidence_stale?: boolean
+  verdict_since?: string
+  policy_revision?: number
+  /** The policy has been edited since. */
+  outdated?: boolean
+  config_kind?: 'running' | 'startup'
+  waiver_id?: number
+  waiver_reason?: string
+  waiver_expires?: string
+  error?: string
+}
+
+export interface ComplianceWaiver {
+  id: number
+  policy_id: number
+  device_id: number
+  policy_name?: string
+  hostname?: string
+  reason: string
+  created_by?: string
+  created_at?: string
+  expires_at: string
+  ended_at?: string
+  ended_by?: string
+  ended_why?: string
+  state?: WaiverState
+}
+
+export interface ComplianceRun {
+  id: number
+  trigger: ComplianceTrigger
+  started_at: string
+  finished_at?: string
+  duration_ms?: number
+  policies: number
+  devices: number
+  /** Configurations actually re-read. Zero on a quiet estate, and that zero is how the
+   *  cache is seen to be working rather than the sweep to be broken. */
+  evaluated: number
+  changed: number
+  posture: CompliancePosture
+  error?: string
+}
+
+export interface ComplianceSnapshot {
+  day: string
+  policy_id: number
+  posture: CompliancePosture
+}
+
+export interface ComplianceOverview {
+  overview: {
+    policies: number
+    enabled: number
+    /** Counts VERDICTS -- device and policy pairs. `devices` below counts devices. */
+    posture: CompliancePosture
+    expiring_waivers?: ComplianceWaiver[]
+    last_run?: ComplianceRun
+  }
+  devices: { assessed: number; violating: number; unassessed: number }
+  pending: boolean
+  waiver_warning_days: number
+  sweep_running: boolean
+}
+
+export interface ComplianceTemplate {
+  key: string
+  title: string
+  summary: string
+  /** What a pass does not prove. Shown wherever the template is offered. */
+  caveat?: string
+  policy: CompliancePolicy
+}
+
+export interface ComplianceCatalog {
+  severities: { severity: ComplianceSeverity; label: string }[]
+  verdicts: { verdict: ComplianceVerdict; label: string; describe: string; assessed: boolean; bad: boolean }[]
+  rule_kinds: { kind: ComplianceRuleKind; label: string; describe: string; scoped: boolean; wordlist: boolean }[]
+  secret_classes: { class: string; describe: string }[]
+  platforms: { key: string; name: string; vendor: string; has_startup: boolean }[]
+  config_kinds: ConfigKind[]
+  defaults: CompliancePolicy
+  templates: ComplianceTemplate[]
+  limits: {
+    max_rules: number
+    max_pattern: number
+    max_name: number
+    max_text: number
+    max_wordlist: number
+    max_evidence: number
+    waiver_max_days: number
+    waiver_min_reason: number
+    preview_max_devices: number
+  }
+  sweep_running: boolean
+}
+
+export interface CompliancePreview {
+  in_scope: number
+  /** Smaller than in_scope when the scope was sampled. */
+  evaluated: number
+  sampled: boolean
+  posture: CompliancePosture
+  results: ComplianceResult[]
+  omitted: number
+}
+
 export type ConfigKind = 'running' | 'startup'
 
 export type BackupOutcome = 'stored' | 'unchanged' | 'failed' | 'skipped'
@@ -1905,6 +2127,61 @@ export const api = {
   deleteSLAObjective: (id: number) => del<void>(`/sla/objectives/${id}`),
   evaluateSLAObjective: (id: number) => post<SLAPeriod>(`/sla/objectives/${id}/evaluate`),
   slaExportURL: (periodID: number) => `/api/v1/sla/periods/${periodID}/export.csv`,
+
+  // --- Configuration compliance ---------------------------------------
+  complianceCatalog: () => get<ComplianceCatalog>('/compliance/catalog'),
+  complianceOverview: () => get<ComplianceOverview>('/compliance/overview'),
+  compliancePolicies: () =>
+    get<{ policies: CompliancePolicy[]; sweep_running: boolean }>('/compliance/policies'),
+  compliancePolicy: (id: number, days = 90) =>
+    get<{
+      policy: CompliancePolicy
+      history: ComplianceSnapshot[]
+      waivers: ComplianceWaiver[]
+      /** More than waivers.length when the register is longer than one page of it. */
+      waivers_total: number
+      sweep_running: boolean
+    }>(`/compliance/policies/${id}?days=${days}`),
+  saveCompliancePolicy: (body: Record<string, unknown>, id?: number) =>
+    id ? put<{ policy: CompliancePolicy; sweep_running: boolean }>(`/compliance/policies/${id}`, body)
+       : post<{ policy: CompliancePolicy; sweep_running: boolean }>('/compliance/policies', body),
+  deleteCompliancePolicy: (id: number) => del<void>(`/compliance/policies/${id}`),
+  // Waits for the verdicts. Somebody pressed a button, and a page that then showed them
+  // the figures from before they pressed it would be answering a different question.
+  evaluateCompliancePolicy: (id: number) =>
+    post<{ policy_id: number; ran: boolean; run?: ComplianceRun }>(
+      `/compliance/policies/${id}/evaluate?wait=1`),
+  // Stores nothing. `id` names the policy a draft is an edit of, so that the waivers
+  // already granted under it are applied and the preview agrees with what saving shows.
+  previewCompliancePolicy: (body: Record<string, unknown>, id?: number) =>
+    post<{ preview: CompliancePreview; policy: CompliancePolicy }>(
+      '/compliance/preview', id ? { ...body, id } : body),
+  complianceResults: (
+    id: number,
+    f: { verdict?: ComplianceVerdict; q?: string; limit?: number; offset?: number } = {},
+  ) => {
+    const p = new URLSearchParams()
+    if (f.verdict) p.set('verdict', f.verdict)
+    if (f.q) p.set('q', f.q)
+    if (f.limit) p.set('limit', String(f.limit))
+    if (f.offset) p.set('offset', String(f.offset))
+    const q = p.toString()
+    return get<{ results: ComplianceResult[]; total: number }>(
+      `/compliance/policies/${id}/results${q ? `?${q}` : ''}`)
+  },
+  complianceResult: (id: number, device: number) =>
+    get<{ result: ComplianceResult; outdated: boolean }>(
+      `/compliance/policies/${id}/results/${device}`),
+  complianceExportURL: (id: number) => `/api/v1/compliance/policies/${id}/export.csv`,
+  deviceCompliance: (id: number) =>
+    get<{ device_id: number; results: ComplianceResult[]; posture: CompliancePosture }>(
+      `/devices/${id}/compliance`),
+  complianceRuns: (limit = 15) =>
+    get<{ runs: ComplianceRun[]; sweep_running: boolean }>(`/compliance/runs?limit=${limit}`),
+  grantComplianceWaiver: (body: { policy_id: number; device_id: number; reason: string; days: number }) =>
+    post<ComplianceWaiver>('/compliance/waivers', body),
+  revokeComplianceWaiver: (id: number) =>
+    post<ComplianceWaiver>(`/compliance/waivers/${id}/revoke`),
 
   reportRun: (id: number, limit = 200, offset = 0) =>
     get<{

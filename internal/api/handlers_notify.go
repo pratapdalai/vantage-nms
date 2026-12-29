@@ -573,10 +573,10 @@ func describeSelector(sel model.Selector) string {
 	}
 	var parts []string
 	if n := len(sel.DeviceIDs); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d named devices", n))
+		parts = append(parts, countOf(n, "named device"))
 	}
 	if n := len(sel.SiteIDs); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d sites", n))
+		parts = append(parts, countOf(n, "site"))
 	}
 	if n := len(sel.Platforms); n > 0 {
 		parts = append(parts, "platforms "+strings.Join(sel.Platforms, ", "))
@@ -589,9 +589,16 @@ func describeSelector(sel model.Selector) string {
 		parts = append(parts, "roles "+strings.Join(roles, ", "))
 	}
 	if n := len(sel.Labels); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d labels", n))
+		parts = append(parts, countOf(n, "label"))
 	}
 	return strings.Join(parts, "; ")
+}
+
+func countOf(n int, what string) string {
+	if n != 1 {
+		what += "s"
+	}
+	return fmt.Sprintf("%d %s", n, what)
 }
 
 func (s *Server) handleDeleteNotifyRoute(w http.ResponseWriter, r *http.Request) {

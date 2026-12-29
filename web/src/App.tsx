@@ -18,6 +18,8 @@ import { EventsPage } from './pages/Events'
 import { ConfigurationPage } from './pages/Configuration'
 import { ChangesPage } from './pages/Changes'
 import { ChangeJobPage } from './pages/ChangeJob'
+import { CompliancePage } from './pages/Compliance'
+import { CompliancePolicyPage } from './pages/CompliancePolicy'
 import { NotificationsPage } from './pages/Notifications'
 import { PathTracePage } from './pages/PathTrace'
 import { SettingsPage } from './pages/Settings'
@@ -131,6 +133,8 @@ export function App() {
         <Route path="/configuration" element={<ConfigurationPage user={user} />} />
         <Route path="/changes" element={<ChangesPage user={user} />} />
         <Route path="/changes/:id" element={<ChangeJobPage user={user} />} />
+        <Route path="/compliance" element={<CompliancePage user={user} />} />
+        <Route path="/compliance/:id" element={<CompliancePolicyPage user={user} />} />
         <Route path="/notifications" element={<NotificationsPage user={user} />} />
         <Route path="/rules" element={<RulesPage />} />
         <Route path="/maintenance" element={<MaintenancePage />} />

@@ -772,6 +772,10 @@ DRIFT_JOB="$(num id)"
 wait_job "$DRIFT_JOB" planned 60 >/dev/null
 req POST "/push/jobs/${DRIFT_JOB}/apply"
 wait_job "$DRIFT_JOB" applied,partial,failed 120 >/dev/null
+# Said here because everything below depends on it, and a drift that was never made reads
+# further down as a restore that did nothing.
+[ "$JOB_STATE" = "applied" ] || note "the drift was not applied: job ${JOB_STATE}, device $(sql \
+  "SELECT state || ' ' || coalesce(error,'') || ' ' || coalesce(reason,'') FROM config_push_tasks WHERE job_id = ${DRIFT_JOB}")"
 present_on acc1.sim.local 'drifted-away' "the device has drifted from the stored version"
 
 req POST /push/jobs "{

@@ -86,6 +86,18 @@ const (
 	AuditPushApply          = "push.apply"
 	AuditPushCancel         = "push.cancel"
 	AuditPushDelete         = "push.delete"
+
+	// Compliance. A policy is the product's definition of "configured correctly", and
+	// a waiver is a decision that a known violation is acceptable for a while; both
+	// change what a compliance figure means without changing a single device, so both
+	// are recorded with who and why.
+	AuditCompliancePolicySave   = "compliance.policy.save"
+	AuditCompliancePolicyDelete = "compliance.policy.delete"
+	AuditComplianceEvaluate     = "compliance.evaluate"
+	AuditComplianceWaiverGrant  = "compliance.waiver.grant"
+	AuditComplianceWaiverRevoke = "compliance.waiver.revoke"
+	AuditComplianceExport       = "compliance.export"
+	AuditComplianceProbe        = "compliance.probe"
 )
 
 // Audit categories group actions the way an operator asks for them.
@@ -107,6 +119,10 @@ const (
 	// holds. This category is about changing it, and somebody auditing a change window
 	// wants that on its own rather than mixed in with four hundred nightly backups.
 	AuditCatPush = "configuration push"
+	// Separate from "configuration" for the same reason push is: that category records
+	// the product reading devices, and this one records people deciding what a correct
+	// device looks like and which incorrect ones to tolerate.
+	AuditCatCompliance = "compliance"
 )
 
 // AuditActionInfo describes one action for readers: a label a human can act on, the
@@ -225,6 +241,37 @@ var auditActions = map[string]AuditActionInfo{
 	AuditPushCancel: {AuditPushCancel, "Cancelled a configuration change", AuditCatPush, false, false},
 	// Deleting a job deletes the record of what was done to a network.
 	AuditPushDelete: {AuditPushDelete, "Deleted a configuration change record", AuditCatPush, true, false},
+
+	// Saving a policy sets what the product will call a violation. Marked as silencing
+	// for the reason an SLA objective is: loosening a rule, narrowing the scope or
+	// disabling the policy turns violations into passes, leaves the figures looking
+	// better, and leaves no other trace. This row is where that is visible afterwards.
+	AuditCompliancePolicySave: {AuditCompliancePolicySave,
+		"Created or changed a compliance policy", AuditCatCompliance, false, true},
+	// Deleting one removes its verdicts, its history and its exception register. The
+	// waivers that go with it survive only here, as the rows that granted them.
+	AuditCompliancePolicyDelete: {AuditCompliancePolicyDelete,
+		"Deleted a compliance policy", AuditCatCompliance, false, true},
+	AuditComplianceEvaluate: {AuditComplianceEvaluate,
+		"Asked for a compliance policy to be evaluated", AuditCatCompliance, false, false},
+	// The row an auditor asks for by name. A waiver is the one act in this subsystem
+	// that makes a known violation stop counting, so it silences by definition -- and
+	// the reason and the expiry are recorded here as well as on the waiver, because
+	// this copy outlives the policy.
+	AuditComplianceWaiverGrant: {AuditComplianceWaiverGrant,
+		"Accepted a compliance violation for a time", AuditCatCompliance, false, true},
+	AuditComplianceWaiverRevoke: {AuditComplianceWaiverRevoke,
+		"Withdrew a compliance waiver", AuditCatCompliance, false, false},
+	// An export leaves the building, and a compliance export is the one handed to an
+	// assessor: "who produced the evidence, and when" has a right answer.
+	AuditComplianceExport: {AuditComplianceExport,
+		"Exported compliance results", AuditCatCompliance, false, false},
+	// A preview is not normally recorded, because it stores nothing and learns nothing a
+	// reader could not. The exception is a draft that checks for a credential nobody has
+	// approved: its answer says whether a device uses that credential, which makes it a
+	// read of the same thing the raw configuration view is, and that one is recorded.
+	AuditComplianceProbe: {AuditComplianceProbe,
+		"Tested devices for specific credentials", AuditCatCompliance, true, false},
 
 	AuditMaintCreate: {AuditMaintCreate, "Opened a maintenance window", AuditCatSuppression, false, true},
 	AuditMaintUpdate: {AuditMaintUpdate, "Changed a maintenance window", AuditCatSuppression, false, true},

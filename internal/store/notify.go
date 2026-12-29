@@ -139,8 +139,14 @@ func (s *Store) SaveChannel(ctx context.Context, c model.Channel, secret string,
 
 // DeleteChannel removes a channel and, by cascade, its routes and pending messages.
 func (s *Store) DeleteChannel(ctx context.Context, tenantID, id int64) error {
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM notify_channels WHERE tenant_id = $1 AND id = $2`, tenantID, id)
+	// Its queued messages go with it, so whatever they were announcing has to be owed
+	// again before they do.
+	tag, err := s.pool.Exec(ctx, `
+		WITH dropped AS (
+		    SELECT o.id, o.compliance_policy_id FROM notify_outbox o
+		     WHERE o.tenant_id = $1 AND o.channel_id = $2 AND o.state = 'pending'
+		), `+unannounce+`
+		DELETE FROM notify_channels WHERE tenant_id = $1 AND id = $2`, tenantID, id)
 	if err != nil {
 		return err
 	}

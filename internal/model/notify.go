@@ -183,7 +183,8 @@ func (r NotifyRoute) WantsKind(kind NotifyKind) bool {
 		return r.OnAck
 	case NotifyIncidentOpen, NotifyIncidentResolve:
 		return r.OnIncident
-	case NotifyTest, NotifyReportReady, NotifyPushFinished, NotifySLABreach, NotifySLARisk:
+	case NotifyTest, NotifyReportReady, NotifyPushFinished, NotifySLABreach, NotifySLARisk,
+		NotifyComplianceViolation:
 		// Addressed, not matched. A test is sent to a channel by a person who just
 		// asked for it, and refusing it because the route filters on severity would
 		// teach the operator that the button is broken; a report is sent to the
@@ -237,7 +238,19 @@ const (
 	// that can still change an outcome: there is time left to act, which is the whole
 	// reason for tracking a budget rather than reporting a month in arrears.
 	NotifySLARisk NotifyKind = "sla.at_risk"
-	NotifyTest    NotifyKind = "test"
+	// NotifyComplianceViolation says devices have started violating a policy. Addressed
+	// to the channel the policy names and kept off paging channels, and of the four
+	// refusals this is the easiest to argue: nothing is down. A device is configured in
+	// a way somebody decided it should not be, it was probably configured that way an
+	// hour ago by a person who is still at their desk, and it will be exactly as
+	// misconfigured in the morning. What it needs is a change request, and a page is
+	// not how one of those is raised.
+	//
+	// One message per policy per sweep, however many devices -- see
+	// store.AnnounceComplianceViolations for how that is made true with more than one
+	// collector.
+	NotifyComplianceViolation NotifyKind = "compliance.violation"
+	NotifyTest                NotifyKind = "test"
 )
 
 // Addressed reports whether this kind goes to a channel somebody named rather than to
@@ -246,8 +259,16 @@ const (
 // faults.
 func (k NotifyKind) Addressed() bool {
 	return k == NotifyTest || k == NotifyReportReady || k == NotifyPushFinished ||
-		k == NotifySLABreach || k == NotifySLARisk
+		k == NotifySLABreach || k == NotifySLARisk || k == NotifyComplianceViolation
 }
+
+// Pages reports whether a kind may be delivered to a channel that wakes somebody. The
+// addressed kinds may not: a finished report, a change that went in, a breached objective
+// and a compliance violation are all things to read in the morning. Each is refused where
+// its channel is chosen, and that is not enough, because a channel can be turned into a
+// paging one afterwards with messages already waiting on it. A test is the exception, and
+// is asked for by the person it reaches.
+func (k NotifyKind) Pages() bool { return !k.Addressed() || k == NotifyTest }
 
 // Resolving reports whether the kind closes something rather than opening it. The
 // distinction drives the PagerDuty event_action and the subject line's verb.
@@ -337,6 +358,17 @@ type Notification struct {
 	SLAConsumedSec int64    `json:"sla_consumed_sec,omitempty"`
 	SLAPeriodLabel string   `json:"sla_period_label,omitempty"`
 
+	// CompliancePolicyID and the fields beside it are set on a compliance violation.
+	// ComplianceDevices names the devices this message is about, capped;
+	// ComplianceCount is how many there were, uncapped, so a consumer that reads ten
+	// names does not conclude there were ten. Hostnames only -- a notification never
+	// carries a line of configuration, which is the same rule the results table keeps.
+	CompliancePolicyID int64    `json:"compliance_policy_id,omitempty"`
+	CompliancePolicy   string   `json:"compliance_policy,omitempty"`
+	ComplianceStandard string   `json:"compliance_standard,omitempty"`
+	ComplianceDevices  []string `json:"compliance_devices,omitempty"`
+	ComplianceCount    int      `json:"compliance_count,omitempty"`
+
 	// URL is a deep link back into this product, so the message is a starting point
 	// rather than a dead end.
 	URL string `json:"url,omitempty"`
@@ -357,13 +389,15 @@ type OutboxItem struct {
 	Kind     NotifyKind `json:"kind"`
 	DedupKey string     `json:"dedup_key,omitempty"`
 
-	AlertID     *int64   `json:"alert_id,omitempty"`
-	IncidentID  *int64   `json:"incident_id,omitempty"`
-	ReportRunID *int64   `json:"report_run_id,omitempty"`
-	PushJobID   *int64   `json:"push_job_id,omitempty"`
-	SLAPeriodID *int64   `json:"sla_period_id,omitempty"`
-	DeviceID    *int64   `json:"device_id,omitempty"`
-	Severity    Severity `json:"severity"`
+	AlertID     *int64 `json:"alert_id,omitempty"`
+	IncidentID  *int64 `json:"incident_id,omitempty"`
+	ReportRunID *int64 `json:"report_run_id,omitempty"`
+	PushJobID   *int64 `json:"push_job_id,omitempty"`
+	SLAPeriodID *int64 `json:"sla_period_id,omitempty"`
+	// CompliancePolicyID is the subject of a compliance violation.
+	CompliancePolicyID *int64   `json:"compliance_policy_id,omitempty"`
+	DeviceID           *int64   `json:"device_id,omitempty"`
+	Severity           Severity `json:"severity"`
 
 	Payload Notification `json:"payload"`
 

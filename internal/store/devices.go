@@ -16,6 +16,10 @@ import (
 // ErrNotFound is returned when a requested row does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrConflict is returned when a write was conditional on a row still being as the caller
+// read it, and somebody else has changed it since.
+var ErrConflict = errors.New("changed by somebody else")
+
 const deviceCols = `
 	id, tenant_id, site_id, collector_id, credential_id,
 	hostname, mgmt_ip, platform, vendor, model, os_version, serial_number,
