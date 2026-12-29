@@ -866,6 +866,11 @@ function TemplatesTab({ caps, canWrite, onChanged }: {
                       ? <button className="link-btn" onClick={() => setEditing(t)}>{t.name}</button>
                       : t.name}
                     {t.notes && <div className="field-hint">{t.notes}</div>}
+                    {t.withheld && (
+                      <div className="field-hint">
+                        Body hidden: it could not be masked under the current rules.
+                      </div>
+                    )}
                   </td>
                   <td>{t.platform || <span className="muted">any</span>}</td>
                   <td><RiskBadge risk={t.risk} /></td>

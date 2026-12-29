@@ -33,6 +33,7 @@ type ComplianceTemplate struct {
 var (
 	iosFamily   = []string{"cisco_ios", "cisco_iosxe"}
 	cliFamily   = []string{"cisco_ios", "cisco_iosxe", "cisco_nxos", "arista_eos"}
+	snmpFamily  = []string{"cisco_ios", "cisco_iosxe", "cisco_nxos", "arista_eos", "juniper_junos", "fortinet_fortios"}
 	snmpClasses = []model.SecretClass{model.SecretCommunity}
 )
 
@@ -120,7 +121,7 @@ func ComplianceTemplates() []ComplianceTemplate {
 			Key:     "default-snmp-communities",
 			Title:   "No default SNMP communities",
 			Summary: "No device still answers to a community string everybody knows.",
-			Caveat:  "Covers Cisco IOS, IOS-XE, NX-OS and Arista EOS only. On Junos and FortiOS this build does not yet mask community strings in the stored rendering, so there is nothing for the check to compare and the rule is not offered there. It finds only the strings listed.",
+			Caveat:  "Finds only the strings listed. Any other community passes, however easily guessed, and so does a device that restricts nothing about who may use one.",
 			Policy: model.CompliancePolicy{
 				Name:        "No default SNMP communities",
 				Description: "SNMP v1/v2c communities are passwords sent in clear. A device that still accepts a default one can be read, and with a default write community reconfigured, by anything that can reach it.",
@@ -135,7 +136,7 @@ func ComplianceTemplates() []ComplianceTemplate {
 							"monitor", "manager", "read", "write", "snmp", "admin",
 						},
 						Classes:     snmpClasses,
-						Platforms:   cliFamily,
+						Platforms:   snmpFamily,
 						Remediation: "Replace the community with a long random string restricted by an access list, or move to SNMPv3.",
 					},
 				},

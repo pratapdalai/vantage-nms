@@ -113,8 +113,8 @@ func (l *sweepLab) device(n int, platform, config string) int64 {
 
 func (l *sweepLab) version(dev int64, n int, config string) int64 {
 	l.t.Helper()
-	return l.id(`INSERT INTO config_versions (tenant_id, device_id, kind, version_no, content_hash, body_enc, redacted)
-		VALUES ($1, $2, 'running', $3, md5($4), 'x', $4) RETURNING id`, l.tenant, dev, n, config)
+	return l.id(`INSERT INTO config_versions (tenant_id, device_id, kind, version_no, content_hash, body_enc, redacted, redact_rev)
+		VALUES ($1, $2, 'running', $3, md5($4), 'x', $4, $5) RETURNING id`, l.tenant, dev, n, config, model.RedactRev)
 }
 
 func (l *sweepLab) policy(name string, platforms ...string) model.CompliancePolicy {
@@ -686,8 +686,8 @@ func TestAStartupConfigurationIsReadOnlyWhenItIsRead(t *testing.T) {
 	l := newSweepLab(t)
 	ctx := context.Background()
 	dev := l.device(1, "cisco_ios", "hostname x\n")
-	l.exec(`INSERT INTO config_versions (tenant_id, device_id, kind, version_no, content_hash, body_enc, redacted, captured_at)
-		VALUES ($1, $2, 'startup', 1, 'h', 'x', 'hostname x', now() - interval '90 days')`, l.tenant, dev)
+	l.exec(`INSERT INTO config_versions (tenant_id, device_id, kind, version_no, content_hash, body_enc, redacted, captured_at, redact_rev)
+		VALUES ($1, $2, 'startup', 1, 'h', 'x', 'hostname x', now() - interval '90 days', $3)`, l.tenant, dev, model.RedactRev)
 	l.exec(`UPDATE config_versions SET captured_at = now() - interval '90 days' WHERE device_id = $1`, dev)
 
 	saved := false

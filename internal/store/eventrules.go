@@ -318,7 +318,8 @@ func (s *Store) EvaluateEventRule(ctx context.Context, tenantID int64, rule mode
 			g.SampleID = *sampleID
 		}
 		if sampleText != nil {
-			g.SampleText = *sampleText
+			g.SampleText = s.maskEvent(*sampleText)
+			g.Key = maskedKey(g.Key, *sampleText, g.SampleText)
 		}
 		g.LastMatch = lastMatch
 		g.LastClear = lastClear
@@ -454,6 +455,7 @@ func (s *Store) PreviewEventRule(ctx context.Context, tenantID int64, rule model
 			FROM events e
 			WHERE e.tenant_id = ` + tenantArg + `
 			  AND e.time >= ` + sinceArg + `
+			  AND ` + s.maskedOnly() + `
 			  AND ` + matchExpr + `
 		),
 		attributed AS (
@@ -515,6 +517,7 @@ func (s *Store) eventRuleSamples(ctx context.Context, tenantID int64, rule model
 		FROM events e
 		WHERE e.tenant_id = ` + tenantArg + `
 		  AND e.time >= ` + sinceArg + `
+		  AND ` + s.maskedOnly() + `
 		  AND ` + matchExpr + `
 		ORDER BY e.time DESC
 		LIMIT ` + limitArg
@@ -531,6 +534,9 @@ func (s *Store) eventRuleSamples(ctx context.Context, tenantID int64, rule model
 		if err := rows.Scan(&sm.Time, &sm.Hostname, &sm.Key, &sm.Text); err != nil {
 			return nil, err
 		}
+		text := sm.Text
+		sm.Text = s.maskEvent(text)
+		sm.Key = maskedKey(sm.Key, text, sm.Text)
 		out = append(out, sm)
 	}
 	return out, rows.Err()
@@ -567,7 +573,7 @@ func (s *Store) OpenAlertsForRule(ctx context.Context, tenantID, ruleID int64) (
 
 	out := map[string]model.Alert{}
 	for rows.Next() {
-		a, err := scanAlert(rows)
+		a, err := s.scanAlert(rows)
 		if err != nil {
 			return nil, err
 		}

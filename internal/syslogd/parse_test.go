@@ -313,3 +313,22 @@ func itoa(n int) string {
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 }
+
+// What looks like a tag may be the start of a sentence. Cutting there would leave a value
+// with nothing to say what it is, and it could not be masked.
+func TestTheStartOfASentenceIsNotATag(t *testing.T) {
+	for _, body := range []string{
+		`New password: Lantern88x`, `{"password":"Lantern88x","user":"bob"}`,
+		`Backup to ftp://bob:Lantern88x@10.0.0.4/x failed`, `ftp://bob:Lantern88x@10.0.0.4/x failed`,
+		`snmp-server host 10.0.0.9 Lantern88x: ok`,
+	} {
+		m, _ := Parse([]byte("<13>Dec  1 09:14:22 host1 "+body), time.Now())
+		if m.AppName != "" || m.Message != body {
+			t.Errorf("%q became tag %q and message %q", body, m.AppName, m.Message)
+		}
+	}
+	m, _ := Parse([]byte("<13>Dec  1 09:14:22 host1 postfix/smtpd[123]: connect"), time.Now())
+	if m.AppName != "postfix/smtpd" || m.ProcID != "123" {
+		t.Errorf("%q %q", m.AppName, m.ProcID)
+	}
+}

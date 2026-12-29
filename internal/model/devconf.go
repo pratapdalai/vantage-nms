@@ -70,6 +70,14 @@ const (
 	SecretToken     SecretClass = "token"
 )
 
+// RedactRev is the revision of the masking rules built into this product.
+//
+// Raise it whenever a change to those rules would mask something they did not mask
+// before. Every rendering already stored is then withheld until it has been made again
+// from its sealed original, on every screen, without anybody having to ask. Forgetting to
+// raise it is the mistake with no symptom, so a test pins the rules to the number.
+const RedactRev = 1
+
 // secretClassHelp is what the UI shows beside a masked span.
 var secretClassHelp = map[SecretClass]string{
 	SecretPassword:  "A password in clear text or a reversible vendor encoding.",

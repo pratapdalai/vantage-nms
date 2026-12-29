@@ -49,6 +49,8 @@ const (
 	AuditConfigToggle     = "config.toggle"
 	AuditConfigViewRaw    = "config.view_raw"
 	AuditConfigHostKeyNew = "config.host_key_forget"
+	AuditConfigRemask     = "config.remask"
+	AuditConfigRemaskAsk  = "config.remask_request"
 
 	// Notification channels and routes. All five are recorded because every one of
 	// them changes who finds out that the estate is broken -- which is the same power
@@ -171,6 +173,11 @@ var auditActions = map[string]AuditActionInfo{
 	// what somebody interposing themselves would need done. Marked as security, and
 	// as silencing, because it clears a refusal the product was making on purpose.
 	AuditConfigHostKeyNew: {AuditConfigHostKeyNew, "Cleared a device's recorded SSH host key", AuditCatConfig, true, true},
+	// Written by the product and not by a person: it has masked stored text again under
+	// better rules, and the row says which devices' credentials had been readable until
+	// then. Security, because that list is what somebody has to act on.
+	AuditConfigRemask:    {AuditConfigRemask, "Masked stored configurations again under newer rules", AuditCatConfig, true, false},
+	AuditConfigRemaskAsk: {AuditConfigRemaskAsk, "Asked for stored configurations to be masked again", AuditCatConfig, true, false},
 
 	// Security, because saving a channel stores a credential that can post as this
 	// product, and because the endpoint is an address this server will then connect

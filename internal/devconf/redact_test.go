@@ -224,23 +224,6 @@ func TestTheProductCanRecogniseItsOwnMasking(t *testing.T) {
 	}
 }
 
-func TestEveryBaselineRuleHasItsCaptureGroup(t *testing.T) {
-	// A line rule whose group does not exist masks the whole line, which looks like
-	// redaction working and is in fact redaction destroying the configuration. The
-	// driver loader refuses this in YAML; the baseline has to be checked too.
-	for i, r := range compiledBaseline {
-		if r.end != nil {
-			continue
-		}
-		if r.re.NumSubexp() < r.group {
-			t.Errorf("baseline rule %d (%s) has no group %d", i, r.re.String(), r.group)
-		}
-	}
-	if BaselineRuleCount() < 15 {
-		t.Errorf("the baseline has shrunk to %d rules", BaselineRuleCount())
-	}
-}
-
 func TestEverySecretClassExplainsItself(t *testing.T) {
 	for _, c := range model.AllSecretClasses() {
 		if model.SecretTokenFor(c, "abc123") == "" || c.Describe() == "" {

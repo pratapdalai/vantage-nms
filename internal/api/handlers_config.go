@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -126,8 +128,15 @@ func (s *Server) handleConfigSummary(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	waiting, err := s.d.Store.MaskingBacklog(r.Context(), tenantOf(r))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"summary": sum,
+		// What is stored and not shown, because it was masked under older rules.
+		"masking": map[string]any{"revision": model.RedactRev, "waiting": waiting, "total": waiting.Total()},
 		// The floor no driver can lower, published so an operator can see that the
 		// redaction baseline exists rather than taking it on trust.
 		"redaction_baseline_rules": devconf.BaselineRuleCount(),
@@ -285,12 +294,14 @@ func (s *Server) handleConfigVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	tenant := tenantOf(r)
 
-	v, err := s.d.Store.GetConfigVersion(r.Context(), tenant, id)
+	// The text first. Reading it may mask it again, and that changes the hash and the
+	// counts that go beside it.
+	text, err := s.configText(r.Context(), tenant, id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	text, err := s.d.Store.ConfigText(r.Context(), tenant, id)
+	v, err := s.d.Store.GetConfigVersion(r.Context(), tenant, id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -377,12 +388,13 @@ func (s *Server) handleConfigDiff(w http.ResponseWriter, r *http.Request) {
 	}
 	tenant := tenantOf(r)
 
-	to, err := s.d.Store.GetConfigVersion(r.Context(), tenant, *toP)
+	// Texts before the rows they belong to; see handleConfigVersion.
+	toText, err := s.configText(r.Context(), tenant, *toP)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	toText, err := s.d.Store.ConfigText(r.Context(), tenant, to.ID)
+	to, err := s.d.Store.GetConfigVersion(r.Context(), tenant, *toP)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -394,12 +406,12 @@ func (s *Server) handleConfigDiff(w http.ResponseWriter, r *http.Request) {
 	var from model.ConfigVersion
 	var fromText string
 	if fromP != nil {
-		from, err = s.d.Store.GetConfigVersion(r.Context(), tenant, *fromP)
+		fromText, err = s.configText(r.Context(), tenant, *fromP)
 		if err != nil {
 			writeStoreError(w, err)
 			return
 		}
-		fromText, err = s.d.Store.ConfigText(r.Context(), tenant, from.ID)
+		from, err = s.d.Store.GetConfigVersion(r.Context(), tenant, *fromP)
 		if err != nil {
 			writeStoreError(w, err)
 			return
@@ -411,8 +423,11 @@ func (s *Server) handleConfigDiff(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if prev != nil {
-			from = *prev
-			if fromText, err = s.d.Store.ConfigText(r.Context(), tenant, prev.ID); err != nil {
+			if fromText, err = s.configText(r.Context(), tenant, prev.ID); err != nil {
+				writeStoreError(w, err)
+				return
+			}
+			if from, err = s.d.Store.GetConfigVersion(r.Context(), tenant, prev.ID); err != nil {
 				writeStoreError(w, err)
 				return
 			}
@@ -482,6 +497,25 @@ func (s *Server) handleConfigSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.d.Masks != nil {
+		// A configuration whose masking is behind is not searched, so they are brought up
+		// to date first. What still could not be is counted in the answer, because a
+		// search that quietly leaves a device out is read as that device being clean.
+		//
+		// For as long as somebody will wait and no longer: just after an upgrade this can
+		// be the whole estate, and the re-masker is working through it anyway.
+		within, cancel := context.WithTimeout(r.Context(), searchCatchUp)
+		err := s.d.Masks.Latest(within, tenantOf(r), 0)
+		cancel()
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			s.d.Log.Warn("some configurations could not be masked again and are not searched", "error", err)
+		}
+	}
+	unsearched, err := s.d.Store.UnsearchableConfigs(r.Context(), tenantOf(r), kind)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
 	matches, err := s.d.Store.SearchConfigs(r.Context(), tenantOf(r), pattern, kind,
 		queryInt(r, "limit", 200))
 	if err != nil {
@@ -500,7 +534,9 @@ func (s *Server) handleConfigSearch(w http.ResponseWriter, r *http.Request) {
 		"matches": matches,
 		"count":   len(matches),
 		"devices": len(devices),
-		"note":    "Searched the redacted copy, so secrets cannot be found through this.",
+		// Devices whose newest configuration is withheld and was not looked at.
+		"not_searched": unsearched,
+		"note":         "Searched the redacted copy, so secrets cannot be found through this.",
 	})
 }
 

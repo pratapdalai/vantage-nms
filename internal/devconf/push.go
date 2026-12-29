@@ -274,6 +274,12 @@ func (s *PushService) plan(ctx context.Context, j model.PushJob) {
 			s.fail(ctx, j, SafeError(err))
 			return
 		}
+		// What the job carries is the rendering a reader sees. The values are sealed, and
+		// they are what is sent.
+		if j.Variables, err = s.st.PushJobVariables(ctx, j.TenantID, j.ID, s.vlt); err != nil {
+			s.fail(ctx, j, SafeError(err))
+			return
+		}
 	}
 
 	// The target, for a restore. Read once -- it is the same bytes for every device in
@@ -392,7 +398,7 @@ func (s *PushService) planOne(ctx context.Context, j model.PushJob, t model.Push
 	if j.Kind != model.PushRestore {
 		// Every line of a snippet's plan, and of the rollback estimated from it, is text
 		// the caller chose. See CallerTextKey.
-		red = NewRedactor(CallerTextKey(key, jobKeyScope(j.ID)), d.Config.Redact)
+		red = NewCallerRedactor(key, jobKeyScope(j.ID), d.Config.Redact)
 	}
 
 	var p Plan
@@ -678,6 +684,14 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 		})
 	}
 	if t.Plan.BaseHash != "" && hash != t.Plan.BaseHash {
+		// A hash is of the masked text, so it moves when the masking rules improve and
+		// the device has not changed at all. The stored task is moved with it; this copy
+		// of the task may be older than that.
+		if now, herr := s.st.PushTaskBaseHash(ctx, t.ID); herr == nil {
+			t.Plan.BaseHash = now
+		}
+	}
+	if t.Plan.BaseHash != "" && hash != t.Plan.BaseHash {
 		return finish(store.PushTaskResult{
 			State: model.PushTaskStale, PreVersionID: &preID,
 			Reason: "the device's configuration changed after this plan was made",
@@ -714,6 +728,19 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 		intent.Payload = prepared.Raw
 	}
 
+	// Everything recorded from here on is masked with these. Made before anything is
+	// sent, because a change whose record cannot be made safe to read is not started: the
+	// alternative is to change the device and then have to choose between keeping a
+	// transcript with credentials in it and keeping none.
+	red, callerRed, scrub, err := s.maskers(ctx, j, d, intent)
+	if err != nil {
+		return finish(store.PushTaskResult{
+			State: model.PushTaskBlocked, PreVersionID: &preID,
+			Error:        "read the redaction key: " + SafeError(err),
+			Verification: Unverified("nothing was sent"),
+		})
+	}
+
 	// 3: one session, which arms the timer and sends the body.
 	sess, sec, err := s.dial(ctx, j.TenantID, t.DeviceID)
 	if err != nil {
@@ -725,7 +752,14 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 	}
 	defer sec.Zero()
 
-	ap := NewApplier(sess, d, SessionName(j.ID, t.ID), j.Options)
+	ap, err := NewApplier(sess, d, SessionName(j.ID, t.ID), j.Options, scrub)
+	if err != nil {
+		sess.Close()
+		return finish(store.PushTaskResult{
+			State: model.PushTaskFailed, PreVersionID: &preID,
+			Error: SafeError(err), Verification: Unverified("nothing was sent"),
+		})
+	}
 	for _, c := range d.Config.Setup {
 		sess.RunSetup(ctx, c)
 	}
@@ -818,15 +852,7 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 			want = prepared.Lines
 		}
 	}
-	ver := Verify(intent, want, postCur, d)
-
-	// The redactor for everything this step is about to store. Built once, because two
-	// separate things carry device text out of here.
-	var red, callerRed *Redactor
-	if key, kerr := s.st.RedactionKey(ctx, j.TenantID, s.vlt); kerr == nil {
-		red = NewRedactor(key, d.Config.Redact)
-		callerRed = NewRedactor(CallerTextKey(key, jobKeyScope(j.ID)), d.Config.Redact)
-	}
+	ver := Verify(intent, want, cur.Lines, postCur, d)
 
 	// The residual is masked before it is stored, and this is not a formality.
 	//
@@ -840,7 +866,7 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 	//
 	// A snippet's residual is masked as its plan was, for both reasons: the same command
 	// reads the same on both cards, and the text is still the caller's.
-	if red != nil && len(ver.Residual) > 0 {
+	if len(ver.Residual) > 0 {
 		masker := red
 		if j.Kind != model.PushRestore {
 			masker = callerRed
@@ -854,26 +880,25 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 	var back *store.StoredPlan
 	if backLines, berr := PlanBetween(postCur.Lines, cur.Lines, d); berr == nil && len(backLines) > 0 {
 		if sealed, serr := s.sealPlan(backLines); serr == nil {
-			if red != nil {
-				disp := model.PushPlan{Strategy: t.Plan.Strategy,
-					Lines: redactLines(backLines, red, d.Config.Push.Negate)}
-				for _, l := range backLines {
-					switch l.Op {
-					case model.PlanAdd:
-						disp.Adds++
-					case model.PlanRemove:
-						disp.Removes++
-					}
+			disp := model.PushPlan{Strategy: t.Plan.Strategy,
+				Lines: redactLines(backLines, red, d.Config.Push.Negate)}
+			for _, l := range backLines {
+				switch l.Op {
+				case model.PlanAdd:
+					disp.Adds++
+				case model.PlanRemove:
+					disp.Removes++
 				}
-				disp.Risk, disp.Refusals = ClassifyPlan(disp.Lines)
-				disp.Notes = []string{model.NoteExact}
-				sealed.Display = disp
-				back = &sealed
 			}
+			disp.Risk, disp.Refusals = ClassifyPlan(disp.Lines)
+			disp.Notes = []string{model.NoteExact}
+			sealed.Display = disp
+			back = &sealed
 		}
 	}
 
-	if !ver.Matches {
+	// A configuration that does not say either way is no reason to put a change back.
+	if ver.Checked && !ver.Matches {
 		state := model.PushTaskDrifted
 		if res.Armed {
 			state = model.PushTaskReverted
@@ -891,7 +916,7 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 
 	// 7 and 8: confirm, then save, over a connection that has just proved the device is
 	// reachable and in the intended state.
-	confirmedAt, confErr := s.confirmAndSave(ctx, j, t, d, &res)
+	confirmedAt, confErr := s.confirmAndSave(ctx, j, t, d, scrub, &res)
 	if confErr != nil {
 		// The change is good and the confirmation is not. On a platform with a timer
 		// this is the worst outcome in the subsystem: a correct change is about to be
@@ -919,9 +944,35 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 	})
 }
 
+// maskers builds what masks the record of applying a plan: the redactor for text read off
+// the device, the one for text the caller chose, and the scrubber for the transcript.
+func (s *PushService) maskers(ctx context.Context, j model.PushJob, d *drivers.Driver,
+	intent Plan) (device, caller *Redactor, scrub *scrubber, err error) {
+
+	key, err := s.st.RedactionKey(ctx, j.TenantID, s.vlt)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	device = NewRedactor(key, d.Config.Redact)
+	caller = NewCallerRedactor(key, jobKeyScope(j.ID), d.Config.Redact)
+	red := caller
+	if j.Kind == model.PushRestore {
+		red = device
+	}
+	shown, values := redactPlanLines(intent.Body, red, d.Config.Push.Negate)
+	if intent.Payload != "" {
+		// A whole-configuration load sends the configuration and not the plan, and a
+		// device may echo any of it.
+		_, more := red.RedactSecrets(strings.Split(intent.Payload, "\n"))
+		values = append(values, more...)
+	}
+	scrub, err = newScrubber(intent.Body, shown, values, d.Config.Redact)
+	return device, caller, scrub, err
+}
+
 // confirmAndSave opens the last session: confirm the revert timer, then save.
 func (s *PushService) confirmAndSave(ctx context.Context, j model.PushJob, t model.PushTask,
-	d *drivers.Driver, res *ApplyResult) (*time.Time, error) {
+	d *drivers.Driver, scrub *scrubber, res *ApplyResult) (*time.Time, error) {
 
 	needConfirm := res.Armed
 	needSave := d.NeedsSave() && j.Options.Save
@@ -944,7 +995,10 @@ func (s *PushService) confirmAndSave(ctx context.Context, j model.PushJob, t mod
 	defer sec.Zero()
 	defer sess.Close()
 
-	ap := NewApplier(sess, d, SessionName(j.ID, t.ID), j.Options)
+	ap, err := NewApplier(sess, d, SessionName(j.ID, t.ID), j.Options, scrub)
+	if err != nil {
+		return nil, err
+	}
 	for _, c := range d.Config.Setup {
 		sess.RunSetup(ctx, c)
 	}

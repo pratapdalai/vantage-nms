@@ -651,8 +651,54 @@ by anyone who can read the redacted copy. A fingerprint rather than a constant m
 because a secret blanked to a constant makes a rotation invisible: the fingerprint
 renders identically while the value is unchanged and differently once it is rotated, so
 a diff can report "a credential rotated here" without the value ever reaching the page.
-The nineteen baseline redaction rules live in Go, not in the driver YAML, so that no
-edit to a data file can stop a password being masked; a driver may only add to them.
+The baseline redaction rules live in Go, not in the driver YAML, so that no edit to a
+data file can stop a password being masked; a driver may only add to them.
+
+**A line does not say what it means by itself.** `key 4471` is a credential under a RADIUS
+server and a number under a key chain; `set name "x"` is an SNMP community in one FortiOS
+block and a label in forty others. So the redactor reads a line with the blocks around it,
+and anything that masks a line on its own (a plan, a rollback, what verification found
+missing) carries those blocks with the line. They are sealed with the plan, because the
+name of a block can be a credential too. The first version kept a list of line shapes
+instead, and against lines it had not been written from it missed nearly half.
+
+**Better rules are worth nothing to text already stored.** Each rendering records the
+revision of the rules that made it. The store refuses to serve one that is behind, and a
+background pass makes them again from the sealed originals, newest first; whatever
+somebody opens meanwhile is done on the spot. Where the original cannot be opened the
+rendering stays withheld. An operator's own patterns have no revision, so each collector
+also states a fingerprint of the patterns it has loaded, and one that has not loaded those
+the operator asked for cannot mark anything as done. What was once masked in a job's
+variables is never unmasked, whatever later rules say. A version also records which
+platform it was captured as: a device can turn out to be something else later, and its
+history masked with the patterns of what it is now would show what the others had hidden.
+
+**Whose credentials had been readable is written down with the row that is masked.** Once
+a row has been made again nothing remembers what it used to say, so a list kept in memory
+until the end would be lost with the process. The audit entry is made from that table, in
+the transaction that empties it.
+
+**A message has no original.** A device that logs its commands logs the credentials in
+them, and that text reaches the event stream, the sample in an alert, the title of a
+notification and the preview of a rule. It is masked once, where events are written and
+read, rather than in each of those. Since nothing can be put back, the message rules only
+look at the parts of a message that quote a command or name a setting: a rule that matches
+on an interface name must go on matching. Events, alerts and notifications are masked
+again whenever they are read, since an older collector may still be writing them, but a
+search runs in the database on what is stored. So each event records whether it was
+masked as it was written, and one that was not is not searched until it has been.
+
+**The text to be masked may be hostile.** Syslog is a packet from anybody. A line that made
+the masker fail would take the collector down with it, and one that kept it busy would
+hold up every other message. So each line has a budget in proportion to its length, a
+failure is caught, and in either case the line is hidden whole. Before that, one
+twelve-kilobyte line could cost a minute, and `password ""` followed by a word ended the
+process.
+
+**Text somebody typed is never masked under the tenant's key.** Equal tokens mean equal
+secrets, which is how a credential used on forty devices is found. Whoever could have
+their own guess masked under that key could compare the two. Templates, snippets, and
+everything made from them, are masked under a key that is thrown away.
 
 **A diff is worthless if it is noisy.** Cisco rewrites `! Last configuration change at`,
 the byte count and `ntp clock-period` continuously, so a product that compares raw text
@@ -958,17 +1004,29 @@ Four smaller decisions follow from the same reasoning:
 - **Refusals are absolute.** `reload`, `erase`, `format`, `boot system`, `configure
   replace` and file deletion are refused at plan time whatever the operator typed,
   because none of them can be diffed, verified by read-back, or undone by a timer.
+- **A snippet's lines are looked up in the whole of their block**, not its outermost one,
+  by each platform's own rules (`push.syntax` in the driver: indentation, FortiOS
+  `config`/`edit`/`next`/`end`, or Junos statements). Planning and verification use the same
+  lookup, and what a later line of the snippet takes back is not looked for. `exit`, `next`
+  and comments are sent and never counted. Where a configuration cannot say -- FortiOS leaves
+  defaults out, a password is stored hashed -- the line is reported as one that could not be
+  checked, because calling it missing would have the revert timer undo a correct change.
+  "Missing" is said only with evidence, which includes what the block held before the push:
+  a line that is absent while another form of the same command came or went in its block
+  is unchecked, not missing, since the device may have written it in its own words.
 - **A plan is rendered redacted and executed raw**, sealed exactly like a configuration
   version. Executing the redacted form would push `[secret:password:a1b2c3]` into a device
   as somebody's password; rendering the raw form would publish the password. The
   redaction has to follow a negation too — every rule is anchored at the start of a line,
   so `no snmp-server community …` matches none of them, and a snippet's rollback is built
-  by negating what it added.
+  by negating what it added. A mask is refused as input: a body that holds one is not
+  sent.
 - **Presence is qualified by block.** Whether a line is "already there" cannot be asked of
   a flat set: `shutdown` under `interface Vlan1` is on nearly every switch in existence,
   and reading that as "this interface is already shut" makes the product decline a real
   change and report that the device matched. Every short configuration command has this
-  shape.
+  shape. A command outside any block is the other half of it: it is in no block, and
+  filing it under its own name made a global command that had landed look missing.
 
 Authorisation reuses the roles that exist rather than adding a third. Planning is a
 writer's act, applying an administrator's, cancelling a writer's again — stopping is the
@@ -1050,10 +1108,17 @@ What it does not establish, all of which the interface also says where it matter
   device that takes more than five seconds is an `error`, a policy is abandoned after three
   of those or five minutes. Tenants are swept in turn, so a costly policy in one delays the
   next.
-- **The push planner still answers a narrower question.** A plan omits what the device
-  already has, so an operator who may plan a change can confirm a guess at a credential on
-  an indented line. That takes a named device, an SSH session and a recorded job per
-  attempt, and it is not closed.
+
+What a device answers during a push is masked as well. `show` output puts a credential in a
+sentence or a column rather than in a command, so those lines are read by their labels,
+and every credential of a kind gets the same mask there: a reply is evidence of what
+happened, not something to compare.
+
+The push planner used to answer the same question by another way: a plan leaves out what
+the device already has, so planning a guess said whether it was right. A line recognised by
+a credential, or inside a block that is, now always counts as something to do, and is
+always in the estimated rollback. The cost is that a snippet which sets a credential is
+never reported as "already correct".
 
 Tests that depend on what two transactions do to each other need a real database. Set
 `VANTAGE_TEST_DATABASE_URL` to one that may be written to and `go test ./internal/devconf`

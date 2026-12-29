@@ -81,6 +81,11 @@ type Applier struct {
 
 	opts model.PushOptions
 
+	// scrub masks the configuration's own credentials in anything this session records or
+	// reports. Always set: a session with no plan behind it still masks what it can
+	// recognise.
+	scrub *scrubber
+
 	tr      strings.Builder
 	sent    int
 	armed   bool
@@ -88,9 +93,18 @@ type Applier struct {
 	trimmed bool
 }
 
-// NewApplier prepares to send a plan.
-func NewApplier(sess *Session, d *drivers.Driver, sessionName string, opts model.PushOptions) *Applier {
-	return &Applier{sess: sess, d: d, session: sessionName, opts: opts}
+// NewApplier prepares to send a plan. scrub masks what is recorded of it; nil means
+// nothing is known about the plan, and only what can be recognised is masked.
+func NewApplier(sess *Session, d *drivers.Driver, sessionName string, opts model.PushOptions,
+	scrub *scrubber) (*Applier, error) {
+
+	if scrub == nil {
+		var err error
+		if scrub, err = newScrubber(nil, nil, nil, d.Config.Redact); err != nil {
+			return nil, err
+		}
+	}
+	return &Applier{sess: sess, d: d, session: sessionName, opts: opts, scrub: scrub}, nil
 }
 
 // Confirming reports whether this applier will arm a revert timer.
@@ -274,13 +288,20 @@ func (a *Applier) send(ctx context.Context, cmd string) error {
 	reply, err := a.sess.Run(ctx, cmd)
 	a.record(cmd, reply)
 	if err != nil {
-		return fmt.Errorf("%s: %s", cmd, a.sess.Err(err))
+		return fmt.Errorf("%s: %s", a.showCommand(cmd), a.sess.Err(err))
 	}
 	if a.d.IsCommandError(reply) {
-		return fmt.Errorf("%w: %s -> %s", ErrCommandRefused, cmd, firstLine(reply))
+		return a.refused(cmd, reply)
 	}
 	a.sent++
 	return nil
+}
+
+// refused is the error for a command the device would not take. It is stored on the task
+// and shown to whoever opens it, so it quotes the command as the plan does.
+func (a *Applier) refused(cmd, reply string) error {
+	return fmt.Errorf("%w: %s -> %s", ErrCommandRefused, a.showCommand(cmd),
+		firstLine(a.showReply(reply)))
 }
 
 // sendLoose sends a command that does not return to a prompt, and reads until the
@@ -292,10 +313,10 @@ func (a *Applier) sendLoose(ctx context.Context, cmd string) error {
 	reply, err := a.sess.readUntilQuiet(ctx, 30*time.Second)
 	a.record(cmd, reply)
 	if err != nil && reply == "" {
-		return fmt.Errorf("%s: %s", cmd, a.sess.Err(err))
+		return fmt.Errorf("%s: %s", a.showCommand(cmd), a.sess.Err(err))
 	}
 	if a.d.IsCommandError(reply) {
-		return fmt.Errorf("%w: %s -> %s", ErrCommandRefused, cmd, firstLine(reply))
+		return a.refused(cmd, reply)
 	}
 	a.sent++
 	return nil
@@ -319,25 +340,34 @@ func (a *Applier) record(cmd, reply string) {
 		return
 	}
 	a.tr.WriteString("> ")
-	a.tr.WriteString(a.mask(cmd))
+	a.tr.WriteString(a.showCommand(cmd))
 	a.tr.WriteString("\n")
-	for _, ln := range strings.Split(strings.TrimRight(reply, "\n"), "\n") {
+	for _, ln := range strings.Split(strings.TrimRight(a.showReply(reply), "\n"), "\n") {
 		if strings.TrimSpace(ln) == "" {
 			continue
 		}
 		a.tr.WriteString("  ")
-		a.tr.WriteString(a.mask(ln))
+		a.tr.WriteString(ln)
 		a.tr.WriteString("\n")
 	}
 }
+
+// showCommand and showReply are a command and an answer as they may be stored.
+//
+// Two different sets of credentials have to come out: the one this session logged in
+// with, and the ones in the configuration being sent. For a long time only the first did,
+// under a comment that said both. Every credential a change carried was printed in the
+// transcript of having sent it, and in the error if the device refused it.
+func (a *Applier) showCommand(cmd string) string { return a.mask(a.scrub.command(cmd)) }
+
+func (a *Applier) showReply(reply string) string { return a.mask(a.scrub.text(reply)) }
 
 // mask removes the session's own credentials from a line bound for the transcript.
 //
 // This is the credential the collector authenticated with, which the device may echo
 // back -- an enable password typed at a prompt is echoed by several platforms. It is
-// NOT the same job as the redactor, which masks the secrets inside the configuration;
-// both run, on different material, and leaving either out puts a password in a column
-// somebody can read.
+// NOT the same job as the scrubber, which masks the secrets inside the configuration;
+// leaving either out puts a password in a column somebody can read.
 func (a *Applier) mask(s string) string {
 	if a.sess == nil {
 		return s
@@ -388,12 +418,18 @@ func SessionName(jobID, taskID int64) string {
 //     whether each of them can now be found. Weaker, and honestly weaker: a snippet
 //     whose lines are all present may still have had side effects nobody asked for, and
 //     the product does not claim otherwise.
-func Verify(intent Plan, target []string, after Prepared, d *drivers.Driver) model.PushVerification {
+//
+// before is what the device held before the change, nil if that is not known. A device
+// seldom shows a command exactly as it was typed, and what has changed since tells a line
+// that was written down in another way from one that was ignored.
+func Verify(intent Plan, target, before []string, after Prepared, d *drivers.Driver) model.PushVerification {
 	v := model.PushVerification{Checked: true}
 
 	if len(target) > 0 {
 		// The restore case.
 		edits, _ := Diff(after.Lines, target)
+		aroundAfter := surroundings(after.Lines, d.Config.Redact)
+		aroundTarget := surroundings(target, d.Config.Redact)
 		for _, e := range edits {
 			switch e.Op {
 			case model.DiffAdd:
@@ -402,14 +438,14 @@ func Verify(intent Plan, target []string, after Prepared, d *drivers.Driver) mod
 				v.ResidualAdds++
 				if len(v.Residual) < model.MaxResidualLines {
 					v.Residual = append(v.Residual, model.PushPlanLine{
-						Op: model.PlanAdd, Text: e.Text,
+						Op: model.PlanAdd, Text: e.Text, Around: aroundTarget[e.NewNo-1],
 					})
 				}
 			case model.DiffRemove:
 				v.ResidualRemoves++
 				if len(v.Residual) < model.MaxResidualLines {
 					v.Residual = append(v.Residual, model.PushPlanLine{
-						Op: model.PlanRemove, Text: e.Text,
+						Op: model.PlanRemove, Text: e.Text, Around: aroundAfter[e.OldNo-1],
 					})
 				}
 			}
@@ -419,34 +455,35 @@ func Verify(intent Plan, target []string, after Prepared, d *drivers.Driver) mod
 	}
 
 	// The snippet case: every line that was meant to be added should be findable IN THE
-	// BLOCK IT WAS MEANT FOR. The section is part of the lookup for the same reason it
-	// is part of planning: " shutdown" found under "interface Vlan1" is not evidence
-	// that GigabitEthernet1/0/2 was shut, and treating it as evidence is how a change
-	// that did not happen gets reported as verified.
-	present := lineSet(after.Lines)
-	for _, l := range intent.Body {
-		if l.Op != model.PlanAdd {
-			continue
-		}
-		if !present[sectionKey(l.Section, l.Text)] {
-			v.ResidualAdds++
-			if len(v.Residual) < model.MaxResidualLines {
-				v.Residual = append(v.Residual, model.PushPlanLine{Op: model.PlanAdd, Text: l.Text})
-			}
+	// BLOCK IT WAS MEANT FOR, and what was meant to go should be gone from it. What the
+	// snippet itself took back later is not looked for: "no ip access-list X" followed by
+	// the list again is how a list is replaced, and the list being there is the point.
+	lines, checked := intent.Body, 0
+	differs := func(op model.PushPlanOp, text string, around *model.LineSurroundings) {
+		if len(v.Residual) < model.MaxResidualLines {
+			v.Residual = append(v.Residual, model.PushPlanLine{Op: op, Text: text, Around: around})
 		}
 	}
-	for _, l := range intent.Body {
-		if l.Op != model.PlanRemove {
+	for i, p := range place(lines, held{lines: after.Lines, before: before}, d, NewRedactor(nil, d.Config.Redact)) {
+		switch {
+		case p.overtaken || p.standing == standsAside:
 			continue
-		}
-		// A removal is verified by the negated line's subject being gone.
-		subject := strings.TrimRight(denegate(l.Text, d.Config.Push.Negate), " \t")
-		if present[sectionKey(l.Section, subject)] {
+		case p.standing == standsUnclear:
+			v.Unclear++
+			continue
+		case p.removal && p.standing == standsThere:
 			v.ResidualRemoves++
-			if len(v.Residual) < model.MaxResidualLines {
-				v.Residual = append(v.Residual, model.PushPlanLine{Op: model.PlanRemove, Text: subject})
-			}
+			differs(model.PlanRemove, p.subject, lines[i].Around)
+		case !p.removal && p.standing == standsMissing:
+			v.ResidualAdds++
+			differs(model.PlanAdd, lines[i].Text, lines[i].Around)
 		}
+		checked++
+	}
+	if checked == 0 && v.Unclear > 0 {
+		// Every command was accepted, and the configuration does not show whether they
+		// did anything. That is not a difference, and not agreement either.
+		return model.PushVerification{Unclear: v.Unclear, Reason: model.NoteUncheckable}
 	}
 	v.Matches = v.ResidualAdds == 0 && v.ResidualRemoves == 0
 	return v

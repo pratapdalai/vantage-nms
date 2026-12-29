@@ -49,6 +49,9 @@ func (s *Store) RedactionKey(ctx context.Context, tenantID int64, vlt *vault.Vau
 		return nil, err
 	}
 
+	if err := s.opensSomething(ctx, tenantID, vlt); err != nil {
+		return nil, err
+	}
 	raw := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, raw); err != nil {
 		return nil, err
@@ -76,6 +79,34 @@ func (s *Store) RedactionKey(ctx context.Context, tenantID int64, vlt *vault.Vau
 		return nil, fmt.Errorf("open redaction key: %w", err)
 	}
 	return []byte(sec.Token), nil
+}
+
+// opensSomething returns an error if there are things sealed for a tenant and this node
+// can open none of them. Such a node was started with the wrong key-encryption key, and a
+// masking key it made would be one that no other node could open.
+func (s *Store) opensSomething(ctx context.Context, tenantID int64, vlt *vault.Vault) error {
+	rows, err := s.pool.Query(ctx, `
+		(SELECT secret_enc FROM credentials      WHERE tenant_id = $1 ORDER BY id DESC LIMIT 1) UNION ALL
+		(SELECT body_enc   FROM config_versions  WHERE tenant_id = $1 ORDER BY id DESC LIMIT 1) UNION ALL
+		(SELECT body_enc   FROM config_templates WHERE tenant_id = $1 ORDER BY id DESC LIMIT 1) UNION ALL
+		(SELECT body_enc   FROM config_push_jobs WHERE tenant_id = $1 AND body_enc IS NOT NULL ORDER BY id DESC LIMIT 1)`, tenantID)
+	if err != nil {
+		return err
+	}
+	blobs, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		return err
+	}
+	var failed error
+	for _, b := range blobs {
+		if _, failed = vlt.Open(b); failed == nil {
+			return nil
+		}
+	}
+	if failed != nil {
+		return fmt.Errorf("%w: %v", ErrNoConfigBody, failed)
+	}
+	return nil
 }
 
 // --- Host keys ---------------------------------------------------------------
@@ -332,6 +363,8 @@ type NewConfigVersion struct {
 	TenantID int64
 	DeviceID int64
 	Kind     model.ConfigKind
+	// Platform is the driver whose patterns masked it.
+	Platform string
 
 	ContentHash string
 	BodyEnc     []byte
@@ -370,16 +403,18 @@ func (s *Store) InsertConfigVersion(ctx context.Context, v NewConfigVersion) (in
 		    body_enc, key_id, redacted,
 		    lines, bytes, secret_count, volatile_count, captured_at,
 		    changed_by, changed_from, change_event_id,
-		    lines_added, lines_removed)
+		    lines_added, lines_removed, redact_rev, platform)
 		SELECT $1, $2, $3,
 		       COALESCE((SELECT max(version_no) FROM config_versions
 		                  WHERE device_id = $2 AND kind = $3), 0) + 1,
-		       $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+		       $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+		       config_masking_rev($1, $18, $19, $20), $21
 		RETURNING id, version_no`,
 		v.TenantID, v.DeviceID, v.Kind, v.ContentHash, v.BodyEnc, v.KeyID, v.Redacted,
 		v.Lines, v.Bytes, v.Secrets, v.Volatile, v.CapturedAt,
 		v.ChangedBy, v.ChangedFrom, v.ChangeEventID,
-		v.LinesAdded, v.LinesRemoved).Scan(&id, &versionNo)
+		v.LinesAdded, v.LinesRemoved,
+		model.RedactRev, s.masking.rules, s.masking.since, v.Platform).Scan(&id, &versionNo)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -437,11 +472,11 @@ func (s *Store) GetConfigVersion(ctx context.Context, tenantID, id int64) (model
 }
 
 // ConfigText returns the redacted rendering: the form every screen reads.
+//
+// Or ErrNotMasked, where that rendering was made under masking rules this build knows to
+// be incomplete. A caller that can do something about it asks devconf.Remasker.
 func (s *Store) ConfigText(ctx context.Context, tenantID, id int64) (string, error) {
-	var text string
-	err := s.pool.QueryRow(ctx,
-		`SELECT redacted FROM config_versions WHERE tenant_id = $1 AND id = $2`,
-		tenantID, id).Scan(&text)
+	text, _, err := s.ConfigTextAndHash(ctx, tenantID, id)
 	return text, err
 }
 
@@ -795,6 +830,7 @@ func (s *Store) SearchConfigs(ctx context.Context, tenantID int64, pattern strin
 		WITH newest AS (
 		    SELECT DISTINCT ON (v.device_id) v.id, v.device_id, v.version_no,
 		           v.kind, v.captured_at, v.redacted
+		           , v.redact_rev
 		      FROM config_versions v
 		     WHERE v.tenant_id = $1 AND v.kind = $3
 		     ORDER BY v.device_id, v.version_no DESC
@@ -804,13 +840,13 @@ func (s *Store) SearchConfigs(ctx context.Context, tenantID int64, pattern strin
 		      FROM newest n
 		      CROSS JOIN LATERAL regexp_split_to_table(n.redacted, E'\n')
 		           WITH ORDINALITY AS l(line, ord)
-		     WHERE l.line ~ $2
+		     WHERE n.redact_rev >= $5 AND l.line ~ $2
 		)
 		SELECT h.device_id, d.hostname, d.platform, h.id, h.version_no, h.kind,
 		       h.captured_at, h.line_no, h.line
 		  FROM hits h JOIN devices d ON d.id = h.device_id
 		 ORDER BY d.hostname, h.line_no
-		 LIMIT $4`, tenantID, pattern, kind, limit)
+		 LIMIT $4`, tenantID, pattern, kind, limit, model.RedactRev)
 	if err != nil {
 		return nil, configSearchError(err, pattern)
 	}
@@ -826,6 +862,23 @@ func (s *Store) SearchConfigs(ctx context.Context, tenantID int64, pattern strin
 		out = append(out, m)
 	}
 	return out, configSearchError(rows.Err(), pattern)
+}
+
+// UnsearchableConfigs counts the devices SearchConfigs leaves out because the readable
+// copy of their newest configuration is behind the masking rules.
+func (s *Store) UnsearchableConfigs(ctx context.Context, tenantID int64, kind model.ConfigKind) (int, error) {
+	if kind == "" {
+		kind = model.ConfigRunning
+	}
+	var n int
+	err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM config_versions v
+		 WHERE v.tenant_id = $1 AND v.kind = $2 AND v.redact_rev < $3
+		   AND NOT EXISTS (SELECT 1 FROM config_versions n
+		                    WHERE n.device_id = v.device_id AND n.kind = v.kind
+		                      AND n.version_no > v.version_no)`,
+		tenantID, kind, model.RedactRev).Scan(&n)
+	return n, err
 }
 
 // configSearchError turns a PostgreSQL regex failure into something an operator can

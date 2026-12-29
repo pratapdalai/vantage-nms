@@ -561,7 +561,7 @@ say "7. A default credential is found, and not disclosed"
 
 comm_rule() { # comm_rule <wordlist json>
   echo "{\"name\":\"No well-known community\",\"kind\":\"weak_secret\",\"wordlist\":$1,
-    \"classes\":[\"community\"],\"platforms\":[\"cisco_ios\",\"cisco_iosxe\",\"cisco_nxos\",\"arista_eos\"]}"
+    \"classes\":[\"community\"],\"platforms\":[\"cisco_ios\",\"cisco_iosxe\",\"cisco_nxos\",\"arista_eos\",\"juniper_junos\"]}"
 }
 req POST /compliance/policies "{\"name\":\"${MARK}-snmp\",\"severity\":\"critical\",
   \"rules\":[$(comm_rule '["public","private","cisco"]')]}" "$OP_COOKIES"
@@ -571,7 +571,7 @@ evaluate "$SNMP"
 judged "the distribution switch still answers to one" "$SNMP" "$DIST" fail
 judged "and so does the core" "$SNMP" "$CORE" fail
 judged "and the Arista" "$SNMP" "$EOS" fail
-judged "Junos is outside the check, because this build does not mask its communities" "$SNMP" "$WAN" not_applicable
+judged "and the Juniper, whose communities were not masked and so not compared" "$SNMP" "$WAN" fail
 
 req GET "/compliance/policies/${SNMP}/results/${DIST}"
 want "the finding says a listed credential is in use" 'a listed credential'

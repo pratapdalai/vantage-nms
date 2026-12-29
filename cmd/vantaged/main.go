@@ -157,6 +157,16 @@ func run() error {
 	}
 	log.Info("device drivers loaded", "count", reg.Len())
 
+	// Before anything that stores or reads text a device sent.
+	if err := st.SetMaskingRules(ctx, devconf.MaskingRules(reg)); err != nil {
+		return fmt.Errorf("record the masking patterns in use: %w", err)
+	}
+	messages, err := devconf.NewMessageMasker(reg)
+	if err != nil {
+		return fmt.Errorf("prepare to mask event text: %w", err)
+	}
+	st.SetEventMask(messages.Mask)
+
 	// --- Bootstrap admin -----------------------------------------------------
 	if err := bootstrapAdmin(ctx, st, tenantID, cfg, log); err != nil {
 		return err
@@ -187,8 +197,16 @@ func run() error {
 	go runMaintenanceWorker(ctx, st, cfg, log.With("subsystem", "maintenance"))
 
 	// --- Configuration backup -----------------------------------------------
+	//
+	// What is already stored is brought up to date with the masking rules first, on every
+	// node and whether or not backups run: it is history that people can still open. Until
+	// a row has been done it is withheld, so this decides how soon it can be read again
+	// and never whether it is safe to.
+	masks := devconf.NewRemasker(st, vlt, reg, log.With("subsystem", "masking"))
+	masks.SetReload(func() (*drivers.Registry, error) { return drivers.Load(*driverDir) })
 	backupSvc := devconf.New(st, vlt, reg, tenantID, cfg.Backup,
 		log.With("subsystem", "backup"))
+	backupSvc.SetRemasker(masks)
 	if cfg.Backup.Enabled {
 		go backupSvc.Run(ctx)
 	} else {
@@ -279,7 +297,10 @@ func run() error {
 	complianceSvc := devconf.NewComplianceService(st, vlt, reg, cfg.Compliance,
 		log.With("subsystem", "compliance"))
 	complianceSvc.SetAnnouncer(notifyEnq)
+	complianceSvc.SetRemasker(masks)
 	backupSvc.OnStored(complianceSvc.ConfigChanged)
+	masks.OnChange(complianceSvc.ConfigChanged)
+	go masks.Run(ctx)
 	if cfg.Compliance.Enabled {
 		go complianceSvc.Run(ctx)
 	} else {
@@ -306,6 +327,7 @@ func run() error {
 		Reports:                reportSvc,
 		Push:                   pushSvc,
 		Compliance:             complianceSvc,
+		Masks:                  masks,
 		Log:                    log.With("subsystem", "api"),
 		WebFS:                  web.Handler(cfg.WebRoot),
 		MaxDiscoveryTargets:    cfg.Discovery.MaxTargets,

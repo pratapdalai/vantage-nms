@@ -195,7 +195,7 @@ const alertCols = `
 	a.starts_at, a.last_seen_at, a.fired_at, a.resolved_at,
 	a.acked_by, a.acked_at, a.actioned, a.enrichment`
 
-func scanAlert(row pgx.Row) (model.Alert, error) {
+func (s *Store) scanAlert(row pgx.Row) (model.Alert, error) {
 	var a model.Alert
 	var enr []byte
 	err := row.Scan(&a.ID, &a.TenantID, &a.RuleID, &a.DeviceID, &a.IfID, &a.Fingerprint,
@@ -209,6 +209,7 @@ func scanAlert(row pgx.Row) (model.Alert, error) {
 	if len(enr) > 0 {
 		_ = json.Unmarshal(enr, &a.Enrichment)
 	}
+	s.maskAlert(&a)
 	return a, nil
 }
 
@@ -218,7 +219,7 @@ func (s *Store) GetOpenAlertByFingerprint(ctx context.Context, tenantID int64, f
 		`SELECT `+alertCols+` FROM alerts a
 		 WHERE a.tenant_id=$1 AND a.fingerprint=$2 AND a.resolved_at IS NULL`,
 		tenantID, fp)
-	a, err := scanAlert(row)
+	a, err := s.scanAlert(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -242,7 +243,7 @@ func (s *Store) InsertAlert(ctx context.Context, a model.Alert) (model.Alert, er
 		string(a.Severity), string(a.State), a.Metric, a.Value, a.Threshold, a.Summary,
 		string(a.SuppressReason), a.SuppressedBy, a.RootCauseDeviceID,
 		a.StartsAt, a.LastSeenAt, a.FiredAt, enr)
-	return scanAlert(row)
+	return s.scanAlert(row)
 }
 
 // RefreshAlert records a repeat breach: it bumps the counter and the last-seen time
@@ -430,6 +431,7 @@ func (s *Store) ListAlerts(ctx context.Context, tenantID int64, f AlertFilter) (
 		if len(enr) > 0 {
 			_ = json.Unmarshal(enr, &v.Enrichment)
 		}
+		s.maskAlert(&v.Alert)
 		out = append(out, v)
 	}
 	return out, total, rows.Err()

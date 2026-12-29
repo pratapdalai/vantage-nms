@@ -76,6 +76,8 @@ config:
 
   push:
     enabled: true
+    # A change is typed as "set" and "delete" with whole paths, and read back in braces.
+    syntax: statements
     # "configure exclusive" takes the configuration lock. On a platform that has one,
     # taking it is not optional: two engineers committing at once on Junos produces a
     # configuration that is the union of two intentions, and the lock is the only thing

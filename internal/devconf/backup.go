@@ -95,6 +95,10 @@ type Service struct {
 	// backup service reports that the estate changed, and what follows from that is not
 	// its business.
 	onStored func()
+
+	// masks brings the last stored configuration up to date before a new one is compared
+	// with it.
+	masks *Remasker
 }
 
 // OnStored registers a function to call whenever a changed configuration is stored. It
@@ -128,8 +132,14 @@ func New(st *store.Store, vlt *vault.Vault, reg *drivers.Registry, tenantID int6
 		st: st, vlt: vlt, reg: reg, cfg: cfg, tnt: tenantID,
 		log: log, who: fmt.Sprintf("%s/%d", host, os.Getpid()),
 		last: time.Now(),
+
+		masks: NewRemasker(st, vlt, reg, log),
 	}
 }
+
+// SetRemasker shares one, so that what this service brings up to date is reported with
+// everything else that is.
+func (s *Service) SetRemasker(m *Remasker) { s.masks = m }
 
 // Run is the scheduler loop.
 func (s *Service) Run(ctx context.Context) {
@@ -437,6 +447,13 @@ func (s *Service) fetch(ctx context.Context, sess *Session, d *drivers.Driver,
 func (s *Service) storeIfChanged(ctx context.Context, t store.ConfigTarget,
 	d *drivers.Driver, kind model.ConfigKind, p Prepared) (int64, bool, error) {
 
+	// The hash is of the masked text. One made under older masking rules differs from this
+	// capture's whether or not anything on the device has changed, and an upgrade would be
+	// recorded as every device in the estate being reconfigured on the same night.
+	if err := s.masks.Latest(ctx, t.TenantID, t.DeviceID); err != nil {
+		s.log.Warn("the last stored configuration could not be masked again, so this capture is kept as a new version",
+			"device", t.Hostname, "reason", SafeError(err))
+	}
 	prevHash, prevNo, prevID, err := s.st.LatestConfigHash(ctx, t.DeviceID, kind)
 	if err != nil {
 		return 0, false, err
@@ -454,6 +471,7 @@ func (s *Service) storeIfChanged(ctx context.Context, t store.ConfigTarget,
 		TenantID:    t.TenantID,
 		DeviceID:    t.DeviceID,
 		Kind:        kind,
+		Platform:    t.Platform,
 		ContentHash: p.Hash,
 		BodyEnc:     sealed,
 		KeyID:       keyID,

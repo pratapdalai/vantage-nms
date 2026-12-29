@@ -91,7 +91,7 @@ func TestAPushIsAppliedAndVerifies(t *testing.T) {
 	opts.Confirm = false // the confirmed-commit path has its own test below
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-1", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-1", opts)
 	plan := snippet("interface GigabitEthernet1/0/3", " description pushed by a test")
 	if err := ap.Apply(ctx, plan); err != nil {
 		t.Fatalf("apply: %v", err)
@@ -110,7 +110,7 @@ func TestAPushIsAppliedAndVerifies(t *testing.T) {
 	}
 
 	after := readBack(t, host, port, dev, d)
-	ver := Verify(plan, nil, after, d)
+	ver := Verify(plan, nil, nil, after, d)
 	if !ver.Checked || !ver.Matches {
 		t.Errorf("verification says %q; the device should hold the change", ver.Verdict())
 	}
@@ -137,7 +137,7 @@ func TestADeviceThatAcceptsACommandAndIgnoresItIsCaught(t *testing.T) {
 	opts.Confirm = false
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-2", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-2", opts)
 	plan := snippet("interface GigabitEthernet1/0/3", " description pushed by a test")
 	err := ap.Apply(ctx, plan)
 	done()
@@ -149,7 +149,7 @@ func TestADeviceThatAcceptsACommandAndIgnoresItIsCaught(t *testing.T) {
 	}
 
 	after := readBack(t, host, port, dev, d)
-	ver := Verify(plan, nil, after, d)
+	ver := Verify(plan, nil, nil, after, d)
 	if ver.Matches {
 		t.Fatal("verification passed on a device that did not apply the change: " +
 			"this is the failure the whole read-back design exists to catch")
@@ -176,7 +176,7 @@ func TestARefusedCommandStopsTheBatch(t *testing.T) {
 	opts.Confirm = false
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-3", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-3", opts)
 	plan := snippet(
 		"interface GigabitEthernet1/0/3",
 		" description first",
@@ -223,7 +223,7 @@ func TestARefusalOnAStagingPlatformLeavesNothingBehind(t *testing.T) {
 	opts.Confirm = false
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-4", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-4", opts)
 	err := ap.Apply(ctx, snippet("set interfaces ge-0/0/9 description test"))
 	res := ap.Result()
 	done()
@@ -252,7 +252,7 @@ func TestAConfirmedChangeIsKept(t *testing.T) {
 	opts.ConfirmMinutes = 5
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-5", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-5", opts)
 	if !ap.Confirming() {
 		t.Fatal("IOS-XE supports a revert timer and the applier is not arming one")
 	}
@@ -299,7 +299,7 @@ func TestAnUnconfirmedChangeIsRevertedByTheDevice(t *testing.T) {
 	opts.ConfirmMinutes = 5
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-6", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-6", opts)
 	if err := ap.Apply(ctx, snippet("snmp-server location never-confirmed")); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestVerificationUsesAFreshConnection(t *testing.T) {
 	opts.Confirm = false
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-7", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-7", opts)
 	if err := ap.Apply(ctx, snippet("snmp-server location locked-me-out")); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -384,7 +384,7 @@ func TestAWholeConfigurationLoadReplacesEverything(t *testing.T) {
 	opts.Confirm = false
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-8", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-8", opts)
 	plan := Plan{
 		Payload: target,
 		Display: model.PushPlan{Strategy: drivers.RestoreReplace},
@@ -422,7 +422,7 @@ func TestANegationRemovesTheLineFromTheDevice(t *testing.T) {
 	opts.Confirm = false
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-9", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-9", opts)
 	plan := snippet("no snmp-server community public")
 	if err := ap.Apply(ctx, plan); err != nil {
 		t.Fatalf("apply: %v", err)
@@ -433,7 +433,7 @@ func TestANegationRemovesTheLineFromTheDevice(t *testing.T) {
 	if strings.Contains(after.Text, "snmp-server community public") {
 		t.Errorf("the community is still there after being negated:\n%s", after.Text)
 	}
-	ver := Verify(plan, nil, after, d)
+	ver := Verify(plan, nil, nil, after, d)
 	if !ver.Matches {
 		t.Errorf("verification of a removal says %q", ver.Verdict())
 	}
@@ -451,7 +451,7 @@ func TestTheTranscriptDoesNotCarryTheCredential(t *testing.T) {
 	opts.Confirm = false
 
 	sess, ctx, done := dialSim(t, host, port, dev, d)
-	ap := NewApplier(sess, d, "vantage-1-10", opts)
+	ap := newTestApplier(t, sess, d, "vantage-1-10", opts)
 	// A command carrying the enable password, which the device will echo back.
 	if err := ap.Apply(ctx, snippet("snmp-server location "+dev.EnablePassword)); err != nil {
 		t.Fatalf("apply: %v", err)
@@ -486,4 +486,13 @@ func TestUnverifiedIsNotTheSameAsClean(t *testing.T) {
 	if !strings.Contains(never.Verdict(), "turned off") {
 		t.Errorf("an unverified result does not say why: %q", never.Verdict())
 	}
+}
+
+func newTestApplier(t *testing.T, sess *Session, d *drivers.Driver, name string, opts model.PushOptions) *Applier {
+	t.Helper()
+	ap, err := NewApplier(sess, d, name, opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ap
 }

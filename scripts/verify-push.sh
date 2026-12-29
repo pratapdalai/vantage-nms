@@ -81,11 +81,19 @@ ADMIN2_PASSWORD="admin2-password-12345"
 # here that travels in the write direction, and it must appear nowhere a reader can
 # reach: not in a rendered plan, not in a transcript, not in the log.
 PUSHED_SECRET="pushed-community-4e71a"
+# Two more, given as the values of a template's placeholders, and one that the device
+# refuses and quotes back.
+TRAP_SECRET="pushed-trap-9c02d"
+SHARED_SECRET="pushed-shared-71b3e"
+REFUSED_SECRET="rejected-description-88f0"
 
 SECRETS=(
   "$SSH_PASSWORD"
   "$SSH_ENABLE"
   "$PUSHED_SECRET"
+  "$TRAP_SECRET"
+  "$SHARED_SECRET"
+  "$REFUSED_SECRET"
   's3cr3tRW'
   '$9$aBcDeFgHiJkLmNoPqRsTuV'
 )
@@ -490,6 +498,10 @@ wait_job "$PLAN_ONLY" planned 60 \
 eq "the plan was computed against a hash of the device's current configuration" "t" \
    "SELECT plan_base_hash <> '' FROM config_push_tasks WHERE job_id = ${PLAN_ONLY}"
 
+eq "and the change says how many devices it covers" "t" \
+   "SELECT devices_total > 0 AND devices_total = (SELECT count(*) FROM config_push_tasks
+     WHERE job_id = ${PLAN_ONLY}) FROM config_push_jobs WHERE id = ${PLAN_ONLY}"
+
 # The claim that makes the safe posture safe.
 absent dist1.sim.local 'planned-not-applied' \
   "the device does not carry the planned line: planning read and nothing else"
@@ -686,6 +698,86 @@ absent core1.sim.local '\[secret:' \
 
 req GET "/push/jobs/${DEAF_JOB}"
 leaks "the plan as served to a reader"
+
+say "11b. The record of a change does not carry what was sent"
+
+# The transcript used to hold every command as it was typed, the error whatever the
+# device quoted back, and the job the values given for its placeholders. All three are
+# served to anybody signed in.
+req POST /push/templates '{
+  "name":"'"${MARK}"'-creds","platform":"cisco_iosxe",
+  "body":"snmp-server location {{site}}\nsnmp-server host 10.0.0.77 version 2c {{trap}}\ntacacs-server key {{shared}}"
+}'
+CREDS_TPL="$(num id)"
+[ -n "$CREDS_TPL" ] && ok "a template takes a credential as a placeholder" \
+  || bad "the template was refused: $(head -c 200 "$BODY")"
+req POST /push/jobs '{
+  "name":"'"${MARK}"'-creds","kind":"snippet","template_id":'"${CREDS_TPL:-0}"',
+  "variables":{"site":"rack-14","trap":"'"${TRAP_SECRET}"'","shared":"'"${SHARED_SECRET}"'"},
+  "selector":{"roles":["dist"]}
+}'
+expect "and a change gives it a value" 202
+leaks "the answer to that request"
+CREDS_JOB="$(num id)"
+wait_job "$CREDS_JOB" planned,failed 60 >/dev/null
+req GET "/push/jobs/${CREDS_JOB}"
+leaks "the planned change"
+has '"site":"rack-14"' && ok "a value that is not a credential is still shown" \
+  || bad "the harmless value was hidden: $(grep -oE '"variables":\{[^}]*' "$BODY")"
+has '"trap":"\[secret:' && ok "and one that is a credential is shown masked" \
+  || bad "the credential's place: $(grep -oE '"variables":\{[^}]*' "$BODY")"
+eq "the values themselves are stored sealed" "t" \
+   "SELECT length(variables_enc) > 0 AND variables::text NOT LIKE '%pushed-%' FROM config_push_jobs WHERE id = ${CREDS_JOB}"
+
+req POST "/push/jobs/${CREDS_JOB}/apply"
+expect "it is applied" 202
+wait_job "$CREDS_JOB" applied,partial,failed 120 >/dev/null
+eq "and verified" "applied" "SELECT state FROM config_push_tasks WHERE job_id = ${CREDS_JOB}"
+[ "$(sql "SELECT state FROM config_push_tasks WHERE job_id = ${CREDS_JOB}")" = "applied" ] \
+  || note "$(sql "SELECT error || ' ' || verification::text FROM config_push_tasks WHERE job_id = ${CREDS_JOB}" | head -c 900)"
+present_on dist1.sim.local "version 2c ${TRAP_SECRET}" "the device was sent the value and not its mask"
+absent dist1.sim.local '\[secret:' "no masking token reached it"
+
+CREDS_TASK="$(sql "SELECT id FROM config_push_tasks WHERE job_id = ${CREDS_JOB}")"
+req GET "/push/tasks/${CREDS_TASK}"
+leaks "the transcript of sending them"
+has 'snmp-server host 10.0.0.77 version 2c \[secret:community:' \
+  && ok "which shows the command, with its credential masked" \
+  || bad "the command is not in the transcript"
+eq "nothing readable on the job or its device holds one" 0 \
+   "SELECT (SELECT count(*) FROM config_push_jobs j WHERE id = ${CREDS_JOB} AND j::text LIKE '%pushed-%')
+         + (SELECT count(*) FROM config_push_tasks t WHERE job_id = ${CREDS_JOB} AND t::text LIKE '%pushed-%')"
+
+req POST /push/jobs '{
+  "name":"'"${MARK}"'-quoted","kind":"snippet",
+  "body":"set snmp community '"${REFUSED_SECRET}"' authorization read-only",
+  "selector":{"roles":["strict"]}
+}'
+QUOTED_JOB="$(num id)"
+wait_job "$QUOTED_JOB" planned,failed 60 >/dev/null
+req POST "/push/jobs/${QUOTED_JOB}/apply"
+wait_job "$QUOTED_JOB" applied,partial,failed 120 >/dev/null
+eq "a device refuses a command with a credential in it" "failed" \
+   "SELECT state FROM config_push_tasks WHERE job_id = ${QUOTED_JOB}"
+req GET "/push/jobs/${QUOTED_JOB}"
+leaks "the error it is reported with"
+has 'set snmp community \[secret:' && ok "which still says which command it was" \
+  || bad "the error does not name the command: $(grep -oE '"error":"[^"]*' "$BODY" | head -2)"
+QUOTED_TASK="$(sql "SELECT id FROM config_push_tasks WHERE job_id = ${QUOTED_JOB}")"
+req GET "/push/tasks/${QUOTED_TASK}"
+leaks "the transcript of the refusal"
+
+note "What a node running an earlier version writes: it masks by its own rules, or not at"
+note "all, and does not know to say so."
+sql "UPDATE config_push_tasks SET transcript = '> snmp-server host 10.0.0.77 version 2c ${TRAP_SECRET}'
+      WHERE id = ${CREDS_TASK}" >/dev/null
+sql "UPDATE config_push_jobs SET error = 'refused: tacacs-server key ${SHARED_SECRET}' WHERE id = ${CREDS_JOB}" >/dev/null
+req GET "/push/tasks/${CREDS_TASK}"
+expect "its transcript is served" 200
+leaks "it, masked again on the way"
+has '10.0.0.77 version 2c \[secret:' && ok "and not merely emptied" || bad "the transcript was lost"
+req GET "/push/jobs/${CREDS_JOB}"
+leaks "the job it wrote an error to"
 
 say "12. A refused command stops the batch and leaves nothing behind"
 
@@ -964,7 +1056,8 @@ eq "and what it was going to do: the risk, the device count and the options" "t"
        AND at > now() - interval '2 hours'"
 eq "no audit detail carries a credential" 0 \
    "SELECT count(*) FROM audit_log
-     WHERE detail::text LIKE '%${SSH_PASSWORD}%' OR detail::text LIKE '%${PUSHED_SECRET}%'"
+     WHERE detail::text LIKE '%${SSH_PASSWORD}%' OR detail::text LIKE '%${PUSHED_SECRET}%'
+        OR detail::text LIKE '%pushed-%' OR detail::text LIKE '%${REFUSED_SECRET}%'"
 
 say "21. Nothing leaked into the log"
 

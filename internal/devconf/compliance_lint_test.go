@@ -1,6 +1,8 @@
 package devconf
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -173,7 +175,7 @@ func TestLintAgreesWithTheRedactor(t *testing.T) {
 			pattern := "^" + regexp.QuoteMeta(line) + "$"
 			canMatch := regexp.MustCompile(pattern).MatchString(stored)
 
-			warned := lintMasked(pattern, nil, nil) != ""
+			warned := lintMasked(pattern, "", nil, nil) != ""
 			if warned == canMatch {
 				t.Fatalf("stored as %q: the exact pattern can match = %v, but the lint warned = %v",
 					stored, canMatch, warned)
@@ -184,38 +186,50 @@ func TestLintAgreesWithTheRedactor(t *testing.T) {
 
 func TestLintConsultsADriversOwnRedaction(t *testing.T) {
 	// A driver may mask positions the baseline does not, and a rule scoped to that
-	// platform has to be told. FortiOS masks `set psksecret ENC <value>`; nothing in the
-	// baseline does, which is what makes this a test of the driver path and not of the
-	// baseline again.
-	reg, err := drivers.Load("")
+	// platform has to be told. The platform here is an operator's own, in a driver file
+	// of theirs, because the point of a driver pattern is to cover what nothing built in
+	// knows about.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "acme.yaml"), []byte(`key: acme_os
+vendor: Acme
+display_name: Acme OS
+config:
+  running: "show config"
+  redact:
+    - pattern: '^widget unlock (\S+)'
+      class: password
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := drivers.Load(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const pattern = `set psksecret ENC abcdef12`
+	const pattern = `^widget unlock abcdef12`
 
-	if w := lintMasked(pattern, nil, nil); w != "" {
+	if w := lintMasked(pattern, "", nil, nil); w != "" {
 		t.Fatalf("the premise is wrong: the baseline alone already masks this (%s)", w)
 	}
 
 	scoped := model.ComplianceRule{
 		Name: "No shared key", Kind: model.RuleForbidden, Pattern: pattern,
-		Platforms: []string{"fortinet_fortios"},
+		Platforms: []string{"acme_os"},
 	}
 	ws := LintRule(scoped, reg)
 	if !hasWarning(ws, `"abcdef12"`) {
 		t.Fatalf("no warning naming the masked word; got %q", ws)
 	}
-	if !hasWarning(ws, "fortinet_fortios") {
+	if !hasWarning(ws, "acme_os") {
 		t.Errorf("the warning does not say which platform masks it: %q", ws)
 	}
 
-	// Unscoped, the rule still reaches FortiOS devices, so it still cannot match there.
+	// Unscoped, the rule still reaches that platform, so it still cannot match there.
 	unscoped := model.ComplianceRule{Name: "n", Kind: model.RuleForbidden, Pattern: pattern}
 	if ws := LintRule(unscoped, reg); !hasWarning(ws, `"abcdef12"`) {
 		t.Errorf("an unscoped rule was not warned about a platform it applies to: %q", ws)
 	}
 
-	// Scoped away from FortiOS, that platform's masking is none of its business.
+	// Scoped away from it, that platform's masking is none of its business.
 	elsewhere := model.ComplianceRule{
 		Name: "n", Kind: model.RuleForbidden, Pattern: pattern, Platforms: []string{"cisco_iosxe"},
 	}
@@ -234,8 +248,8 @@ func TestLintProbesKeepLiteralsAndBlankOutWildcards(t *testing.T) {
 		{`^(?:ip http server|ip http secure-server)`, []string{"ip http server", "ip http secure-server"}},
 		{`^ntp server 10\.0\.0\.1`, []string{"ntp server 10.0.0.1"}},
 		{`^username (?P<who>\S+) secret`, []string{"username " + lintBlob + " secret"}},
-		{`^line vty [0-9]+ [0-9]+`, []string{"line vty " + lintBlob + " " + lintBlob}},
-		{`^exec-timeout \d{1,2} \d+`, []string{"exec-timeout " + lintBlob + " " + lintBlob}},
+		{`^line vty [0-9]+ [0-9]+`, []string{"line vty 1 1"}},
+		{`^exec-timeout \d{1,2} \d+`, []string{"exec-timeout 1 1"}},
 		{`transport[ \t]+input`, []string{"transport input"}},
 	} {
 		t.Run(tc.pattern, func(t *testing.T) {

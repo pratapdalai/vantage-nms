@@ -191,8 +191,8 @@ for code in auth.login.failed maintenance.create credential.delete topology.set_
     || bad "catalog is missing ${code}"
 done
 n_actions="$(grep -o '"code":"[^"]*"' "$BODY" | wc -l | tr -d ' ')"
-[ "$n_actions" = "56" ] && ok "catalog lists all 56 actions" \
-  || bad "catalog lists ${n_actions} actions, expected 56"
+[ "$n_actions" = "58" ] && ok "catalog lists all 58 actions" \
+  || bad "catalog lists ${n_actions} actions, expected 58"
 grep -q '"suppression"' "$BODY" \
   && ok "catalog groups actions into areas" || bad "catalog has no categories"
 

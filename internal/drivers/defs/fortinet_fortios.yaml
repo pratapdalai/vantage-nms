@@ -75,6 +75,7 @@ config:
 
   push:
     enabled: true
+    syntax: blocks
     # FortiOS has no global configuration mode: every block opens with "config <path>"
     # and closes with "end", so a snippet brackets itself and there is nothing for the
     # product to wrap it in. An empty enter is a fact about the platform, not a gap.

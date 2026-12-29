@@ -345,6 +345,12 @@ func splitTag(b []byte) (tag, procID, msg string) {
 		return "", "", string(b)
 	}
 	t := b[:colon]
+	if bytes.ContainsAny(t, " \t\"'{}=<>") || bytes.HasPrefix(b[colon+1:], []byte("//")) {
+		// The start of a sentence, of JSON, or of an address. Cutting there would part a
+		// setting from its value -- "New password" from what it is -- and whoever reads the
+		// value alone has no way to know.
+		return "", "", string(b)
+	}
 	rest := bytes.TrimLeft(b[colon+1:], " ")
 
 	if open := bytes.IndexByte(t, '['); open >= 0 && bytes.HasSuffix(t, []byte("]")) {

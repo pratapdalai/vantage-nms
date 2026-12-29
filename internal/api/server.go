@@ -73,8 +73,11 @@ type Deps struct {
 	// work, for the reason an on-demand backup does. Nil is a node that declines to
 	// evaluate compliance at all; the pages still read whatever verdicts are stored.
 	Compliance *devconf.ComplianceService
-	Signer     *auth.Signer
-	Log        *slog.Logger
+	// Masks brings stored renderings up to date with the masking rules. Nil is a node that
+	// does not, on which anything behind stays withheld.
+	Masks  *devconf.Remasker
+	Signer *auth.Signer
+	Log    *slog.Logger
 
 	// WebFS serves the UI. When nil, only the API is served.
 	WebFS http.Handler
@@ -374,6 +377,7 @@ func (s *Server) routes() chi.Router {
 				// other configuration routes, and why it writes its audit row before
 				// it answers.
 				ad.Get("/config/versions/{id}/raw", s.handleConfigRaw)
+				ad.Post("/config/remask", s.handleRemaskConfigs)
 				// Clearing a recorded host key is what somebody interposing themselves
 				// between the collector and a device would need done.
 				ad.Delete("/devices/{id}/config/host-key", s.handleForgetHostKey)
@@ -632,6 +636,12 @@ const (
 func writeStoreError(w http.ResponseWriter, err error) {
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if errors.Is(err, store.ErrNotMasked) {
+		writeError(w, http.StatusServiceUnavailable,
+			"this text was stored under older masking rules and could not be masked again, so it is not shown; "+
+				"the server log says why")
 		return
 	}
 

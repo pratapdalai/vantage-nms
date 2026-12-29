@@ -27,6 +27,15 @@ type Store struct {
 	// timescale records whether the TimescaleDB extension is active. Nothing may
 	// depend on it being true; it only unlocks compression and continuous aggregates.
 	timescale bool
+
+	// masking identifies the masking patterns this process loaded, and when. See
+	// SetMaskingRules.
+	masking struct {
+		rules string
+		since time.Time
+	}
+	// eventMask masks event text. See SetEventMask.
+	eventMask func(string) string
 }
 
 // Open connects to PostgreSQL and verifies reachability.

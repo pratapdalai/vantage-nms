@@ -242,7 +242,8 @@ What is stored, and what you are shown, are deliberately not the same thing:
   than a constant mask so that a *rotation is still visible*: an unchanged secret renders
   identically between two versions and a rotated one does not, without the value ever
   reaching the page. Configuration search runs over this copy too, so searching for a
-  community string finds the mask and never the value.
+  community string finds the mask and never the value. What the masking covers, and what
+  to do when it misses something, is [below](#what-is-masked-and-when-it-misses-something).
 - **The real bytes are an administrator-only download**, from the version viewer on the
   device page. The audit row is written *before* the body is read, and the read is
   refused if that write fails.
@@ -272,6 +273,66 @@ afterwards instead of at its next interval, and the author named in that message
 what the change list attributes the version to. Where no message arrives the change is
 recorded with **nobody named** rather than with the product's own name, because a trail
 that invents an author is worse than one that admits a gap.
+
+### What is masked, and when it misses something
+
+Credentials are recognised by the command they are in, by the block they are in and by
+what they look like: a private key, a password hash, `password` followed by a value. That
+covers the platforms listed under Settings, and it errs on the side of masking. Much of
+what other platforms write is recognised too, but not all of it: Huawei, MikroTik,
+Extreme, Dell and F5 each have forms that are missed. It is
+pattern matching over text whose grammar belongs to somebody else, so **look through a few
+of your own configurations before you give people accounts**. The search box takes a
+regular expression; `(?i)(password|secret|community|key)\s+[^\[\s]` is a reasonable first
+question.
+
+If something of yours is not covered, add a pattern to that platform's driver file:
+
+```yaml
+config:
+  redact:
+    - pattern: '^widget unlock (\S+)'   # the first group is what is masked
+      class: password
+```
+
+Put the same file on every collector, restart them all, and then press **Mask everything
+again** at the foot of the Configuration page. Everything stored is withheld until it has
+been masked again from its sealed original, newest first. A collector that is still
+running with the old patterns refuses the button rather than undo your change.
+
+A new release that recognises more does this by itself when it starts. Two things follow:
+
+- **Upgrade every collector together.** One left on an older release goes on storing text
+  masked by the older rules. The newer ones will not show it until they have masked it
+  again, but while both run they also disagree about what a configuration's text is, and
+  an unchanged device can gain a version.
+- **Masking again does not take back what was read.** If the older rules missed a
+  credential, anybody who could sign in could see it, and it may be in a database backup,
+  a notification that was sent or a report that was exported. The audit log entry
+  `config.remask` names the devices whose stored text had shown one. Change those
+  credentials.
+
+Devices also log their own configuration commands, credentials included. **Syslog
+messages, traps and the alerts made from them are masked as they arrive**, with the same
+rules and with your own patterns, whichever platform those were written for. There is no
+sealed original of a message, so what is masked in one is gone; if you need them word
+for word, send them to a log server as well. Messages stored by an earlier release are
+masked in place the first time this one starts. Until that has reached a message, it is
+listed with its credentials masked and left out of searches and rule previews, because
+finding it would confirm a guess at what is hidden.
+
+Three things look odd until you know why:
+
+- **FortiOS passwords all have the same mask.** A FortiGate encrypts them afresh each time
+  it prints its configuration, so the text differs between two captures of a device nobody
+  has touched. One mask for all of them keeps that from being reported as a change. The
+  price is that changing such a password is not reported either.
+- **A whole line masked, or `[message withheld: ...]`.** Reading a line costs time, and a
+  message can come from anybody who can reach the listener. One built to take minutes to
+  read is hidden whole instead. No configuration line we know of comes near the limit.
+- **A word that is not a credential masked in a message.** It happens when a device puts a
+  sentence where a command would be. In a configuration the original is still there and a
+  corrected release brings the word back; in a message it is gone.
 
 ## 8. Telling somebody
 
@@ -524,6 +585,11 @@ the lines still missing listed. That is not a rare case — an unlicensed featur
 module, or a platform quietly declining all look exactly like success on the wire — and
 step 5 is the only thing in the product that catches it.
 
+Some lines cannot be checked by reading a configuration back: a FortiOS setting that now
+has its default value, a password the device stores hashed, `default interface …`. The
+result says how many of the lines sent those were. If nothing in the change could be
+checked, it says "Not verified" with that reason, and the change is kept.
+
 ### The banner you must not ignore
 
 If a collector stops between arming a timer and confirming it, devices are left minutes
@@ -540,8 +606,12 @@ The unredacted body is an administrator-only, audited read — and the editor as
 explicitly before editing, because saving the redacted copy would store the masking
 tokens as the body.
 
+The values given for a template's placeholders are treated the same way: stored sealed,
+and shown only where the template puts them somewhere a credential does not go.
+
 The same split runs through the push itself: a plan is **rendered redacted and executed
-raw**. Executing the redacted form would push the literal string `[secret:password:a1b2c3]`
+raw**, and so are its rollback, the transcript of sending it and the error if a device
+refuses it. Executing the redacted form would push the literal string `[secret:password:a1b2c3]`
 into a device as somebody's password.
 
 ### Settings worth knowing
@@ -597,7 +667,8 @@ which is not a pass.
 A rule reads the **redacted** text, so `snmp-server community public` can never match.
 That is what the credential kind is for. Any writer may use the built-in list. Checking
 for a word of your own takes an administrator, because the answer discloses whether a
-device uses it.
+device uses it. A credential typed into a pattern instead is hidden from viewers and from
+the audit log, but it is better not put there: the pattern cannot match either.
 
 ### Reading the result
 

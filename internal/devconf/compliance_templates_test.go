@@ -118,6 +118,18 @@ var templateCases = map[string][]templateCase{
 			want:     []string{"No well-known community string"},
 			good:     "snmp-server community Zq7vTnR4mKp2 ro\n",
 		},
+		{
+			platform: "juniper_junos",
+			bad:      "snmp {\n    location public;\n    community public {\n        authorization read-only;\n    }\n}\n",
+			want:     []string{"No well-known community string"},
+			good:     "snmp {\n    location public;\n    community Zq7vTnR4mKp2 {\n        authorization read-only;\n    }\n}\n",
+		},
+		{
+			platform: "fortinet_fortios",
+			bad:      "config system snmp community\n    edit 1\n        set name \"public\"\n    next\nend\n",
+			want:     []string{"No well-known community string"},
+			good:     "config system interface\n    edit \"public\"\n    next\nend\nconfig system snmp community\n    edit 1\n        set name \"Zq7vTnR4mKp2\"\n    next\nend\n",
+		},
 	},
 	"logging-and-time": {
 		{
@@ -338,11 +350,16 @@ func TestTemplatesAreValidAndLintClean(t *testing.T) {
 	}
 }
 
-// The reason the SNMP template leaves two platforms out, kept as a test so that the
-// exclusion is revisited the day it stops being true.
-func TestSNMPTemplateOmitsPlatformsWhoseCommunitiesAreNotMasked(t *testing.T) {
+// The rule compares masked communities. On a platform whose communities were not masked it
+// would compare nothing and pass, so the platforms it claims and the ones whose
+// communities are masked have to be the same ones.
+func TestSNMPTemplateClaimsThePlatformsWhoseCommunitiesAreMasked(t *testing.T) {
 	reg := realDrivers(t)
 	cases := map[string]string{
+		"cisco_ios":        "snmp-server community public RO",
+		"cisco_iosxe":      "snmp-server community public RO",
+		"cisco_nxos":       "snmp-server community public group network-operator",
+		"arista_eos":       "snmp-server community public ro",
 		"juniper_junos":    "snmp {\n    community public {\n        authorization read-only;\n    }\n}",
 		"fortinet_fortios": "config system snmp community\n    edit 1\n        set name \"public\"\n    next\nend",
 	}

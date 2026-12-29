@@ -580,3 +580,57 @@ func TestANegatedSecretIsStillMasked(t *testing.T) {
 		t.Errorf("an ordinary negation was altered: %q", got[2])
 	}
 }
+
+// A command outside any block has to be looked for outside any block, both when the plan
+// is made and when the device is read back. For a long time it was looked for in a block
+// named after itself, and was never found: a change that landed was reported as missing
+// and reverted, and a removal that did not happen was reported as verified.
+func TestTopLevelCommandsAreFoundOnTheDevice(t *testing.T) {
+	d := planDriver(t, "cisco_iosxe")
+	const site, host = "snmp-server location rack-14", "ntp server 10.0.0.9"
+	prepare := func(extra ...string) Prepared {
+		t.Helper()
+		p, err := Prepare(strings.Join(append([]string{"version 17.9", "hostname sw1", "ip routing", "interface Vlan1", " no ip address", " shutdown", "line vty 0 4", " transport input ssh"}, extra...), "\n")+"\nend", d, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	plan := func(body string, cur Prepared) (Plan, error) {
+		return PlanSnippet(body, d, DeviceContext{Platform: d.Key}, cur, nil, model.PushOptions{})
+	}
+
+	add, err := plan(site+"\n"+host, prepare())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := Verify(add, nil, nil, prepare(site, host), d); !v.Matches {
+		t.Errorf("both lines landed: %+v", v)
+	}
+	if v := Verify(add, nil, nil, prepare(site), d); v.Matches || v.ResidualAdds != 1 {
+		t.Errorf("one of two landed: %+v", v)
+	}
+	if _, err := plan(site+"\n"+host, prepare(site, host)); err != ErrNothingToDo {
+		t.Errorf("the device already has both: %v", err)
+	}
+
+	remove, err := plan("no "+site, prepare(site))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := Verify(remove, nil, nil, prepare(site), d); v.Matches || v.ResidualRemoves != 1 {
+		t.Errorf("the line is still there: %+v", v)
+	}
+	if v := Verify(remove, nil, nil, prepare(), d); !v.Matches {
+		t.Errorf("the line is gone: %+v", v)
+	}
+
+	// And a command that is only in some block is not in none.
+	outside, err := plan("shutdown", prepare())
+	if err != nil {
+		t.Errorf("a line inside an interface was taken for one outside it: %v", err)
+	}
+	if v := Verify(outside, nil, nil, prepare(), d); v.Matches {
+		t.Errorf("and again when it was read back: %+v", v)
+	}
+}

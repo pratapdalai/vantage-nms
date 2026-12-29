@@ -503,8 +503,19 @@ func privProto(s string) gosnmp.SnmpV3PrivProtocol {
 // indispensable when an integration does not work.
 type slogAdapter struct{ log *slog.Logger }
 
+// Two of its lines are not passed on as they are. It reports the community of every
+// packet it parses, before this receiver has decided whether to accept it, and the value
+// of every binding, which on a relayed trap can be a community too. Turning on debug
+// logging to find out why traps are not arriving must not write the estate's communities
+// into a file.
 func (a slogAdapter) Print(v ...any) { a.log.Debug(fmt.Sprint(v...)) }
 
 func (a slogAdapter) Printf(format string, v ...any) {
+	for _, quoted := range []string{"community", "value is", "Last 4 Bytes"} {
+		if strings.Contains(format, quoted) {
+			a.log.Debug(strings.TrimSpace(format) + " (not logged)")
+			return
+		}
+	}
 	a.log.Debug(fmt.Sprintf(format, v...))
 }

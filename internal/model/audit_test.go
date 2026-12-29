@@ -12,6 +12,7 @@ func TestAuditCatalogIsComplete(t *testing.T) {
 		AuditUserDelete, AuditUserPwReset, AuditUserPwChange,
 		AuditEventSourceDecide, AuditAlertClose,
 		AuditConfigBackup, AuditConfigToggle, AuditConfigViewRaw, AuditConfigHostKeyNew,
+		AuditConfigRemask, AuditConfigRemaskAsk,
 		AuditNotifyChannelSave, AuditNotifyChannelDelete,
 		AuditNotifyRouteSave, AuditNotifyRouteDelete, AuditNotifyTest,
 		AuditReportSave, AuditReportDelete, AuditReportRun, AuditReportRunDelete,

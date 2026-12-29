@@ -66,36 +66,44 @@ func (s *Store) SavePushTemplate(ctx context.Context, t NewPushTemplate) (int64,
             UPDATE config_templates
                SET name = $3, notes = $4, platform = $5, body_enc = $6, body_key_id = $7,
                    body = $8, lines = $9, secret_count = $10, risk = $11,
-                   variables = $12, updated_at = now()
+                   variables = $12, redact_rev = config_masking_rev($1, $13, $14, $15),
+                   redact_seq = redact_seq + 1, updated_at = now()
              WHERE tenant_id = $1 AND id = $2
              RETURNING id`,
 			t.TenantID, t.ID, t.Name, t.Notes, t.Platform, t.BodyEnc, t.KeyID,
-			t.Redacted, t.Lines, t.Secrets, string(t.Risk), vars).Scan(&id)
+			t.Redacted, t.Lines, t.Secrets, string(t.Risk), vars,
+			model.RedactRev, s.masking.rules, s.masking.since).Scan(&id)
 		return id, err
 	}
 	var id int64
 	err = s.pool.QueryRow(ctx, `
         INSERT INTO config_templates
             (tenant_id, name, notes, platform, body_enc, body_key_id, body,
-             lines, secret_count, risk, variables, created_by)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             lines, secret_count, risk, variables, created_by, redact_rev)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
+                config_masking_rev($1, $13, $14, $15))
         RETURNING id`,
 		t.TenantID, t.Name, t.Notes, t.Platform, t.BodyEnc, t.KeyID, t.Redacted,
-		t.Lines, t.Secrets, string(t.Risk), vars, t.CreatedBy).Scan(&id)
+		t.Lines, t.Secrets, string(t.Risk), vars, t.CreatedBy,
+		model.RedactRev, s.masking.rules, s.masking.since).Scan(&id)
 	return id, err
 }
 
 const pushTemplateCols = `id, tenant_id, name, notes, platform, body, lines,
-    secret_count, risk, variables, created_by, created_at, updated_at`
+    secret_count, risk, variables, created_by, created_at, updated_at, redact_rev`
 
 func scanPushTemplate(row pgx.Row) (model.PushTemplate, error) {
 	var t model.PushTemplate
 	var risk string
 	var vars []byte
+	var rev int
 	err := row.Scan(&t.ID, &t.TenantID, &t.Name, &t.Notes, &t.Platform, &t.Body,
-		&t.Lines, &t.Secrets, &risk, &vars, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt)
+		&t.Lines, &t.Secrets, &risk, &vars, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &rev)
 	if err != nil {
 		return t, err
+	}
+	if rev < model.RedactRev {
+		t.Body, t.Withheld = "", true
 	}
 	t.Risk = model.PushRisk(risk)
 	if len(vars) > 0 {
@@ -177,8 +185,12 @@ type NewPushJob struct {
 	BodyRedacted    string
 	Selector        model.Selector
 	Options         model.PushOptions
-	Variables       map[string]string
-	RequestedBy     string
+	// Variables is the rendering a reader is shown, with a value that lands where a
+	// credential goes masked; VariablesEnc is the values themselves.
+	Variables      map[string]string
+	VariablesEnc   []byte
+	VariablesKeyID string
+	RequestedBy    string
 
 	// ClaimedBy is set when the caller is going to plan the job itself, which the API
 	// does so that an operator sees the plan appear rather than waiting for a tick. It
@@ -208,21 +220,25 @@ func (s *Store) CreatePushJob(ctx context.Context, j NewPushJob) (int64, error) 
         INSERT INTO config_push_jobs
             (tenant_id, name, kind, state, template_id, source_version_id,
              template_name, source_label, body_enc, body_key_id, body,
-             selector, options, variables, requested_by, claimed_by, claimed_at)
+             selector, options, variables_shown, requested_by, claimed_by, claimed_at,
+             variables_enc, variables_key_id, redact_rev)
         VALUES ($1,$2,$3,'planning',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
-                NULLIF($15, ''), CASE WHEN $15 <> '' THEN now() END)
+                NULLIF($15, ''), CASE WHEN $15 <> '' THEN now() END, $16, $17,
+                config_masking_rev($1, $18, $19, $20))
         RETURNING id`,
 		j.TenantID, j.Name, string(j.Kind), j.TemplateID, j.SourceVersionID,
 		j.TemplateName, j.SourceLabel, j.BodyEnc, j.BodyKeyID, j.BodyRedacted,
-		sel, opts, vars, j.RequestedBy, j.ClaimedBy).Scan(&id)
+		sel, opts, vars, j.RequestedBy, j.ClaimedBy,
+		nilIfEmpty(j.VariablesEnc), j.VariablesKeyID,
+		model.RedactRev, s.masking.rules, s.masking.since).Scan(&id)
 	return id, err
 }
 
 const pushJobCols = `id, tenant_id, name, kind, state, template_id, source_version_id,
-    template_name, source_label, selector, options, variables, requested_by,
+    template_name, source_label, selector, options, variables_shown, requested_by,
     requested_at, planned_at, approved_by, approved_at, started_at, finished_at,
     risk, devices_total, devices_changed, devices_no_change, devices_failed,
-    devices_blocked, devices_skipped, error`
+    devices_blocked, devices_skipped, error, redact_rev`
 
 // pushJobColsJ is the same list qualified for the UPDATE ... RETURNING in
 // ClaimPushJobs. Written out rather than derived from the one above by replacing "id,"
@@ -231,21 +247,22 @@ const pushJobCols = `id, tenant_id, name, kind, state, template_id, source_versi
 // scanPushJob, which reads both.
 const pushJobColsJ = `j.id, j.tenant_id, j.name, j.kind, j.state, j.template_id,
     j.source_version_id, j.template_name, j.source_label, j.selector, j.options,
-    j.variables, j.requested_by, j.requested_at, j.planned_at, j.approved_by,
+    j.variables_shown, j.requested_by, j.requested_at, j.planned_at, j.approved_by,
     j.approved_at, j.started_at, j.finished_at, j.risk, j.devices_total,
     j.devices_changed, j.devices_no_change, j.devices_failed, j.devices_blocked,
-    j.devices_skipped, j.error`
+    j.devices_skipped, j.error, j.redact_rev`
 
 func scanPushJob(row pgx.Row) (model.PushJob, error) {
 	var j model.PushJob
 	var kind, state, risk string
 	var sel, opts, vars []byte
+	var rev int
 	err := row.Scan(&j.ID, &j.TenantID, &j.Name, &kind, &state, &j.TemplateID,
 		&j.SourceVersionID, &j.TemplateName, &j.SourceLabel, &sel, &opts, &vars,
 		&j.RequestedBy, &j.RequestedAt, &j.PlannedAt, &j.ApprovedBy, &j.ApprovedAt,
 		&j.StartedAt, &j.FinishedAt, &risk, &j.DevicesTotal, &j.DevicesChanged,
 		&j.DevicesNoChange, &j.DevicesFailed, &j.DevicesBlocked, &j.DevicesSkipped,
-		&j.Error)
+		&j.Error, &rev)
 	if err != nil {
 		return j, err
 	}
@@ -260,6 +277,11 @@ func scanPushJob(row pgx.Row) (model.PushJob, error) {
 	}
 	if len(vars) > 0 {
 		_ = json.Unmarshal(vars, &j.Variables)
+	}
+	if rev < model.RedactRev {
+		// Everything about the job except the words in it: a collector still has to be
+		// able to run it, and a reader to see that it exists.
+		j.Variables, j.Error, j.Withheld = nil, "", true
 	}
 	return j, nil
 }
@@ -340,7 +362,9 @@ func (s *Store) PushJobBody(ctx context.Context, tenantID, jobID int64, vlt *vau
 	return s.PushTemplateBody(ctx, tenantID, *tmpl, vlt)
 }
 
-// SetPushJobState moves a job, optionally recording an error.
+// SetPushJobState moves a job, optionally recording an error. The devices in scope are
+// counted here because planning is what finds them, and the page asks somebody to confirm
+// "send this to N devices" before anything has finished.
 func (s *Store) SetPushJobState(ctx context.Context, tenantID, id int64,
 	state model.PushJobState, errText string) error {
 
@@ -348,6 +372,9 @@ func (s *Store) SetPushJobState(ctx context.Context, tenantID, id int64,
         UPDATE config_push_jobs
            SET state = $3,
                error = CASE WHEN $4 <> '' THEN $4 ELSE error END,
+               devices_total = (SELECT count(*) FROM config_push_tasks WHERE job_id = $2),
+               redact_seq = redact_seq + 1,
+               redact_rev = CASE WHEN $4 <> '' THEN config_masking_rev(tenant_id, LEAST(redact_rev, $5), $6, $7) ELSE redact_rev END,
                planned_at  = CASE WHEN $3 = 'planned'  THEN now() ELSE planned_at END,
                started_at  = CASE WHEN $3 = 'applying' AND started_at IS NULL
                                   THEN now() ELSE started_at END,
@@ -360,7 +387,8 @@ func (s *Store) SetPushJobState(ctx context.Context, tenantID, id int64,
                                               'failed','cancelled')
                                   THEN NULL ELSE claimed_at END
          WHERE tenant_id = $1 AND id = $2`,
-		tenantID, id, string(state), truncErr(errText))
+		tenantID, id, string(state), truncErr(errText),
+		model.RedactRev, s.masking.rules, s.masking.since)
 	return err
 }
 
@@ -506,8 +534,11 @@ func (s *Store) FinishPushJob(ctx context.Context, tenantID, id int64,
         UPDATE config_push_jobs j
            SET state = $3,
                error = CASE WHEN $4 <> '' THEN $4 ELSE j.error END,
+               redact_seq = j.redact_seq + 1,
+               redact_rev = CASE WHEN $4 <> '' THEN config_masking_rev(j.tenant_id, LEAST(j.redact_rev, $5), $6, $7) ELSE j.redact_rev END,
                finished_at = now(),
                claimed_by = NULL, claimed_at = NULL,
+               devices_total     = c.total,
                devices_changed   = c.changed,
                devices_no_change = c.no_change,
                devices_failed    = c.failed,
@@ -515,6 +546,7 @@ func (s *Store) FinishPushJob(ctx context.Context, tenantID, id int64,
                devices_skipped   = c.skipped
           FROM (
             SELECT
+              count(*) AS total,
               count(*) FILTER (WHERE state IN ('applied','unverified','drifted','reverted')) AS changed,
               count(*) FILTER (WHERE state = 'no_change') AS no_change,
               count(*) FILTER (WHERE state IN ('failed','stale')) AS failed,
@@ -523,7 +555,8 @@ func (s *Store) FinishPushJob(ctx context.Context, tenantID, id int64,
               FROM config_push_tasks WHERE job_id = $2
           ) c
          WHERE j.tenant_id = $1 AND j.id = $2`,
-		tenantID, id, string(state), truncErr(errText))
+		tenantID, id, string(state), truncErr(errText),
+		model.RedactRev, s.masking.rules, s.masking.since)
 	return err
 }
 
@@ -580,9 +613,10 @@ func (s *Store) CreatePushTasks(ctx context.Context, tasks []NewPushTask) error 
 	for _, t := range tasks {
 		batch.Queue(`
             INSERT INTO config_push_tasks
-                (job_id, tenant_id, device_id, hostname, platform, seq, state)
-            VALUES ($1,$2,$3,$4,$5,$6,'pending')`,
-			t.JobID, t.TenantID, t.DeviceID, t.Hostname, t.Platform, t.Seq)
+                (job_id, tenant_id, device_id, hostname, platform, seq, state, redact_rev)
+            VALUES ($1,$2,$3,$4,$5,$6,'pending',config_masking_rev($2, $7, $8, $9))`,
+			t.JobID, t.TenantID, t.DeviceID, t.Hostname, t.Platform, t.Seq,
+			model.RedactRev, s.masking.rules, s.masking.since)
 	}
 	res := s.pool.SendBatch(ctx, batch)
 	defer func() { _ = res.Close() }()
@@ -619,11 +653,13 @@ func (s *Store) SavePushTaskPlan(ctx context.Context, taskID int64, state model.
            SET state = $2, strategy = $3, confirm_mode = $4,
                plan_enc = $5, plan_key_id = $6, plan = $7, plan_base_hash = $8,
                rollback_enc = $9, rollback_key_id = $10, rollback = $11,
-               reason = $12
+               reason = $12, redact_seq = redact_seq + 1,
+               redact_rev = config_masking_rev(tenant_id, LEAST(redact_rev, $15), $13, $14)
          WHERE id = $1`,
 		taskID, string(state), strategy, confirmMode,
 		nilIfEmpty(plan.Sealed), plan.KeyID, planJSON, plan.BaseHash,
-		nilIfEmpty(rollback.Sealed), rollback.KeyID, backJSON, reason)
+		nilIfEmpty(rollback.Sealed), rollback.KeyID, backJSON, reason,
+		s.masking.rules, s.masking.since, model.RedactRev)
 	return err
 }
 
@@ -693,9 +729,12 @@ func (s *Store) FinishPushTask(ctx context.Context, r PushTaskResult) error {
 		}
 		_, err = s.pool.Exec(ctx, `
             UPDATE config_push_tasks
-               SET rollback_enc = $2, rollback_key_id = $3, rollback = $4
+               SET rollback_enc = $2, rollback_key_id = $3, rollback = $4,
+                   redact_seq = redact_seq + 1,
+                   redact_rev = config_masking_rev(tenant_id, LEAST(redact_rev, $7), $5, $6)
              WHERE id = $1`,
-			r.TaskID, nilIfEmpty(r.Rollback.Sealed), r.Rollback.KeyID, backJSON)
+			r.TaskID, nilIfEmpty(r.Rollback.Sealed), r.Rollback.KeyID, backJSON,
+			s.masking.rules, s.masking.since, model.RedactRev)
 		if err != nil {
 			return err
 		}
@@ -708,28 +747,31 @@ func (s *Store) FinishPushTask(ctx context.Context, r PushTaskResult) error {
                post_version_id = COALESCE($4, post_version_id),
                verification = $5, transcript = $6,
                confirm_armed_at = $7, confirmed_at = $8,
-               error = $9, reason = $10
+               error = $9, reason = $10, redact_seq = redact_seq + 1,
+               redact_rev = config_masking_rev(tenant_id, LEAST(redact_rev, $13), $11, $12)
          WHERE id = $1`,
 		r.TaskID, string(r.State), r.PreVersionID, r.PostVersionID, ver, tr,
-		r.ArmedAt, r.ConfirmedAt, truncErr(r.Error), r.Reason)
+		r.ArmedAt, r.ConfirmedAt, truncErr(r.Error), r.Reason,
+		s.masking.rules, s.masking.since, model.RedactRev)
 	return err
 }
 
 const pushTaskCols = `id, job_id, tenant_id, device_id, hostname, platform, seq, state,
     strategy, confirm_mode, plan, plan_base_hash, rollback, pre_version_id,
     post_version_id, verification, transcript, confirm_armed_at, confirmed_at,
-    started_at, finished_at, error, reason`
+    started_at, finished_at, error, reason, redact_rev`
 
 func scanPushTask(row pgx.Row) (model.PushTask, error) {
 	var t model.PushTask
 	var state string
 	var plan, back, ver []byte
 	var devID *int64
+	var rev int
 	err := row.Scan(&t.ID, &t.JobID, &t.TenantID, &devID, &t.Hostname, &t.Platform,
 		&t.Seq, &state, &t.Plan.Strategy, &t.ConfirmMode, &plan, &t.Plan.BaseHash,
 		&back, &t.PreVersionID, &t.PostVersionID, &ver, &t.Transcript,
 		&t.ConfirmArmedAt, &t.ConfirmedAt, &t.StartedAt, &t.FinishedAt,
-		&t.Error, &t.Reason)
+		&t.Error, &t.Reason, &rev)
 	if err != nil {
 		return t, err
 	}
@@ -752,7 +794,24 @@ func scanPushTask(row pgx.Row) (model.PushTask, error) {
 	if len(ver) > 0 {
 		_ = json.Unmarshal(ver, &t.Verification)
 	}
+	if rev < model.RedactRev {
+		withholdTask(&t)
+	}
 	return t, nil
+}
+
+// withholdTask takes out of a task every field that can hold a line of configuration.
+//
+// The counts, the risk, the strategy and the hash stay. They are what a collector needs
+// to apply an approved plan, whose commands it takes from the sealed copy, and what a
+// reader needs to see that the task exists and how it went.
+func withholdTask(t *model.PushTask) {
+	for _, p := range []*model.PushPlan{&t.Plan, &t.Rollback} {
+		p.Lines, p.Refusals = nil, nil
+	}
+	t.Verification.Residual = nil
+	t.Transcript, t.Error, t.Reason = "", "", ""
+	t.Withheld = true
 }
 
 // ListPushTasks returns a job's devices in order.
@@ -807,7 +866,8 @@ func (s *Store) PendingPushTasks(ctx context.Context, jobID int64) ([]model.Push
 func (s *Store) SkipRemainingPushTasks(ctx context.Context, jobID int64, reason string) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `
         UPDATE config_push_tasks
-           SET state = 'skipped', finished_at = now(), reason = $2
+           SET state = 'skipped', finished_at = now(), reason = $2,
+               redact_seq = redact_seq + 1
          WHERE job_id = $1 AND state IN ('pending','planned')`, jobID, reason)
 	if err != nil {
 		return 0, err

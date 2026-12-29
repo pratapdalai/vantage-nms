@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -162,7 +163,7 @@ type templateRequest struct {
 
 // handleListTemplates returns the library, redacted.
 func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
-	list, err := s.d.Store.ListPushTemplates(r.Context(), tenantOf(r))
+	list, err := s.pushTemplates(r.Context(), tenantOf(r))
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -176,7 +177,7 @@ func (s *Server) handleGetTemplate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	t, err := s.d.Store.GetPushTemplate(r.Context(), tenantOf(r), id)
+	t, err := s.pushTemplate(r.Context(), tenantOf(r), id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -241,7 +242,7 @@ func (s *Server) handleSaveTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	risk, _ := devconf.ClassifyPlan(planLines)
 
-	redacted, secrets, err := s.redactPushBody(req.Platform, lines)
+	redacted, secrets, err := devconf.MaskBody(s.d.Drivers, req.Platform, req.Body)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -475,8 +476,7 @@ func (s *Server) handleCreatePushJob(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "that body is too long")
 				return
 			}
-			lines := pushBodyLines(req.Body)
-			redacted, _, err := s.redactPushBody("", lines)
+			redacted, _, err := devconf.MaskBody(s.d.Drivers, "", req.Body)
 			if err != nil {
 				writeStoreError(w, err)
 				return
@@ -509,6 +509,13 @@ func (s *Server) handleCreatePushJob(w http.ResponseWriter, r *http.Request) {
 	if len(nj.Name) > 160 {
 		writeError(w, http.StatusBadRequest, "that name is too long")
 		return
+	}
+
+	if len(req.Variables) > 0 {
+		if err := s.sealVariables(r.Context(), tenantID, &nj, req.Body); err != nil {
+			writeStoreError(w, err)
+			return
+		}
 	}
 
 	jobID, err := s.d.Store.CreatePushJob(r.Context(), nj)
@@ -555,6 +562,26 @@ func (s *Server) handleCreatePushJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, job)
 }
 
+// sealVariables seals the values given for a job's placeholders and replaces them with
+// their rendering. body is what was pasted in, "" when the job uses a template.
+func (s *Server) sealVariables(ctx context.Context, tenantID int64, nj *store.NewPushJob, body string) error {
+	if nj.TemplateID != nil {
+		var err error
+		if body, err = s.d.Store.PushTemplateBody(ctx, tenantID, *nj.TemplateID, s.d.Vault); err != nil {
+			return err
+		}
+	}
+	shown, err := devconf.MaskVariables(s.d.Drivers, body, nj.Variables)
+	if err != nil {
+		return err
+	}
+	if nj.VariablesEnc, nj.VariablesKeyID, err = store.SealVariables(nj.Variables, s.d.Vault); err != nil {
+		return err
+	}
+	nj.Variables = shown
+	return nil
+}
+
 // handleListPushJobs returns jobs newest first.
 func (s *Server) handleListPushJobs(w http.ResponseWriter, r *http.Request) {
 	f := store.PushJobFilter{
@@ -587,12 +614,12 @@ func (s *Server) handleGetPushJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenantID := tenantOf(r)
-	job, err := s.d.Store.GetPushJob(r.Context(), tenantID, id)
+	job, err := s.pushJob(r.Context(), tenantID, id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	tasks, err := s.d.Store.ListPushTasks(r.Context(), tenantID, id)
+	tasks, err := s.pushTasks(r.Context(), tenantID, id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -616,7 +643,7 @@ func (s *Server) handleGetPushTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	t, err := s.d.Store.GetPushTask(r.Context(), tenantOf(r), id)
+	t, err := s.pushTask(r.Context(), tenantOf(r), id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -810,26 +837,6 @@ func (s *Server) pushScope(r *http.Request, tenantID int64, sel model.Selector) 
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
 	return out, nil
-}
-
-// redactPushBody masks the secrets in a body for storage and display.
-//
-// Under a key of its own, never the tenant's: whoever wrote the body chose the values, and
-// showing them those values under the key the configurations are masked with would let them
-// read a device's credential off by comparing tokens. See devconf.CallerTextKey.
-func (s *Server) redactPushBody(platform string, lines []string) (string, int, error) {
-	var extra []drivers.RedactSpec
-	if platform != "" {
-		if d := s.d.Drivers.Get(platform); d != nil {
-			extra = d.Config.Redact
-		}
-	}
-	red, err := devconf.NewOneTimeRedactor(extra)
-	if err != nil {
-		return "", 0, err
-	}
-	masked, n := red.Redact(lines)
-	return strings.Join(masked, "\n"), n, nil
 }
 
 func pushBodyLines(body string) []string {

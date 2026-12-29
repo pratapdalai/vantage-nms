@@ -135,11 +135,12 @@ type ComplianceAnnouncer interface {
 
 // ComplianceService evaluates policies.
 type ComplianceService struct {
-	st  *store.Store
-	vlt *vault.Vault
-	reg *drivers.Registry
-	log *slog.Logger
-	cfg ComplianceConfig
+	masks *Remasker
+	st    *store.Store
+	vlt   *vault.Vault
+	reg   *drivers.Registry
+	log   *slog.Logger
+	cfg   ComplianceConfig
 
 	announcer ComplianceAnnouncer
 
@@ -170,6 +171,10 @@ type ComplianceService struct {
 	changed atomic.Bool
 	now     func() time.Time
 }
+
+// SetRemasker gives the sweep what it needs to bring a configuration whose masking is out
+// of date up to date before judging it. Without one such a configuration is not judged.
+func (s *ComplianceService) SetRemasker(m *Remasker) { s.masks = m }
 
 // NewComplianceService builds the service.
 func NewComplianceService(st *store.Store, vlt *vault.Vault, reg *drivers.Registry,
@@ -515,6 +520,13 @@ func (sw *sweep) loadDevices(ctx context.Context) error {
 func (sw *sweep) latestFor(ctx context.Context, kind model.ConfigKind) (map[int64]store.LatestConfig, error) {
 	if m, ok := sw.latest[kind]; ok {
 		return m, nil
+	}
+	if sw.svc.masks != nil {
+		// Judged on text masked under the current rules or not at all. Whatever cannot be
+		// brought up to date is reported against the device, in evaluate.
+		if err := sw.svc.masks.Latest(ctx, sw.tenantID, 0); err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 	}
 	m, err := sw.svc.st.LatestConfigs(ctx, sw.tenantID, kind)
 	if err != nil {
@@ -881,6 +893,10 @@ func (sw *sweep) evaluate(ctx context.Context, cp *CompiledPolicy, batch []pendi
 	if err != nil {
 		return nil, err
 	}
+	wanted := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		wanted[id] = true
+	}
 
 	results := make([]model.ComplianceResult, len(batch))
 	work := func(i int) {
@@ -904,6 +920,16 @@ func (sw *sweep) evaluate(ctx context.Context, cp *CompiledPolicy, batch []pendi
 				PolicyID: p.ID, PolicyName: p.Name, DeviceID: pd.dev.ID, Hostname: pd.dev.Hostname,
 				Platform: pd.dev.Platform, Severity: p.Severity, EvaluatedAt: now,
 				Verdict: model.ComplianceNotApplicable, Skipped: len(p.Rules),
+			}
+		} else if _, readable := texts[pd.latest.VersionID]; pd.has && wanted[pd.latest.VersionID] && !readable {
+			// "No configuration" would be untrue, and "pass" would be worse.
+			r = model.ComplianceResult{
+				PolicyID: p.ID, PolicyName: p.Name, DeviceID: pd.dev.ID, Hostname: pd.dev.Hostname,
+				Platform: pd.dev.Platform, Severity: p.Severity, EvaluatedAt: now,
+				ConfigVersionID: in.VersionID, ConfigHash: in.ContentHash, ConfigCapturedAt: in.CapturedAt,
+				Verdict: model.ComplianceError,
+				Error: "the stored configuration was masked under older rules and could not be masked again, " +
+					"so it was not read; the server log says why",
 			}
 		} else {
 			r = s.judge(ctx, cp, in, now, limit)

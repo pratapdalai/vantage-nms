@@ -354,6 +354,8 @@ const (
 	// NoteEmptySection is the honest admission about a derived removal whose section
 	// header could not be determined.
 	NoteEmptySection = "some removals could not be placed in a configuration block, so they are sent at the top level"
+	// NoteUncheckable is why a change that was accepted is neither verified nor not.
+	NoteUncheckable = "the device accepted every command, and its configuration does not show whether they took effect"
 )
 
 // PushPlanOp is what one line of a plan does.
@@ -388,6 +390,25 @@ type PushPlanLine struct {
 	Why string `json:"why,omitempty"`
 	// Secret marks a line carrying a credential.
 	Secret bool `json:"secret,omitempty"`
+
+	// Around is where the line stood in the configuration it came from. It is raw text,
+	// kept in the sealed copy of a plan and never in what a reader is given.
+	Around *LineSurroundings `json:"around,omitempty"`
+}
+
+// LineSurroundings is what masking has to know about a line that has been taken out of
+// its configuration. "community X;" is a password under "snmp" and a route tag under
+// "policy-options", and one line of a private key is known by the lines before it.
+type LineSurroundings struct {
+	// Within is every enclosing block, outermost first.
+	Within []string `json:"within,omitempty"`
+	Named  string   `json:"named,omitempty"`
+	// Prose marks a line of a banner, Prompted the answer to a password prompt, Wrapped
+	// a value broken off from its command, and Block a line of a key or a certificate.
+	Prose    bool        `json:"prose,omitempty"`
+	Prompted bool        `json:"prompted,omitempty"`
+	Wrapped  bool        `json:"wrapped,omitempty"`
+	Block    SecretClass `json:"block,omitempty"`
 }
 
 // PushPlan is everything the product would do to one device.
@@ -581,6 +602,9 @@ type PushTemplate struct {
 
 	// Body is the REDACTED rendering. The raw body is sealed and never served.
 	Body string `json:"body"`
+	// Withheld reports that the body was masked under rules this build knows to be
+	// incomplete and has not been masked again yet, so it is left out.
+	Withheld bool `json:"withheld,omitempty"`
 
 	Lines   int `json:"lines"`
 	Secrets int `json:"secrets"`
@@ -624,10 +648,13 @@ type PushJob struct {
 	Selector Selector    `json:"selector"`
 	Options  PushOptions `json:"options"`
 
-	// Variables are the values the operator supplied for the template's placeholders.
-	// Stored sealed where any of them is a secret, which is why this is a redacted
-	// rendering rather than the values.
+	// Variables is a rendering of the values the operator supplied for the template's
+	// placeholders, with any that lands where a credential goes masked. The values
+	// themselves are sealed: store.PushJobVariables opens them for the planner.
 	Variables map[string]string `json:"variables,omitempty"`
+	// Withheld reports that the job's text was masked under rules this build knows to be
+	// incomplete and has not been masked again yet, so it is left out.
+	Withheld bool `json:"withheld,omitempty"`
 
 	RequestedBy string    `json:"requested_by"`
 	RequestedAt time.Time `json:"requested_at"`
@@ -705,6 +732,11 @@ type PushVerification struct {
 	ResidualAdds    int `json:"residual_adds"`
 	ResidualRemoves int `json:"residual_removes"`
 
+	// Unclear counts the lines of a snippet that the configuration says nothing about:
+	// a setting that has its default value where defaults are not shown, a credential
+	// the device keeps in a form of its own, a command that leaves no line behind.
+	Unclear int `json:"unclear,omitempty"`
+
 	// Reason is why verification could not be done, in words, when Checked is false.
 	Reason string `json:"reason,omitempty"`
 }
@@ -716,6 +748,9 @@ func (v PushVerification) Verdict() string {
 		return v.Reason
 	case !v.Checked:
 		return "not verified"
+	case v.Matches && v.Unclear > 0:
+		return fmt.Sprintf("the device was read back and holds what could be checked; "+
+			"for %d of the lines sent, its configuration does not say", v.Unclear)
 	case v.Matches:
 		return "the device was read back and holds the intended configuration"
 	case v.ResidualAdds > 0 && v.ResidualRemoves > 0:
@@ -783,6 +818,9 @@ type PushTask struct {
 	Error string `json:"error,omitempty"`
 	// Reason is why a task was blocked or skipped, in the vocabulary above.
 	Reason string `json:"reason,omitempty"`
+	// Withheld reports that what was planned, sent and answered was masked under rules this build knows to be
+	// incomplete and has not been masked again yet, so it is left out.
+	Withheld bool `json:"withheld,omitempty"`
 }
 
 // Caps on a push. Every one of these is a refusal rather than a truncation, except

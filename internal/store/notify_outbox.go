@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -139,7 +140,7 @@ const outboxColumns = `
 	o.state, o.attempts, o.next_attempt_at, o.last_error, o.created_at, o.sent_at,
 	c.name, c.kind, COALESCE(r.name, '')`
 
-func scanOutbox(row pgx.Row) (model.OutboxItem, error) {
+func (s *Store) scanOutbox(row pgx.Row) (model.OutboxItem, error) {
 	var it model.OutboxItem
 	var payload []byte
 	if err := row.Scan(&it.ID, &it.TenantID, &it.ChannelID, &it.RouteID, &it.Kind,
@@ -149,6 +150,15 @@ func scanOutbox(row pgx.Row) (model.OutboxItem, error) {
 		&it.CreatedAt, &it.SentAt,
 		&it.ChannelName, &it.ChannelKind, &it.RouteName); err != nil {
 		return it, err
+	}
+	if strings.HasPrefix(string(it.Kind), "alert.") && s.eventMask != nil {
+		// Again on the way out, like the events they quote.
+		var v any
+		if decodeJSON(payload, &v) == nil {
+			if v, changed := s.maskJSON(v); changed {
+				payload, _ = json.Marshal(v)
+			}
+		}
 	}
 	if len(payload) > 0 {
 		if err := json.Unmarshal(payload, &it.Payload); err != nil {
@@ -200,7 +210,7 @@ func (s *Store) ClaimDue(ctx context.Context, tenantID, channelID int64, limit i
 	defer rows.Close()
 	out := []model.OutboxItem{}
 	for rows.Next() {
-		it, err := scanOutbox(rows)
+		it, err := s.scanOutbox(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -429,7 +439,7 @@ func (s *Store) ListOutbox(ctx context.Context, tenantID int64, state string, li
 	defer rows.Close()
 	out := []model.OutboxItem{}
 	for rows.Next() {
-		it, err := scanOutbox(rows)
+		it, err := s.scanOutbox(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -579,6 +589,7 @@ func (s *Store) AlertForNotify(ctx context.Context, tenantID, alertID int64) (Al
 	if len(enrichment) > 0 {
 		_ = json.Unmarshal(enrichment, &out.Alert.Enrichment)
 	}
+	s.maskAlert(&out.Alert)
 	if ifName != nil {
 		iface := model.Interface{Name: *ifName}
 		if ifID != nil {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strings"
 
@@ -47,7 +48,7 @@ const lintSentinel = "\u00a4\u00a4\u00a4"
 const lintBlob = "\u00a7"
 
 var (
-	lintWordRe  = regexp.MustCompile(`[A-Za-z0-9_]+`)
+	lintWordRe  = regexp.MustCompile(`[\p{L}\p{N}_]+`)
 	lintTokenRe = regexp.MustCompile(`\[secret:[a-z]+:[0-9a-f]{6}\]`)
 	lintFlagsRe = regexp.MustCompile(`^\(\?[a-zA-Z-]+\)`)
 )
@@ -69,7 +70,11 @@ func LintRule(r model.ComplianceRule, reg *drivers.Registry) []string {
 	if w := lintUnmatchable(r.Pattern); w != "" {
 		out = append(out, w)
 	}
-	if w := lintMasked(r.Pattern, r.Platforms, reg); w != "" {
+	within := ""
+	if r.Kind.Scoped() {
+		within = r.Within
+	}
+	if w := lintMasked(r.Pattern, within, r.Platforms, reg); w != "" {
 		out = append(out, w)
 	}
 	if r.Kind.Scoped() {
@@ -139,14 +144,35 @@ func lintEmptyMatch(r model.ComplianceRule) string {
 // It is one-sided on purpose. It can miss -- a pattern written as an unanchored
 // fragment may not look enough like a line for any redaction rule to recognise -- but
 // when it speaks, the word really is masked.
-func lintMasked(pattern string, platforms []string, reg *drivers.Registry) string {
+//
+// within is the pattern of the block the line is looked for in, which decides what some
+// lines are: "authentication" under one block is a method and under another a credential.
+func lintMasked(pattern, within string, platforms []string, reg *drivers.Registry) string {
 	probes := lintProbes(pattern)
 	if len(probes) == 0 {
 		return ""
 	}
+	var parents []string
+	if headers := lintProbes(within); len(headers) == 1 {
+		parents = headers
+	}
 
 	// The baseline applies to every platform, so a hit there needs no qualification.
-	if words := maskedWords(probes, NewRedactor(lintKey, nil)); len(words) > 0 {
+	// A wildcard is written as one odd character, and next to a word that makes an odd
+	// word. If the word is not masked when they are apart, the rule can match.
+	apart := make([]string, len(probes))
+	for i, p := range probes {
+		apart[i] = oneSpaced(strings.ReplaceAll(p, lintBlob, " "+lintBlob+" "))
+	}
+	masked := func(red *Redactor) []string {
+		words, _ := maskedWords(probes, parents, red)
+		if len(words) == 0 {
+			return nil
+		}
+		either, _ := maskedWords(apart, parents, red)
+		return slices.DeleteFunc(words, func(w string) bool { return !slices.Contains(either, w) })
+	}
+	if words := masked(NewRedactor(lintKey, nil)); len(words) > 0 {
 		return maskedWarning(words, "")
 	}
 	if reg == nil {
@@ -159,7 +185,7 @@ func lintMasked(pattern string, platforms []string, reg *drivers.Registry) strin
 		if len(d.Config.Redact) == 0 || !ruleCovers(platforms, d.Key) {
 			continue
 		}
-		if words := maskedWords(probes, NewRedactor(lintKey, d.Config.Redact)); len(words) > 0 {
+		if words := masked(NewRedactor(lintKey, d.Config.Redact)); len(words) > 0 {
 			return maskedWarning(words, d.Key)
 		}
 	}
@@ -196,14 +222,23 @@ func maskedWarning(words []string, platform string) string {
 		strings.Join(quoted, " and "), where)
 }
 
-// maskedWords returns the words of the probes that the redactor replaced.
-func maskedWords(probes []string, r *Redactor) []string {
+// maskedWords returns the words of the probes that the redactor replaced. parents are the
+// lines they are inside of, outermost first. values is what was replaced, as a whole.
+func maskedWords(probes, parents []string, r *Redactor) (words, values []string) {
+	low := make([]string, len(parents))
+	for i, p := range parents {
+		low[i] = strings.ToLower(p)
+	}
 	seen := map[string]bool{}
 	var out []string
 	for _, p := range probes {
-		red, n := r.redactLine(p + " " + lintSentinel)
-		if n == 0 {
+		line := p + " " + lintSentinel
+		red, found := r.redactIn(line, lineContext{parents: low, text: line})
+		if len(found) == 0 {
 			continue
+		}
+		for _, s := range found {
+			values = append(values, s.Value)
 		}
 		// The token names its class -- [secret:community:...] -- so it has to go
 		// before words are counted, or masking the word "community" would appear to
@@ -225,7 +260,7 @@ func maskedWords(probes []string, r *Redactor) []string {
 		}
 	}
 	sort.Strings(out)
-	return out
+	return out, values
 }
 
 func wordCounts(s string) map[string]int {
@@ -279,7 +314,12 @@ func lintProbes(pattern string) []string {
 			case 's':
 				b.WriteByte(' ')
 				i = skipQuantifier(rs, i)
-			case 'S', 'd', 'D', 'w', 'W':
+			case 'd':
+				// A number, and to be read as one: in "authentication-key \d+ md5" it is
+				// what says that md5 is an algorithm.
+				b.WriteString(patternDigit)
+				i = skipQuantifier(rs, i)
+			case 'S', 'D', 'w', 'W':
 				b.WriteString(lintBlob)
 				i = skipQuantifier(rs, i)
 			case 'b', 'B', 'A', 'z':
@@ -302,9 +342,12 @@ func lintProbes(pattern string) []string {
 
 		case '[':
 			end, spaceLike := classEnd(rs, i)
-			if spaceLike {
+			switch body := string(rs[i+1 : max(end, i+1)]); {
+			case spaceLike:
 				b.WriteByte(' ')
-			} else {
+			case body != "" && strings.Trim(body, "0123456789-") == "":
+				b.WriteString(patternDigit)
+			default:
 				b.WriteString(lintBlob)
 			}
 			i = skipQuantifier(rs, end)

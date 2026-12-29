@@ -645,6 +645,50 @@ sql "UPDATE alert_rules SET enabled=false WHERE id=${rule_log}" >/dev/null
 sql "DELETE FROM alerts WHERE rule_id=${rule_log}" >/dev/null
 clear_events
 
+say "10b. A device that logs its commands logs the credentials in them"
+
+# IOS logs every configuration command once "archive / log config / notify syslog" is
+# on, credential included. That line is an event anybody signed in can read, the sample
+# in an alert, the title of a notification and the preview of a rule.
+SPILL="Kestrel44wing"
+mkrule '{
+  "name":"'"${MARK}"'-logged","kind":"event","target_kind":"device","severity":"minor",
+  "occurrences":1,"window_sec":600,"clear_mode":"window",
+  "match":{"kinds":["syslog"],"pattern":"logged command"}}'
+rule_spill="$RULE_ID"
+[ -n "$rule_spill" ] && ok "created a rule on logged commands" || bad "could not create the rule"
+log_from "$CORE_IP" "<189>46: *$(bsd_now).125 UTC: %PARSER-5-CFGLOG_LOGGEDCMD: User:ops  logged command:snmp-server community ${SPILL} RO" 1
+cycles 2
+
+spilled() { grep -q "$SPILL" "$BODY" && bad "$1 shows the community" || ok "$1 does not show the community"; }
+req GET "/events?window=1h&q=logged%20command"
+expect "the event is there to be read" 200
+has 'snmp-server community \[secret:community:' \
+  && ok "with the command in it and a mask where the community was" || bad "no masked command: $(head -c 300 "$BODY")"
+spilled "the event stream"
+req GET "/events?window=1h&q=${SPILL}"
+[ "$(num total)" = "0" ] || ! has 'logged command' \
+  && ok "and searching for the community finds nothing, so it cannot be guessed at" || bad "a search confirms the community"
+got="$(sql "SELECT count(*) FROM alerts WHERE rule_id = ${rule_spill}")"
+[ "${got:-0}" = "1" ] && ok "the rule still fires on it" || bad "expected 1 alert, found ${got}"
+req GET "/alerts?limit=200"
+spilled "the alert list"
+req POST "/alert-rules/preview" '{
+  "name":"'"${MARK}"'-logged2","kind":"event","target_kind":"device","severity":"minor",
+  "occurrences":1,"window_sec":600,"clear_mode":"window",
+  "match":{"kinds":["syslog"],"pattern":"logged command"}}'
+expect "preview over the logged command" 200
+spilled "the preview of a rule"
+got="$(sql "SELECT (SELECT count(*) FROM events WHERE message LIKE '%${SPILL}%' OR varbinds::text LIKE '%${SPILL}%')
+  + (SELECT count(*) FROM alerts WHERE summary LIKE '%${SPILL}%' OR enrichment::text LIKE '%${SPILL}%')
+  + (SELECT count(*) FROM notify_outbox WHERE payload::text LIKE '%${SPILL}%')")"
+[ "$got" = "0" ] && ok "and nothing in the database holds it" || bad "${got} rows hold the community"
+grep -q "$SPILL" "$LOG" && bad "the server log holds the community" || ok "nor does the server log"
+
+sql "UPDATE alert_rules SET enabled=false WHERE id=${rule_spill}" >/dev/null
+sql "DELETE FROM alerts WHERE rule_id=${rule_spill}" >/dev/null
+clear_events
+
 say "11. The syslog scale runs backwards"
 
 # severity_num 0 is emergency and 7 is debug. "Error or worse" is <= 3. Getting this

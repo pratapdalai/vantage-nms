@@ -76,6 +76,9 @@ func (s *Server) viewPolicy(r *http.Request, p model.CompliancePolicy) complianc
 		p.Rules[i].Candidates = len(p.Rules[i].Wordlist)
 		if !writer {
 			p.Rules[i].Wordlist = nil
+			// Nor one written into a pattern, which is where a site looking for its old
+			// community puts it before finding out that cannot work.
+			p.Rules[i] = devconf.HideRuleCredentials(p.Rules[i], s.d.Drivers)
 		}
 	}
 	v := compliancePolicyView{
@@ -576,7 +579,7 @@ func (s *Server) handleSaveCompliancePolicy(w http.ResponseWriter, r *http.Reque
 			// audit log is exported too.
 			"candidates_added": gate.Fresh,
 		}
-		auditPolicyChange(detail, stored, saved)
+		auditPolicyChange(detail, stored, saved, s.d.Drivers)
 		return auditEntry(r, model.AuditCompliancePolicySave, "compliance_policy", saved.ID, detail)
 	})
 	if err != nil {
@@ -652,7 +655,7 @@ func (s *Server) handleDeleteCompliancePolicy(w http.ResponseWriter, r *http.Req
 	detail["selector"] = existing.Selector
 	gone := make([]any, 0, len(existing.Rules))
 	for _, rule := range existing.Rules {
-		gone = append(gone, namedAuditRule(rule))
+		gone = append(gone, namedAuditRule(rule, s.d.Drivers))
 	}
 	detail["rules_removed"] = gone
 	if err := s.d.Store.DeleteCompliancePolicy(ctx, tenantID, id,
@@ -867,7 +870,7 @@ func (s *Server) hydrate(r *http.Request, res *model.ComplianceResult,
 	}
 	th, ok := texts[res.ConfigVersionID]
 	if !ok {
-		text, hash, err := s.d.Store.ConfigTextAndHash(r.Context(), tenantOf(r), res.ConfigVersionID)
+		text, hash, err := s.configTextAndHash(r.Context(), tenantOf(r), res.ConfigVersionID)
 		if err != nil {
 			if !errors.Is(err, store.ErrNotFound) {
 				s.d.Log.Warn("could not read a configuration to cite", "version", res.ConfigVersionID, "error", err)

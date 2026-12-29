@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/pratapdalai/vantage-nms/internal/auth"
+	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/model"
 	"github.com/pratapdalai/vantage-nms/internal/store"
@@ -179,7 +180,7 @@ func TestTheAuditRowShowsHowAPolicyWasWeakened(t *testing.T) {
 	now.Selector = model.Selector{DeviceIDs: []int64{5}} // still "1 named device"
 
 	detail := map[string]any{}
-	auditPolicyChange(detail, &was, now)
+	auditPolicyChange(detail, &was, now, nil)
 	raw := marshalled(detail)
 	for _, want := range []string{
 		`"was_selector":{"device_ids":[4]}`, `"selector":{"device_ids":[5]}`,
@@ -196,12 +197,12 @@ func TestTheAuditRowShowsHowAPolicyWasWeakened(t *testing.T) {
 	}
 
 	same := map[string]any{}
-	auditPolicyChange(same, &was, was)
+	auditPolicyChange(same, &was, was, nil)
 	if len(same) != 1 {
 		t.Errorf("a save that changed nothing is recorded as a change: %v", same)
 	}
 	fresh := map[string]any{}
-	auditPolicyChange(fresh, nil, was)
+	auditPolicyChange(fresh, nil, was, nil)
 	if n := len(fresh["rules_added"].([]any)); n != 4 {
 		t.Errorf("creating a policy recorded %d of its 4 rules, so a later edit has nothing to be compared with", n)
 	}
@@ -214,9 +215,8 @@ func TestAPushBodyIsNotMaskedUnderTheConfigurationKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{d: Deps{Drivers: reg}}
-	body := []string{"snmp-server community Heron-Basalt-12 RO", "snmp-server community Heron-Basalt-12 RW"}
-	one, n, err := s.redactPushBody("iosxe", body)
+	body := "snmp-server community Heron-Basalt-12 RO\nsnmp-server community Heron-Basalt-12 RW"
+	one, n, err := devconf.MaskBody(reg, "iosxe", body)
 	if err != nil || n != 2 || strings.Contains(one, "Heron") {
 		t.Fatalf("masked %d: %q %v", n, one, err)
 	}
@@ -224,7 +224,7 @@ func TestAPushBodyIsNotMaskedUnderTheConfigurationKey(t *testing.T) {
 	if len(toks) != 2 || toks[0].Fingerprint != toks[1].Fingerprint {
 		t.Errorf("one secret used twice in a body should still read as one: %v", toks)
 	}
-	two, _, _ := s.redactPushBody("iosxe", body)
+	two, _, _ := devconf.MaskBody(reg, "iosxe", body)
 	if one == two {
 		t.Error("two bodies were masked under one key, so either can be used to guess at the other")
 	}
@@ -259,6 +259,36 @@ func TestAReaderIsToldHowManyCandidatesAndNotWhich(t *testing.T) {
 	// copy, which may be about to be compared, hashed or saved.
 	if len(p.Rules[0].Wordlist) != 2 || p.Rules[0].Candidates != 0 {
 		t.Errorf("building a view changed the policy it was built from: %+v", p.Rules[0])
+	}
+}
+
+func TestACredentialInAPatternStaysWithWhoMayWriteOne(t *testing.T) {
+	reg, err := drivers.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{d: Deps{Drivers: reg}}
+	rule := func(pattern string) model.ComplianceRule {
+		return model.ComplianceRule{Name: "Old community", Kind: model.RuleForbidden, Pattern: pattern}
+	}
+	p := policyOf(rule(`^snmp-server community ZebraQuartz77`))
+
+	view := s.viewPolicy(requestAs(store.RoleViewer), p)
+	if raw := marshalled(view); strings.Contains(raw, "Zebra") || !strings.Contains(raw, "community [masked]") || view.WarningCount != 1 {
+		t.Errorf("a viewer was served %s", raw)
+	}
+	if raw := marshalled(s.viewPolicy(requestAs(store.RoleOperator), p)); !strings.Contains(raw, "ZebraQuartz77") {
+		t.Errorf("somebody who may edit the pattern has to be able to see it: %s", raw)
+	}
+
+	detail := map[string]any{}
+	auditPolicyChange(detail, &p, policyOf(rule(`^snmp-server community HeronBasalt12`)), reg)
+	raw := marshalled(detail)
+	if strings.Contains(raw, "Zebra") || strings.Contains(raw, "Heron") {
+		t.Errorf("the audit log holds it: %s", raw)
+	}
+	if !strings.Contains(raw, `"credentials_changed":true`) {
+		t.Errorf("one was changed for another and the audit log does not say so: %s", raw)
 	}
 }
 

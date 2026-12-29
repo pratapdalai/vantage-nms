@@ -99,6 +99,10 @@ type Prepared struct {
 	Secrets  int
 	Volatile int
 	Blanks   int
+
+	// found is what was masked. Held only so that the re-masker can tell whether the
+	// copy stored before it had any of it in plain text.
+	found []Secret
 }
 
 // Prepare turns a captured configuration into both forms.
@@ -144,7 +148,8 @@ func Prepare(raw string, d *drivers.Driver, r *Redactor) (Prepared, error) {
 	}
 
 	if r != nil {
-		kept, p.Secrets = r.Redact(kept)
+		kept, p.found = r.RedactSecrets(kept)
+		p.Secrets = countSecrets(p.found)
 	}
 
 	p.Raw = clean
@@ -152,9 +157,13 @@ func Prepare(raw string, d *drivers.Driver, r *Redactor) (Prepared, error) {
 	p.Text = strings.Join(kept, "\n")
 	p.Volatile = volatile
 	p.Blanks = blanks
-	sum := sha256.Sum256([]byte(p.Text))
-	p.Hash = hex.EncodeToString(sum[:])
+	p.Hash = hashText(p.Text)
 	return p, nil
+}
+
+func hashText(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
 }
 
 // cleanTransport removes what the session added rather than what the device
@@ -165,9 +174,13 @@ func Prepare(raw string, d *drivers.Driver, r *Redactor) (Prepared, error) {
 // will trust again.
 func cleanTransport(s string) string {
 	s = strings.TrimPrefix(s, "\ufeff")
-	s = ansiRe.ReplaceAllString(s, "")
+	if strings.ContainsRune(s, '\x1b') {
+		s = ansiRe.ReplaceAllString(s, "")
+	}
 	s = pagerRe.ReplaceAllString(s, "")
-	s = backspaceRe.ReplaceAllString(s, "")
+	if strings.ContainsRune(s, '\b') {
+		s = backspaceRe.ReplaceAllString(s, "")
+	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 

@@ -25,12 +25,12 @@ across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~72,000 lines across 176 files |
-| Schema | PostgreSQL, 18 migrations |
+| Backend | Go, ~83,000 lines across 202 files |
+| Schema | PostgreSQL, 19 migrations |
 | Device support | 7 declarative YAML drivers |
 | Frontend | React + TypeScript, 26 pages |
-| Tests | 51 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 1,578 checks across fourteen harnesses — 245 configuration compliance, 169 configuration backup, 159 notification delivery, 137 configuration push, 126 service levels, 116 event rules, 112 reporting, 91 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
+| Tests | 64 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 1,632 checks across fourteen harnesses — 245 configuration compliance, 189 configuration backup, 160 configuration push, 159 notification delivery, 127 event rules, 126 service levels, 112 reporting, 91 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -68,11 +68,11 @@ PSQL=psql scripts/verify-audit.sh         # 91 checks: the trail, and who may re
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
 PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
-PSQL=psql scripts/verify-event-rules.sh   # 116 checks: firing, grouping and clearing on events
-PSQL=psql scripts/verify-config.sh        # 169 checks: configuration backup, diff, and what must not leak
+PSQL=psql scripts/verify-event-rules.sh   # 127 checks: firing, grouping and clearing on events
+PSQL=psql scripts/verify-config.sh        # 189 checks: configuration backup, diff, and what must not leak
 PSQL=psql scripts/verify-notify.sh        # 159 checks: what is delivered, and what is withheld
 PSQL=psql scripts/verify-reports.sh       # 112 checks: the figures, and what the report refuses to say
-PSQL=psql scripts/verify-push.sh          # 137 checks: writing to a network, and everything it declines to do
+PSQL=psql scripts/verify-push.sh          # 160 checks: writing to a network, and everything it declines to do
 PSQL=psql scripts/verify-sla.sh           # 126 checks: the promise, and whether it can still be kept
 PSQL=psql scripts/verify-compliance.sh    # 245 checks: whether "compliant" can be believed
 ```
@@ -406,6 +406,11 @@ in, which put untouched devices in the loudest banner in the product and reporte
 clean refusal as a revert. All four have regression tests; the harness also had its own
 reckoning, since two of its assertions were passing vacuously on an empty pipe.
 
+A fifth got out, and was found only when a later check pushed three commands that sit in
+no block. A global command (`snmp-server location`, `ntp server`) was looked for in a
+block named after itself, so one that had landed was reported as missing and reverted,
+and one that had **not** been removed was reported as verified.
+
 `verify-sla.sh` proves that an objective is more than a report with a target on it. The
 same scope and window must give the same availability on both pages to the last decimal,
 because the first thing anybody does with a missed objective is open the report to see
@@ -490,11 +495,11 @@ deploy/                Dockerfile, compose, example configuration
 
 ## Next
 
-1. Redaction coverage. The patterns that mask credentials in stored configurations miss
-   many real line shapes, and a missed credential is readable by anyone who may view the
-   configuration. The patterns need widening against captured output from each platform,
-   and history already stored needs masking again. Do this before storing a real estate's
-   configurations.
+1. Redaction against real equipment. Masking now reads a line with the blocks around it,
+   covers change plans, transcripts, syslog text and alerts as well as configurations,
+   and is applied again to what is already stored. It was written from vendor
+   documentation and invented configurations, and has not been run over captured output
+   from real devices. Do that before storing a real estate's configurations.
 2. FortiOS restore. The platform is pushable and its block-structured configuration
    defeats the line-oriented diff, so this build refuses to generate one rather than
    offer a plausible wrong plan. Doing it properly means a structural diff.
@@ -507,9 +512,9 @@ Done since the first draft of this list: SNMP collection, driver identification 
 neighbour discovery are now proven against live agents rather than by unit test alone
 (`verify-devices.sh`, 57 checks); syslog and SNMP trap ingestion are built and proven
 against live sockets (`verify-events.sh`, 84 checks); an event can now raise, group and
-clear an alert (`verify-event-rules.sh`, 116 checks); device configurations are captured
+clear an alert (`verify-event-rules.sh`, 127 checks); device configurations are captured
 over SSH, redacted, diffed and searchable, with every unredacted read audited
-(`verify-config.sh`, 169 checks); an alert worth sending now has somewhere to go —
+(`verify-config.sh`, 189 checks); an alert worth sending now has somewhere to go —
 webhook, Slack, email and PagerDuty, through a transactional outbox that records every
 attempt and withholds everything the suppression engine withheld (`verify-notify.sh`,
 159 checks); availability, capacity and inventory are reported over a period, kept as
@@ -518,7 +523,7 @@ evidence rather than recomputed, exportable, and honest about what they do not k
 read — planned against the live device, rendered command by command with its risk
 stated, refused outright where it would reload or erase, applied by a second person,
 armed with a revert timer the device itself enforces, and proved by reading the device
-again over a new connection (`verify-push.sh`, 137 checks); availability is held
+again over a new connection (`verify-push.sh`, 160 checks); availability is held
 against an objective with an error budget (`verify-sla.sh`, 126 checks); every stored
 configuration is checked against policies that say what they could not assess, with
 exceptions that expire (`verify-compliance.sh`, 245 checks); and the module path is

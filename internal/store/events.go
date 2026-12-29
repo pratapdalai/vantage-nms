@@ -25,17 +25,26 @@ func (s *Store) WriteEvents(ctx context.Context, events []model.Event) (int64, e
 		return 0, nil
 	}
 
+	rev := 0
+	if s.eventMask != nil {
+		rev = model.RedactRev
+	}
 	rows := make([][]any, 0, len(events))
 	for _, e := range events {
 		varbinds := []byte("{}")
 		if len(e.Varbinds) > 0 {
-			if b, err := json.Marshal(e.Varbinds); err == nil {
+			vb, _ := s.maskVarbinds(e.Varbinds)
+			if b, err := json.Marshal(vb); err == nil {
 				varbinds = b
 			}
 		}
 
-		msg := e.Message
-		truncated := e.Truncated
+		msg, truncated := e.Message, e.Truncated
+		if len(msg) > model.MaxEventMessageBytes {
+			msg = msg[:model.MaxEventMessageBytes]
+			truncated = true
+		}
+		app, msg := s.maskTagged(e.AppName, msg)
 		if len(msg) > model.MaxEventMessageBytes {
 			msg = msg[:model.MaxEventMessageBytes]
 			truncated = true
@@ -46,12 +55,16 @@ func (s *Store) WriteEvents(ctx context.Context, events []model.Event) (int64, e
 			e.TenantID, string(e.Kind),
 			e.SourceIP.String(), e.DeviceID, e.Hostname,
 			e.Facility, e.SeverityNum, string(e.Severity),
-			e.AppName, e.ProcID, e.MsgID,
+			app, s.maskField(e.ProcID), s.maskField(e.MsgID),
 			msg, truncated,
-			e.TrapOID, e.TrapName, varbinds,
+			e.TrapOID, e.TrapName, varbinds, rev,
 		})
 	}
 
+	// The time allowed is for the database. Masking a flood of long messages takes some of
+	// it, and a batch must not be lost because it was slow to read.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	return s.pool.CopyFrom(ctx,
 		pgx.Identifier{"events"},
 		[]string{
@@ -61,7 +74,7 @@ func (s *Store) WriteEvents(ctx context.Context, events []model.Event) (int64, e
 			"facility", "severity_num", "severity",
 			"app_name", "proc_id", "msg_id",
 			"message", "truncated",
-			"trap_oid", "trap_name", "varbinds",
+			"trap_oid", "trap_name", "varbinds", "redact_rev",
 		},
 		pgx.CopyFromRows(rows),
 	)
@@ -322,10 +335,11 @@ func (s *Store) ListEvents(ctx context.Context, tenantID int64, f model.EventFil
 	if f.Unresolved {
 		where = append(where, "e.device_id IS NULL")
 	}
-	if s := strings.TrimSpace(f.Search); s != "" {
-		args = append(args, "%"+s+"%")
+	if search := strings.TrimSpace(f.Search); search != "" {
+		args = append(args, "%"+search+"%")
 		where = append(where, fmt.Sprintf(
 			"(e.message ILIKE $%d OR e.app_name ILIKE $%d)", len(args), len(args)))
+		where = append(where, s.maskedOnly())
 	}
 
 	clause := strings.Join(where, " AND ")
@@ -388,6 +402,11 @@ func (s *Store) ListEvents(ctx context.Context, tenantID int64, f model.EventFil
 				e.Varbinds = nil
 			}
 		}
+		// Again on the way out: a collector that predates masking on the way in may still
+		// be running, and what is in the table from before may not have been reached yet.
+		e.AppName, e.Message = s.maskTagged(e.AppName, e.Message)
+		e.ProcID, e.MsgID = s.maskField(e.ProcID), s.maskField(e.MsgID)
+		e.Varbinds, _ = s.maskVarbinds(e.Varbinds)
 		out = append(out, e)
 	}
 	return out, total, rows.Err()

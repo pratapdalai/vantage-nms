@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -138,30 +139,32 @@ func PlanSnippet(body string, d *drivers.Driver, dev DeviceContext,
 		return Plan{}, ErrNothingToDo
 	}
 
-	present := lineSet(current.Lines)
-	var lines []model.PushPlanLine
-	needed := 0
+	around := surroundings(raw, d.Config.Redact)
+	lines := make([]model.PushPlanLine, len(raw))
 	for i, text := range raw {
-		op := model.PlanAdd
-		if isNegation(text, d.Config.Push.Negate) {
-			op = model.PlanRemove
+		lines[i] = model.PushPlanLine{Text: text, Around: around[i]}
+		if isIndentedLine(text) {
+			lines[i].Section = model.SectionOf(raw, i)
 		}
-		sec := model.SectionOf(raw, i)
-		if !isIndentedLine(text) {
-			// An unindented line in a snippet is both a command and, if anything is
-			// indented under it, the block those lines land in.
-			if i+1 < len(raw) && isIndentedLine(raw[i+1]) {
-				op = model.PlanSection
-			}
-			sec = ""
-		}
+	}
+	if red == nil {
+		red = NewRedactor(nil, d.Config.Redact)
+	}
+	at := place(lines, heldForPlanning(current.Lines, red), d, red)
+	needed := 0
+	for i := range lines {
+		lines[i].Op = at[i].op
 		// A line already present changes nothing, but it is still sent: entering
 		// "interface GigabitEthernet1/0/3" on a device that already has that interface
 		// is how the following lines reach it. Only the counting treats it as a no-op.
-		if op != model.PlanSection && !present[sectionKey(sec, text)] {
+		//
+		// One with a credential in it is never counted as present. Whoever may write a
+		// change may not read the device's credentials, and "nothing to do" would tell
+		// them that the one they typed is the one it has: a guess answered, without a
+		// change being made or approved.
+		if at[i].standing != standsAside && (!at[i].already || at[i].secret) {
 			needed++
 		}
-		lines = append(lines, model.PushPlanLine{Op: op, Text: text, Section: sec})
 	}
 	if needed == 0 {
 		return Plan{}, ErrNothingToDo
@@ -173,27 +176,7 @@ func PlanSnippet(body string, d *drivers.Driver, dev DeviceContext,
 	// and a configuration line does not carry that. The exact rollback is computed
 	// after the push, from the configuration captured before it against the one
 	// captured after -- which is the only moment both are facts.
-	var back []model.PushPlanLine
-	for i := len(lines) - 1; i >= 0; i-- {
-		l := lines[i]
-		switch l.Op {
-		case model.PlanSection:
-			back = append(back, l)
-		case model.PlanAdd:
-			if present[sectionKey(l.Section, l.Text)] {
-				continue // it was already there, in this block; undoing does not remove it
-			}
-			back = append(back, model.PushPlanLine{
-				Op: model.PlanRemove, Section: l.Section,
-				Text: negate(l.Text, d.Config.Push.Negate),
-			})
-		case model.PlanRemove:
-			back = append(back, model.PushPlanLine{
-				Op: model.PlanAdd, Section: l.Section,
-				Text: denegate(l.Text, d.Config.Push.Negate),
-			})
-		}
-	}
+	back := undo(lines, at, d)
 
 	return finish(plan{
 		strategy:  "snippet",
@@ -202,6 +185,77 @@ func PlanSnippet(body string, d *drivers.Driver, dev DeviceContext,
 		exactBack: false,
 		baseHash:  current.Hash,
 	}, d, dev, current, red, opts)
+}
+
+// undo estimates the commands that take a snippet back, last change first, each inside the
+// blocks it was made in. What the device already had is left out, except where leaving it
+// out would say what a credential is: see PlanSnippet.
+func undo(lines []model.PushPlanLine, at []placed, d *drivers.Driver) []model.PushPlanLine {
+	neg := d.Config.Push.Negate
+	var back []model.PushPlanLine
+	emit := func(l model.PushPlanLine, op model.PushPlanOp, text string) {
+		back = append(back, model.PushPlanLine{Op: op, Text: text, Section: l.Section, Around: l.Around})
+	}
+	kept := func(p placed) bool { return p.already && !p.secret }
+
+	if d.Config.Push.Syntax == drivers.SyntaxBlocks {
+		// The blocks have to open and close, so they stay as they are.
+		undone := false
+		for i, l := range lines {
+			switch words := strings.Fields(l.Text); {
+			case at[i].part:
+			case at[i].op == model.PlanSection:
+				emit(l, model.PlanSection, l.Text)
+			case at[i].op == model.PlanAdd && !kept(at[i]) && len(words) > 1 && words[0] == "set":
+				undone = true
+				emit(l, model.PlanRemove, l.Text[:indentOf(l.Text)]+"unset "+words[1])
+			}
+		}
+		if !undone {
+			return nil
+		}
+		return back
+	}
+
+	var in []int // the blocks the last command was put in
+	for i := len(lines) - 1; i >= 0; i-- {
+		l, p := lines[i], at[i]
+		if p.part || p.op == model.PlanSection || !p.removal && kept(p) {
+			continue
+		}
+		if verb, _, _ := strings.Cut(denegate(strings.TrimSpace(l.Text), neg), " "); verb == "default" {
+			continue // what it cleared is in the version before, and no command brings it back
+		}
+		if d.Config.Push.Syntax == drivers.SyntaxStatements {
+			// Written out from the top, so "edit" and "top" are not needed again.
+			if p.undo != "" {
+				op := model.PlanRemove
+				if p.removal {
+					op = model.PlanAdd
+				}
+				back = append(back, model.PushPlanLine{Op: op, Text: p.undo, Around: &model.LineSurroundings{}})
+			}
+			continue
+		}
+		if slices.ContainsFunc(p.blocks, func(h int) bool { return at[h].op == model.PlanAdd && !kept(at[h]) }) {
+			continue // it goes with the block it is in
+		}
+		if !slices.Equal(in, p.blocks) {
+			for _, h := range p.blocks {
+				emit(lines[h], model.PlanSection, lines[h].Text)
+			}
+			in = p.blocks
+		}
+		switch {
+		case p.removal:
+			emit(l, model.PlanAdd, denegate(l.Text, neg))
+		case p.undo != "":
+			emit(l, model.PlanRemove, p.undo)
+		default:
+			emit(l, model.PlanRemove, negate(l.Text, neg))
+		}
+	}
+	return back
 }
 
 // PlanRestore plans making a device match a stored version again.
@@ -301,6 +355,8 @@ func diffPlan(fromLines, toLines []string, d *drivers.Driver) ([]model.PushPlanL
 	}
 
 	edits, truncated := Diff(fromLines, toLines)
+	aroundFrom := surroundings(fromLines, d.Config.Redact)
+	aroundTo := surroundings(toLines, d.Config.Redact)
 
 	// A block that is gone in its entirety is removed as a block, and its children are
 	// not negated one by one inside something that is about to stop existing. Finding
@@ -325,6 +381,7 @@ func diffPlan(fromLines, toLines []string, d *drivers.Driver) ([]model.PushPlanL
 		// header is set when the block itself is being created, so the section line is
 		// an addition rather than navigation.
 		header  string
+		around  *model.LineSurroundings
 		removes []model.PushPlanLine
 		adds    []model.PushPlanLine
 	}
@@ -345,11 +402,14 @@ func diffPlan(fromLines, toLines []string, d *drivers.Driver) ([]model.PushPlanL
 			continue
 		}
 		var section string
+		var opener *model.LineSurroundings
 		switch e.Op {
 		case model.DiffAdd:
 			section = model.SectionOf(toLines, e.NewNo-1)
+			opener = aroundTo[sectionStart(toLines, e.NewNo-1)]
 		case model.DiffRemove:
 			section = model.SectionOf(fromLines, e.OldNo-1)
+			opener = aroundFrom[sectionStart(fromLines, e.OldNo-1)]
 		}
 		if !isIndentedLine(e.Text) {
 			// An unindented line belongs to the top level, not to the block it opens.
@@ -366,13 +426,16 @@ func diffPlan(fromLines, toLines []string, d *drivers.Driver) ([]model.PushPlanL
 				// everything under it.
 				g := at("")
 				g.removes = append(g.removes, model.PushPlanLine{
-					Op: model.PlanRemove, Text: negate(e.Text, neg),
+					Op: model.PlanRemove, Text: negate(e.Text, neg), Around: aroundFrom[e.OldNo-1],
 				})
 				continue
 			}
 			g := at(section)
+			if g.around == nil {
+				g.around = opener
+			}
 			g.removes = append(g.removes, model.PushPlanLine{
-				Op: model.PlanRemove, Section: section, Text: negate(e.Text, neg),
+				Op: model.PlanRemove, Section: section, Text: negate(e.Text, neg), Around: aroundFrom[e.OldNo-1],
 			})
 
 		case model.DiffAdd:
@@ -380,12 +443,15 @@ func diffPlan(fromLines, toLines []string, d *drivers.Driver) ([]model.PushPlanL
 				// The block header of a block being created. Recorded as the group's
 				// header so the children land inside it.
 				g := at(sectionName(e.Text))
-				g.header = e.Text
+				g.header, g.around = e.Text, aroundTo[e.NewNo-1]
 				continue
 			}
 			g := at(section)
+			if g.around == nil {
+				g.around = opener
+			}
 			g.adds = append(g.adds, model.PushPlanLine{
-				Op: model.PlanAdd, Section: section, Text: e.Text,
+				Op: model.PlanAdd, Section: section, Text: e.Text, Around: aroundTo[e.NewNo-1],
 			})
 		}
 	}
@@ -399,13 +465,13 @@ func diffPlan(fromLines, toLines []string, d *drivers.Driver) ([]model.PushPlanL
 		switch {
 		case g.header != "":
 			out = append(out, model.PushPlanLine{
-				Op: model.PlanSection, Text: g.header, Section: name,
+				Op: model.PlanSection, Text: g.header, Section: name, Around: g.around,
 			})
 		case name != "":
 			// Navigation into an existing block, so that the changes under it land
 			// there. Sent, but not counted as a change.
 			out = append(out, model.PushPlanLine{
-				Op: model.PlanSection, Text: name, Section: name,
+				Op: model.PlanSection, Text: name, Section: name, Around: g.around,
 			})
 		}
 		// Removals before additions, within the block. See the file comment: the other
@@ -481,10 +547,9 @@ func finish(p plan, d *drivers.Driver, dev DeviceContext, current Prepared,
 		for _, s := range secs {
 			touched[s] = true
 		}
-		for _, l := range disp.Lines {
-			if l.Op == model.PlanControl {
-				continue
-			}
+		// Asked of the commands and not of their rendering, where a masked word would
+		// make a section unrecognisable.
+		for _, l := range p.body {
 			if touched[l.Section] || touched[sectionName(l.Text)] {
 				disp.Notes = append(disp.Notes, model.NoteManagement)
 				disp.Risk = disp.Risk.Worse(model.RiskDangerous)
@@ -602,50 +667,119 @@ func substitute(cmd string, opts model.PushOptions, session string) string {
 // certificate into one token, so an index into the redacted configuration is not an
 // index into the raw one. Redacting the plan itself is both simpler and exactly right.
 func redactLines(in []model.PushPlanLine, red *Redactor, negate string) []model.PushPlanLine {
+	out, _ := redactPlanLines(in, red, negate)
+	return out
+}
+
+// redactPlanLines is redactLines, returning what was masked as well.
+func redactPlanLines(in []model.PushPlanLine, red *Redactor, negate string) ([]model.PushPlanLine, []Secret) {
 	out := make([]model.PushPlanLine, len(in))
 	copy(out, in)
+	whole := true
+	for i := range out {
+		out[i].Around = nil
+		whole = whole && in[i].Around != nil
+	}
 	if red == nil {
-		return out
+		return out, nil
 	}
 	// The negation is taken off before matching and put back afterwards.
 	//
-	// Every redaction rule is anchored at the start of the line -- "^\s*snmp-server
-	// community (\S+)" -- so "no snmp-server community s3cr3t RO" matches none of
-	// them. That is not a corner case: the rollback for a snippet is built by negating
-	// every line it added, so a change that set a community, a key or a password
-	// produced a rollback plan carrying it in clear, rendered to every reader of the
-	// job. Found by the harness, which pushes a known credential and greps every
+	// Many credentials are recognised by the command they are in, and a command is
+	// recognised by how its line starts, so "no snmp-server community s3cr3t RO" has to
+	// be read without its "no". That is not a corner case: the rollback for a snippet is
+	// built by negating every line it added, so a change that set a community, a key or a
+	// password produced a rollback plan carrying it in clear, rendered to every reader of
+	// the job. Found by the harness, which pushes a known credential and greps every
 	// response for it.
-	prefix := make([]string, len(in))
+	//
+	// The indentation stays where it is. It is what says that " key 4471" is inside a
+	// RADIUS server, where 4471 is the credential, and not inside a key chain, where it
+	// is a number.
 	texts := make([]string, len(in))
+	within := make([]string, len(in))
+	at := make([]int, len(in))
 	for i, l := range in {
-		texts[i] = l.Text
-		if negate != "" {
-			trimmed := strings.TrimLeft(l.Text, " \t")
-			if strings.HasPrefix(trimmed, negate) {
-				indent := l.Text[:len(l.Text)-len(trimmed)]
-				prefix[i] = indent + negate
-				texts[i] = strings.TrimPrefix(trimmed, negate)
-			}
+		texts[i], within[i], at[i] = l.Text, l.Section, -1
+		if negate == "" {
+			continue
+		}
+		trimmed := strings.TrimLeft(l.Text, " \t")
+		if strings.HasPrefix(trimmed, negate) {
+			at[i] = len(l.Text) - len(trimmed)
+			texts[i] = l.Text[:at[i]] + strings.TrimPrefix(trimmed, negate)
 		}
 	}
-	masked, _ := red.Redact(texts)
+	var (
+		masked []string
+		found  []Secret
+	)
+	if whole {
+		for i, text := range texts {
+			shown, secrets := red.redactIn(text, contextOf(in[i].Around, text))
+			for k := range secrets {
+				secrets[k].Line, secrets[k].first = i, firstWord(text)
+			}
+			masked, found = append(masked, shown), append(found, secrets...)
+		}
+	} else {
+		// A plan stored before lines carried their surroundings.
+		masked, found = red.redactWithin(texts, within)
+	}
 	// Redact returns one line per input for line rules; a block rule can shorten the
 	// slice, and a plan line is not a block, so a length change means something
-	// unexpected and the safe response is to mask nothing rather than to mismatch
+	// unexpected and the safe response is to show none of it rather than to mismatch
 	// texts with operations.
 	if len(masked) != len(in) {
 		for i := range out {
 			out[i].Text = "[redacted]"
+			out[i].Section = ""
 			out[i].Secret = true
 		}
-		return out
+		return out, found
+	}
+	// A block can be named by a credential: "community <string> {" opens one. Where the
+	// line that opens it is in the plan too, it has just been masked, knowing what it is
+	// inside of; its name alone does not say that.
+	sections := map[string]string{}
+	for i, shown := range masked {
+		if LineHasSecret(shown) {
+			sections[sectionName(texts[i])] = sectionName(shown)
+		}
 	}
 	for i := range out {
-		out[i].Text = prefix[i] + masked[i]
+		if at[i] >= 0 {
+			masked[i] = masked[i][:at[i]] + negate + masked[i][at[i]:]
+		}
+		out[i].Text = masked[i]
 		out[i].Secret = LineHasSecret(out[i].Text)
+
+		if sec := in[i].Section; sec != "" {
+			shown, ok := sections[sec]
+			if !ok && in[i].Around != nil {
+				// Where it is not, the line knows what its block was inside of.
+				within := in[i].Around.Within
+				for k := range within {
+					if sectionName(within[k]) == strings.ToLower(sec) {
+						masked, _ := red.redactIn(sec, lineContext{
+							parents: append(within[:k:k], within[k+1:]...), text: sec})
+						ok, shown = LineHasSecret(masked), masked
+						break
+					}
+				}
+			}
+			if !ok {
+				// Its brace was taken off, and is part of how it is recognised.
+				if shown, _ = red.redactLine(sec); shown == sec {
+					shown, _ = red.redactLine(sec + " {")
+					shown = strings.TrimSuffix(shown, " {")
+				}
+				sections[sec] = shown
+			}
+			out[i].Section = shown
+		}
 	}
-	return out
+	return out, found
 }
 
 // --- Variables ----------------------------------------------------------------
@@ -706,8 +840,21 @@ func Substitute(body string, dev DeviceContext, vars map[string]string) (string,
 	if bad != nil {
 		return "", bad
 	}
+	// Copied off a screen, where the credentials are masked. A device would take the
+	// token for the credential, and nobody could then log in to be told why.
+	if secretSpanRe.MatchString(out) || copiedMaskRe.MatchString(out) {
+		return "", ErrMaskedText
+	}
 	return out, nil
 }
+
+// copiedMaskRe is the other things this product shows in place of a credential.
+var copiedMaskRe = regexp.MustCompile(`\[(?:redacted|masked|message withheld: [^\]]*)\]`)
+
+// ErrMaskedText is returned for a body or a value holding one of this product's own
+// tokens where a credential belongs.
+var ErrMaskedText = errors.New(
+	"this text holds a masked credential, such as [secret:...] or [redacted], which was copied from a screen and is not what a device needs; put the credential itself in its place")
 
 // --- Small helpers --------------------------------------------------------------
 
@@ -724,36 +871,15 @@ func splitBody(body string) []string {
 	return out
 }
 
-// lineSet records which lines a configuration already holds, QUALIFIED BY THE BLOCK
-// THEY ARE IN.
-//
-// The section matters, and leaving it out was a real defect rather than a refinement.
-// A flat set said that " shutdown" was already present on an IOS-XE switch -- because
-// "interface Vlan1" is shut on nearly every one of them -- and so a snippet shutting
-// down GigabitEthernet1/0/2 planned to nothing, was reported as "already correct", and
-// the interface stayed up. The product declined to make a change and told the operator
-// the device already matched. Every short configuration command has this shape:
-// "shutdown", "no ip address", "switchport mode access", "description x" -- they mean
-// nothing at all without the block above them.
-//
-// Top-level lines carry an empty section, which is correct: "hostname core1" is not in
-// a block, and two of them cannot be in different ones.
-func lineSet(lines []string) map[string]bool {
-	m := make(map[string]bool, len(lines))
-	for i, l := range lines {
-		m[sectionKey(model.SectionOf(lines, i), l)] = true
-	}
-	return m
-}
-
-// sectionKey is the key lineSet is read with: the block, then the line. The separator
-// cannot appear in a configuration line, so no pair of (section, line) can collide
-// with another.
-func sectionKey(section, line string) string {
-	return section + "\x00" + strings.TrimRight(line, " \t")
-}
-
 func isIndentedLine(s string) bool { return s != "" && (s[0] == ' ' || s[0] == '\t') }
+
+// sectionStart is the line that opens the block SectionOf names.
+func sectionStart(lines []string, i int) int {
+	for i > 0 && (isIndentedLine(lines[i]) || strings.TrimSpace(lines[i]) == "") {
+		i--
+	}
+	return i
+}
 
 // sectionName is a block header reduced to the name a child's SectionOf would return,
 // so the two can be compared.

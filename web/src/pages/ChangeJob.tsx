@@ -511,6 +511,12 @@ function TaskCard({ task, job }: { task: PushTask; job: PushJob }) {
       </header>
 
       <div className="card-body stack-sm">
+        {task.withheld && (
+          <Banner tone="warn">
+            The plan and transcript were stored under older masking rules and could not be
+            masked again, so they are not shown. The server log says why.
+          </Banner>
+        )}
         {task.reason && <p className="field-hint">{task.reason}</p>}
         {task.error && <Banner tone="error">{task.error}</Banner>}
 
@@ -593,7 +599,8 @@ function TaskCard({ task, job }: { task: PushTask; job: PushJob }) {
             <summary>Session transcript</summary>
             {loadingText ? <Spinner /> : (
               <pre className="mono transcript">
-                {transcript === '' ? 'No transcript was kept.' : transcript}
+                {transcript !== '' ? transcript
+                  : task.withheld ? 'Not shown; see above.' : 'No transcript was kept.'}
               </pre>
             )}
             <p className="field-hint">

@@ -1089,6 +1089,8 @@ export interface PushVerification {
   residual?: PushPlanLine[] | null
   residual_adds: number
   residual_removes: number
+  /** Lines sent that the configuration read back says nothing about, either way. */
+  unclear?: number
   reason?: string
 }
 
@@ -1103,6 +1105,8 @@ export interface PushTemplate {
   secrets: number
   risk: PushRisk
   variables?: string[] | null
+  // The body is masked under older rules and could not be masked again, so it is empty.
+  withheld?: boolean
   created_by?: string
   created_at: string
   updated_at: string
@@ -1136,6 +1140,7 @@ export interface PushJob {
   devices_blocked: number
   devices_skipped: number
   error?: string
+  withheld?: boolean
 }
 
 export interface PushTask {
@@ -1160,6 +1165,7 @@ export interface PushTask {
   finished_at?: string
   error?: string
   reason?: string
+  withheld?: boolean
 }
 
 export interface PushPlatform {
@@ -1798,6 +1804,16 @@ export interface ConfigSummary {
   host_key_alerts: number
 }
 
+// What is stored and not shown, because it was masked under older rules and has not been
+// masked again yet.
+export interface MaskingBacklog {
+  versions: number
+  devices: number
+  templates: number
+  jobs: number
+  tasks: number
+}
+
 export type DiffOp = '=' | '+' | '-'
 
 export interface DiffLine {
@@ -2052,7 +2068,9 @@ export const api = {
     redaction_baseline_rules: number
     secret_classes: string[]
     scheduler_enabled: boolean
+    masking: { revision: number; waiting: MaskingBacklog; total: number }
   }>('/config/summary'),
+  remaskConfigs: () => post<{ queued: MaskingBacklog; note: string }>('/config/remask', {}),
   configState: (f: { health?: string; platform?: string; q?: string } = {}) => {
     const p = new URLSearchParams()
     if (f.health) p.set('health', f.health)
@@ -2078,7 +2096,7 @@ export const api = {
     get<{ diff: ConfigDiff; device: { id: number; hostname: string }; kind: ConfigKind }>(
       `/config/diff?to=${to}${from ? `&from=${from}` : ''}`),
   configSearch: (pattern: string, kind: ConfigKind = 'running') =>
-    get<{ matches: ConfigMatch[] | null; count: number; devices: number; note: string }>(
+    get<{ matches: ConfigMatch[] | null; count: number; devices: number; not_searched: number; note: string }>(
       `/config/search?pattern=${encodeURIComponent(pattern)}&kind=${kind}`),
   backupNow: (id: number) =>
     post<{ device_id: number; outcome?: BackupOutcome; ran?: boolean; queued?: boolean }>(

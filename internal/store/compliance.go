@@ -575,7 +575,9 @@ func (s *Store) LatestConfigs(ctx context.Context, tenantID int64, kind model.Co
 	return out, rows.Err()
 }
 
-// ConfigTexts returns the redacted rendering of several versions at once.
+// ConfigTexts returns the redacted rendering of several versions at once. One whose
+// rendering is out of date -- see ErrNotMasked -- is left out, so a caller has to notice
+// the absence rather than be handed text it must not use.
 func (s *Store) ConfigTexts(ctx context.Context, tenantID int64, ids []int64) (map[int64]string, error) {
 	out := map[int64]string{}
 	if len(ids) == 0 {
@@ -583,7 +585,7 @@ func (s *Store) ConfigTexts(ctx context.Context, tenantID int64, ids []int64) (m
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, redacted FROM config_versions
-		 WHERE tenant_id = $1 AND id = ANY($2)`, tenantID, ids)
+		 WHERE tenant_id = $1 AND id = ANY($2) AND redact_rev >= $3`, tenantID, ids, model.RedactRev)
 	if err != nil {
 		return nil, fmt.Errorf("configuration texts: %w", err)
 	}
@@ -1272,13 +1274,18 @@ func (s *Store) ListDeviceCompliance(ctx context.Context, tenantID, deviceID int
 }
 
 // ConfigTextAndHash returns a version's redacted rendering with the hash it currently
-// has, so a caller can tell whether line numbers counted earlier still describe it.
+// has, so a caller can tell whether line numbers counted earlier still describe it. It
+// returns ErrNotMasked, and no text, for a rendering made under older masking rules.
 func (s *Store) ConfigTextAndHash(ctx context.Context, tenantID, id int64) (text, hash string, err error) {
+	var rev int
 	err = s.pool.QueryRow(ctx, `
-		SELECT redacted, content_hash FROM config_versions
-		 WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&text, &hash)
+		SELECT redacted, content_hash, redact_rev FROM config_versions
+		 WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&text, &hash, &rev)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", ErrNotFound
+	}
+	if err == nil && rev < model.RedactRev {
+		return "", "", ErrNotMasked
 	}
 	return text, hash, err
 }

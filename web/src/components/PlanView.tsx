@@ -173,6 +173,13 @@ export function VerificationCard({ v }: { v: PushVerification }) {
             ? 'The configuration was read back over a new connection and holds what was intended.'
             : verdictOf(v)}
       </div>
+      {v.checked && !!v.unclear && (
+        <p className="muted">
+          The configuration does not show whether {v.unclear} of the lines sent took
+          effect: a default the device leaves out, a credential it stores in another form,
+          or a command that is not part of a configuration.
+        </p>
+      )}
       {v.residual && v.residual.length > 0 && (
         <>
           <h4>What still differs</h4>

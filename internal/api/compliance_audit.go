@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
+	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/model"
 	"github.com/pratapdalai/vantage-nms/internal/store"
 )
@@ -141,8 +142,10 @@ func (g credentialGate) refusal() string {
 
 // auditRule is a rule as the audit log keeps it: what it checks, in full, because "one
 // rule was changed" does not say whether the control still exists. Candidate credentials
-// are counted and never listed. The log is exported too.
-func auditRule(r model.ComplianceRule) map[string]any {
+// are counted and never listed, and one written into a pattern is taken out of it. The
+// log is exported too.
+func auditRule(r model.ComplianceRule, reg *drivers.Registry) map[string]any {
+	r = devconf.HideRuleCredentials(r, reg)
 	out := map[string]any{"kind": string(r.Kind)}
 	if r.Pattern != "" {
 		out["pattern"] = r.Pattern
@@ -162,8 +165,8 @@ func auditRule(r model.ComplianceRule) map[string]any {
 	return out
 }
 
-func namedAuditRule(r model.ComplianceRule) map[string]any {
-	out := auditRule(r)
+func namedAuditRule(r model.ComplianceRule, reg *drivers.Registry) map[string]any {
+	out := auditRule(r, reg)
 	out["name"] = r.Name
 	return out
 }
@@ -175,7 +178,7 @@ func namedAuditRule(r model.ComplianceRule) map[string]any {
 // breaks it, or changing a pattern so that it can never match, turns a violation into a
 // clean report without touching the network -- and neither shows in a count of rules or
 // in the words "1 named device".
-func auditPolicyChange(detail map[string]any, was *model.CompliancePolicy, now model.CompliancePolicy) {
+func auditPolicyChange(detail map[string]any, was *model.CompliancePolicy, now model.CompliancePolicy, reg *drivers.Registry) {
 	detail["selector"] = now.Selector
 
 	before := map[string]model.ComplianceRule{}
@@ -209,12 +212,13 @@ func auditPolicyChange(detail map[string]any, was *model.CompliancePolicy, now m
 		k := strings.ToLower(r.Name)
 		old, had := before[k]
 		if !had {
-			added = append(added, namedAuditRule(r))
+			added = append(added, namedAuditRule(r, reg))
 			continue
 		}
 		delete(before, k)
-		a, b := auditRule(old), auditRule(r)
-		sameWords := credentialQuestion(model.CompliancePolicy{}, old) == credentialQuestion(model.CompliancePolicy{}, r)
+		a, b := auditRule(old, reg), auditRule(r, reg)
+		sameWords := credentialQuestion(model.CompliancePolicy{}, old) == credentialQuestion(model.CompliancePolicy{}, r) &&
+			old.Pattern == r.Pattern && old.Within == r.Within
 		if marshalled(a) == marshalled(b) && sameWords {
 			continue
 		}
@@ -228,7 +232,7 @@ func auditPolicyChange(detail map[string]any, was *model.CompliancePolicy, now m
 	if was != nil {
 		for _, r := range was.Rules { // in the policy's own order, not the map's
 			if _, gone := before[strings.ToLower(r.Name)]; gone {
-				removed = append(removed, namedAuditRule(r))
+				removed = append(removed, namedAuditRule(r, reg))
 			}
 		}
 	}

@@ -840,6 +840,81 @@ expect "the configuration endpoints need a session" 401
 CODE="$(curl -s -o "$BODY" -w '%{http_code}' "${BASE}/config/versions/${VER1}/raw")"
 expect "and so, emphatically, does the unredacted download" 401
 
+say "18b. What an earlier version stored in the open"
+
+# Better masking rules protect the next capture. The copies made before them say what
+# they said, in a column every signed-in user can read, for as long as history is kept.
+# So a rendering made under older rules is withheld until it has been made again.
+NEWEST="$(sql "SELECT id FROM config_versions WHERE device_id = ${DIST} AND kind = 'running' ORDER BY version_no DESC LIMIT 1")"
+HASH_NOW="$(sql "SELECT content_hash FROM config_versions WHERE id = ${NEWEST}")"
+make_old() { # <version id>: what it would hold had an earlier version stored it
+  sql "UPDATE config_versions SET redact_rev = 0, content_hash = md5(id::text),
+         redacted = redacted || E'\nsnmp-server community s3cr3tRW RW' WHERE id = $1" >/dev/null
+}
+count_versions() { sql "SELECT count(*) FROM config_versions WHERE device_id = ${DIST}"; }
+
+make_old "$NEWEST"
+make_old "$VER1"
+HELD="$(count_versions)"
+eq "the readable column holds a credential again" "t" \
+   "SELECT redacted LIKE '%community s3cr3tRW%' FROM config_versions WHERE id = ${NEWEST}"
+req GET "/config/versions/${NEWEST}" "" "$VIEWER_COOKIES"
+expect "a viewer opens that version" 200
+leaks "what they are served"
+has 'snmp-server community \[secret:community:' && ok "which is the configuration, masked again" \
+  || bad "the text was lost: $(head -c 200 "$BODY")"
+eq "and stored, as a capture today would have it" "$HASH_NOW" \
+   "SELECT content_hash FROM config_versions WHERE id = ${NEWEST}"
+make_old "$NEWEST"
+req GET "/config/search?pattern=s3cr3tRW" "" "$VIEWER_COOKIES"
+[ "$CODE" = "200" ] && [ "$(num count)" = "0" ] && [ "$(num not_searched)" = "0" ] \
+  && ok "a search does not find it, and says every device was searched" \
+  || bad "search: HTTP $CODE $(head -c 200 "$BODY")"
+make_old "$NEWEST"
+backup_now "$DIST"
+[ "$OUTCOME" = "unchanged" ] && [ "$(count_versions)" = "$HELD" ] \
+  && ok "the next capture does not take better masking for a change to the device" \
+  || bad "an untouched device was recorded as ${OUTCOME}, $(count_versions) versions where there were ${HELD}"
+
+req POST /config/remask '{}' "$VIEWER_COOKIES"
+expect "a viewer may not ask for everything to be masked again" 403
+make_old "$NEWEST"
+req POST /config/remask '{}'
+expect "an administrator may, after adding a pattern to a driver" 202
+settle() {
+  for _ in $(seq 1 60); do
+    req GET /config/summary
+    [ "$(num total)" = "0" ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+settle && ok "and it is all done within the half minute" || bad "still waiting: $(grep -oE '"masking":.*' "$BODY" | head -c 200)"
+eq "nothing in the history shows it" 0 "SELECT count(*) FROM config_versions WHERE redacted LIKE '%s3cr3tRW%'"
+sleep 1
+eq "the audit log names the device whose credential had been readable" "t" \
+   "SELECT count(*) > 0 FROM audit_log WHERE action = 'config.remask'
+      AND (detail->>'credentials_exposed')::int > 0 AND detail->'devices' ? (SELECT hostname FROM devices WHERE id = ${DIST})"
+eq "and not the credential" 0 "SELECT count(*) FROM audit_log WHERE detail::text LIKE '%s3cr3tRW%'"
+eq "and who asked" 1 "SELECT count(*) FROM audit_log WHERE action = 'config.remask_request' AND actor = '${EMAIL}'"
+
+note "One whose sealed original cannot be opened: the key that sealed it is gone."
+sql "CREATE TABLE harness_body AS SELECT id, body_enc FROM config_versions WHERE id = ${NEWEST}" >/dev/null
+make_old "$NEWEST"
+sql "UPDATE config_versions SET body_enc = '\\x00' WHERE id = ${NEWEST}" >/dev/null
+req GET "/config/versions/${NEWEST}" "" "$VIEWER_COOKIES"
+expect "it is not shown" 503
+leaks "the refusal"
+has 'older masking rules' && ok "which says why" || bad "$(head -c 200 "$BODY")"
+req GET "/config/search?pattern=hostname"
+[ "$(num not_searched)" = "1" ] && ok "and a search says one device was not looked at" \
+  || bad "not_searched = $(num not_searched)"
+sql "UPDATE config_versions v SET body_enc = h.body_enc FROM harness_body h WHERE h.id = v.id" >/dev/null
+sql "DROP TABLE harness_body" >/dev/null
+req POST /config/remask '{}'
+settle && ok "once it can be opened, asking again brings it back" || bad "it stayed withheld"
+eq "as it was" "$HASH_NOW" "SELECT content_hash FROM config_versions WHERE id = ${NEWEST}"
+
 say "19. Turning it off, and the trail that leaves"
 
 req POST "/devices/${ACC}/config/enabled" '{"enabled":false}'

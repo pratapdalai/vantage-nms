@@ -583,6 +583,22 @@ func isSectionOpener(cmd string) bool {
 
 func isIndented(s string) bool { return s != "" && (s[0] == ' ' || s[0] == '\t') }
 
+// addTopLevel adds lines at the end of a configuration, which on the platforms that close
+// one with "end" is the line before it. Nothing after that line is configuration.
+func addTopLevel(lines []string, add ...string) []string {
+	at := len(lines)
+	for at > 0 && strings.TrimSpace(lines[at-1]) == "" {
+		at--
+	}
+	if at == 0 || strings.TrimSpace(lines[at-1]) != "end" {
+		return append(lines, add...)
+	}
+	at--
+	out := append([]string{}, lines[:at]...)
+	out = append(out, add...)
+	return append(out, lines[at:]...)
+}
+
 // applyConfigLine edits the running configuration the way a device would.
 func (d *Device) applyConfigLine(cmd, section string) {
 	d.mu.Lock()
@@ -604,7 +620,7 @@ func (d *Device) applyConfigLine(cmd, section string) {
 	if section == "" && isSectionOpener(trimmed) {
 		// Opening a block that may not exist yet. A device creates it; so does this.
 		if indexOfLine(lines, trimmed) < 0 {
-			lines = append(lines, trimmed)
+			lines = addTopLevel(lines, trimmed)
 			d.running = strings.Join(lines, "\n")
 			d.Running = d.running
 			d.changed = true
@@ -618,12 +634,12 @@ func (d *Device) applyConfigLine(cmd, section string) {
 	}
 	if section == "" {
 		if indexOfLine(lines, want) < 0 {
-			lines = append(lines, want)
+			lines = addTopLevel(lines, want)
 		}
 	} else {
 		at := indexOfLine(lines, section)
 		if at < 0 {
-			lines = append(lines, section, want)
+			lines = addTopLevel(lines, section, want)
 		} else {
 			end := blockEnd(lines, at)
 			if indexWithin(lines, at+1, end, want) < 0 {
@@ -1088,6 +1104,11 @@ func generate(platform, hostname string) string {
 			"                address 10.10.0.2/30;",
 			"            }",
 			"        }",
+			"    }",
+			"}",
+			"snmp {",
+			"    community public {",
+			"        authorization read-only;",
 			"    }",
 			"}",
 			"protocols {",

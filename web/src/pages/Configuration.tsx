@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   api, type ConfigDiff, type ConfigKind, type ConfigMatch, type ConfigState,
-  type ConfigSummary, type ConfigVersion, type User,
+  type ConfigSummary, type ConfigVersion, type MaskingBacklog, type User,
 } from '../lib/api'
 import { Banner, Card, Empty, Spinner, Stat } from '../components/Primitives'
 import { ConfigHealthBadge, DiffView, RedactedText, UnsavedBadge } from '../components/ConfigView'
@@ -37,6 +37,7 @@ export function ConfigurationPage({ user }: { user: User }) {
   const [summary, setSummary] = useState<ConfigSummary | null>(null)
   const [scheduled, setScheduled] = useState(true)
   const [baselineRules, setBaselineRules] = useState(0)
+  const [waiting, setWaiting] = useState<MaskingBacklog | null>(null)
   const [error, setError] = useState('')
 
   // Three states, not two: open-and-loading is its own, or clicking a row in the change
@@ -53,6 +54,7 @@ export function ConfigurationPage({ user }: { user: User }) {
         setSummary(r.summary)
         setScheduled(r.scheduler_enabled)
         setBaselineRules(r.redaction_baseline_rules)
+        setWaiting(r.masking.total > 0 ? r.masking.waiting : null)
         setError('')
       })
       .catch((e) => setError(e.message))
@@ -111,6 +113,8 @@ export function ConfigurationPage({ user }: { user: User }) {
           which it was.
         </Banner>
       )}
+
+      {waiting && <MaskingBanner waiting={waiting} />}
 
       <div className="grid grid-4">
         <Stat
@@ -185,6 +189,8 @@ export function ConfigurationPage({ user }: { user: User }) {
       {tab === 'changes' && <ChangesView onOpenDiff={openDiff} />}
       {tab === 'search' && <SearchView />}
 
+      {user.role === 'admin' && <MaskAgain onQueued={loadSummary} />}
+
       {diffOpen && (
         <div
           className="drawer-backdrop"
@@ -228,6 +234,65 @@ export function ConfigurationPage({ user }: { user: User }) {
           turn one off.
         </p>
       )}
+    </div>
+  )
+}
+
+/* Shown only while something is withheld. On a working node that is the few minutes after
+ * an upgrade; if it does not go away, the text is sealed under a key this node lacks. */
+function MaskingBanner({ waiting }: { waiting: MaskingBacklog }) {
+  const parts = [
+    [waiting.versions, 'configuration version'],
+    [waiting.templates, 'template'],
+    [waiting.jobs + waiting.tasks, 'change record'],
+  ].filter(([n]) => (n as number) > 0)
+    .map(([n, what]) => `${n} ${what}${n === 1 ? '' : 's'}`)
+  return (
+    <Banner tone="warn">
+      {parts.join(', ')} still to be masked again under the current rules. Each is
+      hidden until then, or masked first when somebody opens it. If this number stops
+      falling, the server log says why.
+    </Banner>
+  )
+}
+
+function MaskAgain({ onQueued }: { onQueued: () => void }) {
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
+  const [error, setError] = useState('')
+
+  const run = async () => {
+    if (!window.confirm(
+      'Mask every stored configuration, template, change and event message again?\n\n'
+      + 'Configurations, templates and changes are hidden until each has been done, which on '
+      + 'a large estate can take a while. Event messages have no sealed original, so what is '
+      + 'masked in one cannot be brought back.',
+    )) return
+    setBusy(true)
+    setNote('')
+    setError('')
+    try {
+      const { queued: q } = await api.remaskConfigs()
+      setNote(`Queued ${q.versions} configuration version${q.versions === 1 ? '' : 's'}, `
+        + `${q.templates} template${q.templates === 1 ? '' : 's'} and `
+        + `${q.jobs + q.tasks} change record${q.jobs + q.tasks === 1 ? '' : 's'}.`)
+      onQueued()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'It could not be queued')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="row row-wrap" style={{ gap: 10 }}>
+      <button className="btn btn-sm" onClick={() => void run()} disabled={busy}>
+        {busy ? 'Queueing…' : 'Mask everything again'}
+      </button>
+      <span className="card-note">
+        {note || 'Needed after you add a masking pattern to a driver file and restart every collector. An upgrade does it by itself.'}
+      </span>
+      {error && <Banner tone="error">{error}</Banner>}
     </div>
   )
 }
@@ -517,7 +582,7 @@ function SearchView() {
   const [pattern, setPattern] = useState('')
   const [kind, setKind] = useState<ConfigKind>('running')
   const [result, setResult] = useState<
-    { matches: ConfigMatch[]; devices: number; note: string } | null
+    { matches: ConfigMatch[]; devices: number; notSearched: number; note: string } | null
   >(null)
   const [searching, setSearching] = useState(false)
   const [error, setError] = useState('')
@@ -528,7 +593,7 @@ function SearchView() {
     setError('')
     try {
       const r = await api.configSearch(pattern.trim(), kind)
-      setResult({ matches: r.matches ?? [], devices: r.devices, note: r.note })
+      setResult({ matches: r.matches ?? [], devices: r.devices, notSearched: r.not_searched, note: r.note })
     } catch (e) {
       setResult(null)
       setError(e instanceof Error ? e.message : 'Search failed')
@@ -581,10 +646,18 @@ function SearchView() {
 
       {error && <Banner tone="error">{error}</Banner>}
 
+      {result && result.notSearched > 0 && (
+        <Banner tone="warn">
+          {result.notSearched} device{result.notSearched === 1 ? ' was' : 's were'} not
+          searched: {result.notSearched === 1 ? 'its' : 'their'} newest configuration could
+          not be masked under the current rules, so it is hidden. The server log says why.
+        </Banner>
+      )}
+
       {result && (
         result.matches.length === 0 ? (
           <Empty title="No matches">
-            Nothing in the newest {kind} configuration of any device matches that pattern.
+            Nothing in the newest {kind} configuration of any device searched matches that pattern.
           </Empty>
         ) : (
           <>

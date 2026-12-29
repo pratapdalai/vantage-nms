@@ -261,6 +261,10 @@ type PushSpec struct {
 	// "delete " on Junos. Only read when Restore is "diff".
 	Negate string `yaml:"negate,omitempty"`
 
+	// Syntax is one of the Syntax constants: how the platform says what a command is
+	// inside of. Planning and verifying a snippet both turn on it.
+	Syntax string `yaml:"syntax,omitempty"`
+
 	// Confirm is one of the ConfirmMode constants.
 	Confirm string `yaml:"confirm,omitempty"`
 	// ConfirmEnter replaces Enter when the push is being made with a timer.
@@ -285,6 +289,16 @@ type PushSpec struct {
 
 	compiledErrors []*regexp.Regexp
 }
+
+const (
+	// SyntaxIndented is blocks entered by a command and shown by indentation.
+	SyntaxIndented = "indented"
+	// SyntaxBlocks is FortiOS: config, edit, next, end.
+	SyntaxBlocks = "blocks"
+	// SyntaxStatements is Junos: a change is "set" and "delete" with a whole path, and the
+	// configuration is shown in braces.
+	SyntaxStatements = "statements"
+)
 
 // RedactSpec masks a secret in one line, or a block of them.
 type RedactSpec struct {
@@ -706,6 +720,14 @@ func compilePushSpec(d *Driver) error {
 		}
 	default:
 		return fmt.Errorf("driver %s: unknown restore strategy %q", d.Key, p.Restore)
+	}
+
+	switch p.Syntax {
+	case "":
+		p.Syntax = SyntaxIndented
+	case SyntaxIndented, SyntaxBlocks, SyntaxStatements:
+	default:
+		return fmt.Errorf("driver %s: unknown push syntax %q", d.Key, p.Syntax)
 	}
 
 	switch p.Confirm {
