@@ -53,7 +53,12 @@ func newScrubber(raw, shown []model.PushPlanLine, values []Secret, extra []drive
 	s := &scrubber{commands: map[string]string{}, rest: rest}
 	if len(raw) == len(shown) {
 		for i := range raw {
-			s.commands[strings.TrimSpace(raw[i].Text)] = strings.TrimSpace(shown[i].Text)
+			// The same words can be a credential in one block and none in another. Where
+			// a command came from is not known here, so it is masked wherever it is.
+			cmd := strings.TrimSpace(raw[i].Text)
+			if have, ok := s.commands[cmd]; !ok || have == cmd {
+				s.commands[cmd] = strings.TrimSpace(shown[i].Text)
+			}
 		}
 	}
 	seen := map[string]bool{}

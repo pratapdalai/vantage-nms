@@ -86,6 +86,7 @@ type Applier struct {
 	// recognise.
 	scrub *scrubber
 
+	entered string // the last command on the way into configuration mode
 	tr      strings.Builder
 	sent    int
 	armed   bool
@@ -103,6 +104,9 @@ func NewApplier(sess *Session, d *drivers.Driver, sessionName string, opts model
 		if scrub, err = newScrubber(nil, nil, nil, d.Config.Redact); err != nil {
 			return nil, err
 		}
+	}
+	if sess != nil {
+		sess.proceed = d.AsksToProceed
 	}
 	return &Applier{sess: sess, d: d, session: sessionName, opts: opts, scrub: scrub}, nil
 }
@@ -133,6 +137,7 @@ func (a *Applier) Apply(ctx context.Context, p Plan) error {
 		enter = push.ConfirmEnter
 	}
 	for _, c := range enter {
+		a.entered = substitute(c, a.opts, a.session)
 		if err := a.send(ctx, substitute(c, a.opts, a.session)); err != nil {
 			return err
 		}
@@ -226,13 +231,96 @@ func (a *Applier) body(ctx context.Context, p Plan, stages bool) error {
 		return nil
 	}
 
-	for _, cmd := range p.Commands() {
-		if err := a.send(ctx, cmd); err != nil {
-			if errors.Is(err, ErrCommandRefused) {
-				a.dirty = !stages
-			}
+	// A plan this product made knows which blocks each command belongs in, and says so by
+	// its indentation. One an operator typed may not be indented at all, and is sent as it
+	// is written.
+	planned := p.Display.Strategy == drivers.RestoreDiff
+	if planned && a.sess.mode == "" {
+		// What came was not the answer to the last command. The rest of it can be.
+		if err := a.late(a.entered, a.sess.settle(ctx)); err != nil {
 			return err
 		}
+	}
+	top := a.sess.mode
+	if planned && top == "" {
+		return fmt.Errorf("%w: nothing was sent", ErrNoMode)
+	}
+	cmds := p.Commands()
+	for i := 0; i < len(cmds); i++ {
+		var err error
+		if planned && !isIndentedLine(cmds[i]) {
+			err = a.leaveBlocks(ctx, top)
+		}
+		if err == nil {
+			end := i
+			if last, _, ok := textAt(cmds, i); ok {
+				end = last
+			}
+			err = a.sendText(ctx, cmds[i:end+1])
+			i = end
+		}
+		if err == nil && planned && a.sess.mode == "" {
+			err = fmt.Errorf("%w after %s", ErrNoMode, a.showCommand(cmds[i]))
+		}
+		if err != nil {
+			// Whatever went wrong, what was sent before it is on the device.
+			a.dirty = !stages
+			return err
+		}
+	}
+	return nil
+}
+
+// ErrNoMode is a device that is not, or not certainly, in configuration mode. What is sent
+// to it then is not the change that was approved, whatever it does with it.
+var ErrNoMode = errors.New("the device's prompt does not say that it is in configuration mode")
+
+// maxLeaving is more blocks than any of these devices has one inside the other.
+const maxLeaving = 12
+
+// leaveBlocks sends "exit" until the device is where it was on entering configuration
+// mode.
+//
+// A command is tried in the block the device is in before it is tried outside: "ip route"
+// after a change inside a VRF is a route in that VRF. How many times to say "exit" cannot
+// be known from the configuration, as on IOS it leads out of an address family into its
+// router and out of an IP SLA probe all the way, and one too many leaves configuration
+// mode. The prompt says where the device is.
+func (a *Applier) leaveBlocks(ctx context.Context, top string) error {
+	for n := 0; a.sess.mode != top; n++ {
+		if a.sess.mode == "" {
+			return fmt.Errorf("%w after %s", ErrNoMode, leaveCommand)
+		}
+		if n == maxLeaving {
+			return fmt.Errorf("%w: %s -> still in (%s)", ErrCommandRefused, leaveCommand, a.sess.mode)
+		}
+		was := a.sess.mode
+		if err := a.send(ctx, leaveCommand); err != nil {
+			return err
+		}
+		if a.sess.mode == was && !a.sess.answered {
+			// Perhaps that was the prompt from before. Said once more without knowing,
+			// exit leads out of configuration mode.
+			if err := a.late(leaveCommand, a.sess.readLate(ctx, a.sess.opts.CommandTimeout, leaveCommand)); err != nil {
+				return err
+			}
+			if a.sess.mode == was && !a.sess.answered {
+				return fmt.Errorf("%w: it did not answer to %s", ErrNoMode, leaveCommand)
+			}
+		}
+	}
+	return nil
+}
+
+// late is for what a device said about a command after it seemed to have answered.
+func (a *Applier) late(cmd, said string) error {
+	reply := trimEcho(said, cmd, a.sess.prompt)
+	if strings.TrimSpace(reply) == "" {
+		return nil
+	}
+	a.record(cmd, reply)
+	if a.d.IsCommandError(reply) {
+		return a.refused(cmd, reply)
 	}
 	return nil
 }
@@ -285,15 +373,32 @@ func (a *Applier) Save(ctx context.Context) error {
 
 // send runs one command and refuses to continue if the device objected.
 func (a *Applier) send(ctx context.Context, cmd string) error {
-	reply, err := a.sess.Run(ctx, cmd)
-	a.record(cmd, reply)
+	return a.sendText(ctx, []string{cmd})
+}
+
+// sendText is send for a command that goes on over several lines, such as a banner. The
+// device prints no prompt until it has seen the end of it.
+func (a *Applier) sendText(ctx context.Context, text []string) error {
+	reply, err := a.sess.RunText(ctx, text)
+	if errors.Is(err, errTextNotTaken) {
+		a.record(text[0], reply)
+		if a.d.IsCommandError(reply) {
+			return a.refused(text[0], reply)
+		}
+		return fmt.Errorf("%w: %s: %w", ErrCommandRefused, a.showCommand(text[0]), err)
+	}
+	last := len(text) - 1
+	for _, ln := range text[:last] {
+		a.record(ln, "")
+	}
+	a.record(text[last], reply)
 	if err != nil {
-		return fmt.Errorf("%s: %s", a.showCommand(cmd), a.sess.Err(err))
+		return fmt.Errorf("%s: %s", a.showCommand(text[0]), a.sess.Err(err))
 	}
 	if a.d.IsCommandError(reply) {
-		return a.refused(cmd, reply)
+		return a.refused(text[0], reply)
 	}
-	a.sent++
+	a.sent += len(text)
 	return nil
 }
 
@@ -426,8 +531,11 @@ func Verify(intent Plan, target, before []string, after Prepared, d *drivers.Dri
 	v := model.PushVerification{Checked: true}
 
 	if len(target) > 0 {
-		// The restore case.
-		edits, _ := Diff(after.Lines, target)
+		// The restore case. What only separates blocks from one another is not compared:
+		// no command puts it there.
+		held, heldAt := sendable(after.Lines, d)
+		wanted, wantedAt := sendable(target, d)
+		edits, _ := Diff(held, wanted)
 		aroundAfter := surroundings(after.Lines, d.Config.Redact)
 		aroundTarget := surroundings(target, d.Config.Redact)
 		for _, e := range edits {
@@ -438,14 +546,14 @@ func Verify(intent Plan, target, before []string, after Prepared, d *drivers.Dri
 				v.ResidualAdds++
 				if len(v.Residual) < model.MaxResidualLines {
 					v.Residual = append(v.Residual, model.PushPlanLine{
-						Op: model.PlanAdd, Text: e.Text, Around: aroundTarget[e.NewNo-1],
+						Op: model.PlanAdd, Text: e.Text, Around: aroundTarget[wantedAt[e.NewNo-1]],
 					})
 				}
 			case model.DiffRemove:
 				v.ResidualRemoves++
 				if len(v.Residual) < model.MaxResidualLines {
 					v.Residual = append(v.Residual, model.PushPlanLine{
-						Op: model.PlanRemove, Text: e.Text, Around: aroundAfter[e.OldNo-1],
+						Op: model.PlanRemove, Text: e.Text, Around: aroundAfter[heldAt[e.OldNo-1]],
 					})
 				}
 			}

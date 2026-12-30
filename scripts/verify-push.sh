@@ -924,6 +924,64 @@ eq "its plan is empty" "t" \
    "SELECT plan::text NOT LIKE '%drifted-away%'
       FROM config_push_tasks WHERE job_id = ${AGAIN}"
 
+say "15b. A line goes back into the block it came from, however deep"
+
+# " maximum-paths 4" means one thing in one address family and another in the next, and a
+# device takes it in either. The first version of the planner named only the outermost
+# block, so a line two blocks down was sent to the router itself.
+snippet_on_acc() { # name body
+  req POST /push/jobs "{\"name\":\"${MARK}-$1\",\"kind\":\"snippet\",\"body\":\"$2\",\"selector\":{\"roles\":[\"acc\"]}}"
+  NESTED_JOB="$(num id)"
+  wait_job "$NESTED_JOB" planned 60 >/dev/null
+  req POST "/push/jobs/${NESTED_JOB}/apply"
+  wait_job "$NESTED_JOB" applied,partial,failed 120 >/dev/null
+  [ "$JOB_STATE" = "applied" ]
+}
+snippet_on_acc nested-in 'router bgp 65000\n neighbor 10.0.0.1 remote-as 65001\n address-family ipv4 vrf RED\n  neighbor 10.0.0.1 activate\n exit-address-family\n address-family ipv4 vrf BLUE\n  neighbor 10.0.0.1 activate\n  maximum-paths 4\n exit-address-family' \
+  && ok "the device has a router with two address families" \
+  || bad "the nested configuration was not applied (${JOB_STATE})"
+req POST "/devices/${ACC}/config/backup?wait=1" '{}'
+NESTED="$(sql "SELECT id FROM config_versions WHERE device_id = ${ACC} AND kind = 'running'
+               ORDER BY version_no DESC LIMIT 1")"
+nested_before="$(running_config acc1.sim.local)"
+
+snippet_on_acc nested-drift 'router bgp 65000\n address-family ipv4 vrf RED\n  maximum-paths 8\n exit-address-family\n address-family ipv4 vrf BLUE\n  no maximum-paths 4\n exit-address-family\n address-family ipv4 vrf GREEN\n  neighbor 10.0.0.1 activate\n exit-address-family\nsnmp-server location moved' \
+  && ok "and has drifted in both, gained a third, and changed outside them" \
+  || bad "the drift was not applied (${JOB_STATE})"
+[ "$(running_config acc1.sim.local)" != "$nested_before" ] \
+  && ok "the device really is different" || bad "the drift changed nothing, so nothing below means anything"
+
+req POST /push/jobs "{
+  \"name\":\"${MARK}-nested-restore\",
+  \"kind\":\"restore\",
+  \"source_version_id\": ${NESTED},
+  \"selector\":{\"roles\":[\"acc\"]}
+}"
+expect "a restore of the version before that is planned" 202
+NESTED_JOB="$(num id)"
+wait_job "$NESTED_JOB" planned 60 >/dev/null
+eq "each change is planned inside its own address family" "t" \
+   "SELECT string_agg(l->>'text', '|' ORDER BY n) LIKE
+           '%router bgp 65000| address-family ipv4 vrf BLUE|  maximum-paths 4%'
+       AND string_agg(l->>'text', '|' ORDER BY n) LIKE
+           '% address-family ipv4 vrf RED|  no maximum-paths 8%'
+      FROM config_push_tasks, jsonb_array_elements(plan->'lines') WITH ORDINALITY x(l, n)
+     WHERE job_id = ${NESTED_JOB}"
+eq "and a block that should not be there goes as one" "1" \
+   "SELECT count(*) FROM config_push_tasks, jsonb_array_elements(plan->'lines') l
+     WHERE job_id = ${NESTED_JOB} AND l->>'text' LIKE '%GREEN%'"
+req POST "/push/jobs/${NESTED_JOB}/apply"
+wait_job "$NESTED_JOB" applied,partial,failed 120 >/dev/null
+[ "$JOB_STATE" = "applied" ] && ok "it is applied and verified" \
+  || bad "the nested restore ended ${JOB_STATE}: $(sql "SELECT state || ' ' || coalesce(error,'') || ' ' || verification::text FROM config_push_tasks WHERE job_id = ${NESTED_JOB}")"
+if [ "${#nested_before}" -gt 200 ] && [ "$(running_config acc1.sim.local)" = "$nested_before" ]; then
+  ok "the device holds exactly what it held, line for line"
+else
+  bad "the device differs: $(diff <(printf '%s' "$nested_before") <(running_config acc1.sim.local) | head -12)"
+fi
+eq "the session left each block before going elsewhere" "t" \
+   "SELECT transcript LIKE E'%> exit\n%' FROM config_push_tasks WHERE job_id = ${NESTED_JOB}"
+
 say "16. A platform with no generated restore says so"
 
 req POST /push/jobs "{

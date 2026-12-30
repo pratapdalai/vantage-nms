@@ -132,11 +132,11 @@ func TestRemovalsPrecedeAdditionsWithinABlock(t *testing.T) {
 
 	current := lines(`
 interface Vlan10
- ip address 10.50.0.2 255.255.255.0
+ ip helper-address 10.50.0.2
 `)
 	target := lines(`
 interface Vlan10
- ip address 10.60.0.2 255.255.255.0
+ ip helper-address 10.60.0.2
 `)
 
 	plan, err := PlanBetween(current, target, d)
@@ -150,7 +150,7 @@ interface Vlan10
 	if got[0] != "interface Vlan10" {
 		t.Errorf("first command should enter the block, got %q", got[0])
 	}
-	if !strings.HasPrefix(strings.TrimSpace(got[1]), "no ip address 10.50.0.2") {
+	if !strings.HasPrefix(strings.TrimSpace(got[1]), "no ip helper-address 10.50.0.2") {
 		t.Errorf("second command should remove the old address, got %q", got[1])
 	}
 	if !strings.Contains(got[2], "10.60.0.2") {

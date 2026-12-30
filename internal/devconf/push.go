@@ -787,9 +787,13 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 
 	if applyErr != nil {
 		state := model.PushTaskFailed
-		note := "the device refused a command and nothing further was sent"
+		what := "the device refused a command"
+		if !errors.Is(applyErr, ErrCommandRefused) {
+			what = "the session with the device failed"
+		}
+		note := what + " and nothing further was sent"
 		if res.Dirty {
-			note = "the device refused a command partway through, and on this platform " +
+			note = what + " partway through, and on this platform " +
 				"every line accepted before it is already live: this device is holding " +
 				"part of a change nobody approved"
 		}
@@ -798,7 +802,7 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 			// than aborted, because an abort over a connection the change may just have
 			// broken is a promise the product cannot keep.
 			state = model.PushTaskReverted
-			note = "the device refused a command; the revert timer was left to expire, " +
+			note = what + "; the revert timer was left to expire, " +
 				"so the device puts its own configuration back"
 		}
 		return finish(store.PushTaskResult{
@@ -878,7 +882,7 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 	// Both are facts now, so the commands between them are a fact too -- a far stronger
 	// artifact than the estimate made at planning time, and it costs one diff.
 	var back *store.StoredPlan
-	if backLines, berr := PlanBetween(postCur.Lines, cur.Lines, d); berr == nil && len(backLines) > 0 {
+	if backLines, moved, berr := diffPlan(postCur.Lines, cur.Lines, d); berr == nil && len(backLines) > 0 {
 		if sealed, serr := s.sealPlan(backLines); serr == nil {
 			disp := model.PushPlan{Strategy: t.Plan.Strategy,
 				Lines: redactLines(backLines, red, d.Config.Push.Negate)}
@@ -892,6 +896,9 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 			}
 			disp.Risk, disp.Refusals = ClassifyPlan(disp.Lines)
 			disp.Notes = []string{model.NoteExact}
+			if moved {
+				disp.Notes = []string{model.NoteDerived}
+			}
 			sealed.Display = disp
 			back = &sealed
 		}

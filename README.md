@@ -25,12 +25,12 @@ across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~83,000 lines across 202 files |
+| Backend | Go, ~88,000 lines across 211 files |
 | Schema | PostgreSQL, 19 migrations |
 | Device support | 7 declarative YAML drivers |
 | Frontend | React + TypeScript, 26 pages |
-| Tests | 64 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 1,632 checks across fourteen harnesses — 245 configuration compliance, 189 configuration backup, 160 configuration push, 159 notification delivery, 127 event rules, 126 service levels, 112 reporting, 91 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
+| Tests | 67 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 1,641 checks across fourteen harnesses — 245 configuration compliance, 189 configuration backup, 169 configuration push, 159 notification delivery, 127 event rules, 126 service levels, 112 reporting, 91 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -72,7 +72,7 @@ PSQL=psql scripts/verify-event-rules.sh   # 127 checks: firing, grouping and cle
 PSQL=psql scripts/verify-config.sh        # 189 checks: configuration backup, diff, and what must not leak
 PSQL=psql scripts/verify-notify.sh        # 159 checks: what is delivered, and what is withheld
 PSQL=psql scripts/verify-reports.sh       # 112 checks: the figures, and what the report refuses to say
-PSQL=psql scripts/verify-push.sh          # 160 checks: writing to a network, and everything it declines to do
+PSQL=psql scripts/verify-push.sh          # 169 checks: writing to a network, and everything it declines to do
 PSQL=psql scripts/verify-sla.sh           # 126 checks: the promise, and whether it can still be kept
 PSQL=psql scripts/verify-compliance.sh    # 245 checks: whether "compliant" can be believed
 ```
@@ -523,7 +523,7 @@ evidence rather than recomputed, exportable, and honest about what they do not k
 read — planned against the live device, rendered command by command with its risk
 stated, refused outright where it would reload or erase, applied by a second person,
 armed with a revert timer the device itself enforces, and proved by reading the device
-again over a new connection (`verify-push.sh`, 160 checks); availability is held
+again over a new connection (`verify-push.sh`, 169 checks); availability is held
 against an objective with an error budget (`verify-sla.sh`, 126 checks); every stored
 configuration is checked against policies that say what they could not assess, with
 exceptions that expire (`verify-compliance.sh`, 245 checks); and the module path is

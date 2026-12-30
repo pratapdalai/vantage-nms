@@ -523,7 +523,9 @@ under **What this build can do to each platform**:
 - **Derived.** On IOS, IOS-XE, NX-OS and EOS there is no such operation, so the product
   diffs what the device has **now** against the target and writes negations for what has
   to go. The result is correct, but it is the product's reasoning rather than a copy.
-  **Read the plan.**
+  **Read the plan.** Two things it cannot put right are found when the configuration is
+  read back, and reported: entries of an access list without sequence numbers, or servers
+  of a group, that end up in another order, and settings a platform drops as a side effect of another command.
 - **Refused.** FortiOS is pushable and gets no generated restore at all. Its
   block-structured configuration defeats a line-oriented diff, and a plausible wrong plan
   is worse than no plan, because somebody would approve it.

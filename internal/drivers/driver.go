@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -287,7 +288,18 @@ type PushSpec struct {
 	// reply is matched against these, and a match stops the batch.
 	Errors []string `yaml:"errors,omitempty"`
 
-	compiledErrors []*regexp.Regexp
+	// Progress is what the platform says while it does as it was told, in a form that
+	// would otherwise be taken for one of the above.
+	Progress []string `yaml:"progress,omitempty"`
+
+	// Proceed is a question that some command is answered with, and that is answered with
+	// the return key. Nothing but the command that was approved leads to it, and until it
+	// is answered there is no prompt.
+	Proceed string `yaml:"proceed,omitempty"`
+
+	compiledErrors   []*regexp.Regexp
+	compiledProgress []*regexp.Regexp
+	compiledProceed  *regexp.Regexp
 }
 
 const (
@@ -388,7 +400,8 @@ func (d *Driver) IsCommandError(reply string) bool {
 	}
 	for _, ln := range strings.Split(reply, "\n") {
 		ln = strings.TrimSpace(ln)
-		if ln == "" {
+		if ln == "" || slices.ContainsFunc(d.Config.Push.compiledProgress,
+			func(re *regexp.Regexp) bool { return re.MatchString(ln) }) {
 			continue
 		}
 		for _, re := range d.Config.Push.compiledErrors {
@@ -398,6 +411,11 @@ func (d *Driver) IsCommandError(reply string) bool {
 		}
 	}
 	return false
+}
+
+// AsksToProceed reports whether a device's reply ends in the question whether to go on.
+func (d *Driver) AsksToProceed(reply string) bool {
+	return d.Config.Push.compiledProceed != nil && d.Config.Push.compiledProceed.MatchString(reply)
 }
 
 // PushErrorPatternCount is how many refusal markers this platform declares, for the
@@ -761,6 +779,19 @@ func compilePushSpec(d *Driver) error {
 			return fmt.Errorf("driver %s: bad push error pattern %q: %w", d.Key, pat, err)
 		}
 		p.compiledErrors = append(p.compiledErrors, re)
+	}
+	for _, pat := range p.Progress {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return fmt.Errorf("driver %s: bad push progress pattern %q: %w", d.Key, pat, err)
+		}
+		p.compiledProgress = append(p.compiledProgress, re)
+	}
+	if p.Proceed != "" {
+		var err error
+		if p.compiledProceed, err = regexp.Compile(p.Proceed); err != nil {
+			return fmt.Errorf("driver %s: bad push proceed pattern %q: %w", d.Key, p.Proceed, err)
+		}
 	}
 	return nil
 }

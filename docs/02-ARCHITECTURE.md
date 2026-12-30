@@ -968,6 +968,64 @@ version — or *derived* from a diff between what the device holds **now** and t
 with negations for what has to go. There is no third option, and the product publishes
 which one applies per platform rather than hiding both behind one Restore button.
 
+The two sides are compared block by block (`restore.go`), and every line is sent by way of
+all the blocks it was in. The first version compared lines and named only the outermost
+block. A line of one address family went to the router itself, which takes it and does
+something else; a block under another name came back empty, because its contents had not
+changed; and the contents of an inner block that was to go were taken out one at a time,
+after the block. Within a block, what goes is sent from the inside out and before what
+comes: a BGP neighbour is taken away after what is said about it in each address family. A
+banner, a certificate, a script or a macro is one command.
+
+Blocks in another order are left as they are, and not counted as a difference afterwards:
+a device lists them as it likes. Between lines of one kind the order counts unless it is
+known not to. A difference that is none gets looked at, while a router that starts the wrong
+image after a restore that was called good does not. Images, name servers and the classes of a
+policy are put in order, by taking out what is to stand after a new one and putting it back.
+The entries of an access list and the servers of a group are not, because a device can depend
+on them at that moment, and the read-back reports them.
+
+Comparing blocks is not enough, because `no` and a line do not always undo that line and
+nothing else. `restore_rules.go` holds the exceptions:
+
+| Line | What `no` and the line does | What is sent |
+|---|---|---|
+| `access-list 10 permit …` | removes the whole of list 10 on IOS | the list once, and then all its entries |
+| `vlan 10,20` → `vlan 10,20,30` | takes down two VLANs that stay | `vlan 30`: the VLANs are compared, not the lines |
+| `switchport trunk allowed vlan …` | allows every VLAN until the new list comes | the new list, with its `add` lines |
+| `neighbor … remote-as`, `… peer-group` | removes the neighbour, everywhere | that, and everything about the neighbour again |
+| `redistribute static route-map R` | removes the route map on IOS, and redistributes everything | `no redistribute static` |
+| `ip address …`, `hostname …`, `ip default-gateway …` | leaves a moment without one | the new line, which takes the place of the old |
+| `ip route 0.0.0.0/0 …` | takes away the way to the collector before there is another | the new route, and then `no` and the old one |
+| `username bob privilege 15 …` | removes the account; the new line alone leaves the privilege | `privilege 1` or `no … role`, and the new line; the whole account again where IOS will not change the kind of its password |
+| `neighbor GROUP peer-group` | removes the neighbours in it as well | that alone, and everything about those that stay again |
+| `vrf forwarding …` on an interface | takes its addresses along | that, and the addresses again |
+| a VLAN name, VNI, route distinguisher or address that moves | is refused where another block still has it | the block that has it gives it up first |
+| `no shutdown` on NX-OS | depends on whether the port is switched or routed | the state the target means, said outright |
+
+What others are made with goes last, once nothing names it: a class map, a VRF, an object
+group, an access list, and after them a `feature`. What comes is sent where it stands in the
+target. These rules come from what is known of the platforms and are tested against
+`internal/sshsim`, which behaves that way too. None has been tried on real equipment. Where
+a wrong guess could do harm nothing is sent, and the read-back reports the difference.
+
+A device tries a command in the block it is in before it tries it outside, so after a
+change inside a VRF, `ip route` is a route of that VRF. The sender therefore says `exit`
+before every command that is not indented, until the prompt is the one it saw on entering
+configuration mode. It reads the prompt because the configuration does not say how many
+times: `exit` leads out of an address family into its router, and out of an IP SLA probe
+all the way, and one too many leaves configuration mode.
+
+That makes the prompt worth being careful about. A device can print a message, and its prompt
+again, while a command is being typed, and a line of a banner can look like a prompt. Where a
+device repeats what is typed, only a prompt after that counts, and `exit` is never said again
+before the last one is answered. If the prompt stops saying that the device is in
+configuration mode, nothing more is sent. The text of a banner goes out only when the device
+has asked for it, because a device that refused the first line would carry out the rest. It is
+not searched for refusals, and a banner that the device would end before its text does is not
+planned. One question is answered without a person, the one IOS puts after `no username`; the
+driver file names it, and any other leaves the change unfinished.
+
 FortiOS gets push and no generated restore, and the refusal is written into the driver
 file with its reasoning. A line-oriented diff of a block-structured configuration
 produces something that *looks* like a plan and is not one, and a plausible wrong plan is

@@ -120,4 +120,17 @@ config:
       - "Ambiguous command"
       - "Unknown command"
       - "Command rejected"
-      - "Authorization failed"
+      - "(?i)authorization failed"
+      # "%VLAN #20 and #10 have an identical name", which has no blank after the sign.
+      - "^%VLAN #"
+    # These begin like a refusal and come with a command that was carried out.
+    progress:
+      - "^% ?Applying VLAN changes"
+      - "^% ?(NOTE|Warning): "
+      - "^% ?Access VLAN does not exist\\. Creating vlan"
+      - "^% ?Interface \\S+ (IP|IPv4|IPv6) .*due to (enabling|disabling) VRF"
+      - "^% ?Not all config may be removed"
+      - "^% ?(IP|IPv4|IPv6)( and IPv6)? addresses from all interfaces in VRF \\S+ have been removed"
+      - "^% ?Generating [0-9]+ bit RSA keys"
+    # "no username" asks whether that is meant.
+    proceed: "(?i)remove all username related configurations(?s:.{0,80})\\[confirm\\]\\s*$"

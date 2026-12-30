@@ -295,13 +295,16 @@ func (s *Server) session(ch ssh.Channel) {
 	var line strings.Builder
 	awaitingEnablePw := false
 
-	// Configuration mode. inConfig is the mode itself; section is the block subsequent
-	// lines land in -- "interface GigabitEthernet1/0/3" -- because a device applies
-	// " description x" to whatever block it is currently in and not to the top level,
-	// and a pusher that forgets to enter the block would otherwise appear to work.
+	// Configuration mode. inConfig is the mode itself; path is the block subsequent lines
+	// land in, and the blocks around that, because a device applies " description x" to
+	// whatever block it is currently in and not to the top level, and a pusher that forgets
+	// to enter the block would otherwise appear to work.
 	inConfig, loading := false, false
-	section := ""
-	sessionName := ""
+	var path []string
+	// Text being typed: the device prints no prompt until its end comes.
+	var text *prose
+	// A command that the device wants confirmed. It prints no prompt before that.
+	asked := ""
 	var loaded strings.Builder
 
 	cfgPrompt := func() string {
@@ -309,10 +312,13 @@ func (s *Server) session(ch ssh.Channel) {
 			return ""
 		}
 		if inConfig {
-			if section != "" {
+			switch len(path) {
+			case 0:
+				return d.promptBase() + "(config)#"
+			case 1:
 				return d.promptBase() + "(config-if)#"
 			}
-			return d.promptBase() + "(config)#"
+			return fmt.Sprintf("%s(config-if-%d)#", d.promptBase(), len(path))
 		}
 		return prompt()
 	}
@@ -341,8 +347,19 @@ func (s *Server) session(ch ssh.Channel) {
 				line.WriteByte(b)
 				continue
 			}
-			cmd := strings.TrimSpace(line.String())
+			typed := line.String()
+			cmd := strings.TrimSpace(typed)
 			line.Reset()
+
+			if text != nil {
+				s.write(ch, typed+"\r\n")
+				if text.add(typed) {
+					d.keep(text, path)
+					text = nil
+					s.write(ch, cfgPrompt())
+				}
+				continue
+			}
 
 			if loading {
 				// Inside "load override terminal": every line is configuration, not a
@@ -351,15 +368,32 @@ func (s *Server) session(ch ssh.Channel) {
 				continue
 			}
 
+			if inConfig && asked != "" {
+				cmd, asked = asked, ""
+				_, path, _ = s.configLine(cmd, path)
+				s.write(ch, "\r\n"+cfgPrompt())
+				continue
+			}
+
 			if inConfig {
 				s.write(ch, cmd+"\r\n")
-				done, newSection, reply := s.configLine(ch, cmd, section, sessionName)
-				section = newSection
+				if d.wantsConfirmed(cmd) {
+					asked = cmd
+					s.write(ch, "This operation will remove all username related configurations with same name."+
+						"\r\nDo you want to continue? [confirm]")
+					continue
+				}
+				if text = d.opensProse(cmd); text != nil {
+					s.write(ch, "Enter TEXT message.  End with '"+text.ends+"'.\r\n")
+					continue
+				}
+				done, newPath, reply := s.configLine(cmd, path)
+				path = newPath
 				if reply != "" {
 					s.write(ch, reply+"\r\n")
 				}
 				if done {
-					inConfig, section = false, ""
+					inConfig, path = false, nil
 					// Leaving configuration mode with no timer running discards the
 					// snapshot taken on the way in: there is nothing pending to go back
 					// to, and a device that kept one would answer a later "rollback"
@@ -434,8 +468,7 @@ func (s *Server) session(ch ssh.Channel) {
 					s.write(ch, "% Authorization failed\r\n"+prompt())
 					continue
 				}
-				inConfig, section = true, ""
-				sessionName = sessionOf(cmd)
+				inConfig, path = true, nil
 				// The snapshot of what the device goes back to is taken on the way IN,
 				// before a single line has been applied, and that is the whole point of
 				// taking it here.
@@ -484,22 +517,24 @@ func (s *Server) session(ch ssh.Channel) {
 // to, and anything the device wants to say -- which for a refusal is an error on the
 // same stream it says everything else on, because that is what the equipment does and
 // coping with it is the thing being tested.
-func (s *Server) configLine(ch ssh.Channel, cmd, section, sessionName string) (done bool, newSection, reply string) {
+func (s *Server) configLine(cmd string, path []string) (done bool, newPath []string, reply string) {
 	d := s.dev
 	lower := strings.ToLower(cmd)
 
 	switch {
 	case cmd == "":
-		return false, section, ""
+		return false, path, ""
 	case lower == "end":
-		return true, "", ""
+		return true, nil, ""
 	case lower == "exit" || lower == "quit":
-		if section != "" {
-			return false, "", "" // leaving the block, not configuration mode
+		if len(path) > 0 {
+			return false, path[:len(path)-1], "" // leaving the block, not configuration mode
 		}
-		return true, "", ""
+		return true, nil, ""
+	case strings.HasPrefix(lower, "exit-"):
+		return false, path[:max(len(path)-1, 0)], ""
 	case lower == "load override terminal":
-		return false, section, ""
+		return false, path, ""
 	case strings.HasPrefix(lower, "commit"):
 		// Junos: the change does nothing until this, and "commit confirmed N" both
 		// applies it and starts the clock.
@@ -508,32 +543,31 @@ func (s *Server) configLine(ch ssh.Channel, cmd, section, sessionName string) (d
 				mins = 10
 			}
 			d.arm(d.Behaviour.RevertAfter, mins)
-			return false, section, fmt.Sprintf("commit confirmed will be automatically rolled back in %d minutes unless confirmed", mins)
+			return false, path, fmt.Sprintf("commit confirmed will be automatically rolled back in %d minutes unless confirmed", mins)
 		}
 		if strings.HasPrefix(lower, "commit timer") {
 			d.arm(d.Behaviour.RevertAfter, 5)
-			return false, section, "commit timer started"
+			return false, path, "commit timer started"
 		}
 		// A plain commit confirms whatever was armed.
 		d.confirm()
-		return false, section, "commit complete"
+		return false, path, "commit complete"
 	case strings.HasPrefix(lower, "rollback"):
 		d.revertNow()
-		return false, section, "load complete"
+		return false, path, "load complete"
 	}
 
 	// A refusal. Said on the same stream and followed by the device carrying on, which
 	// is the behaviour a pusher has to notice rather than the behaviour it would like.
 	if d.Behaviour.RefuseConfig != "" && strings.Contains(cmd, d.Behaviour.RefuseConfig) {
-		return false, section, d.errorText()
+		return false, path, d.errorText()
 	}
 	// Accepted and silently not applied. The failure nothing but a read-back catches.
 	if d.Behaviour.IgnoreConfig != "" && strings.Contains(cmd, d.Behaviour.IgnoreConfig) {
-		return false, sectionAfter(cmd, section), ""
+		return false, path, ""
 	}
-
-	d.applyConfigLine(cmd, section)
-	return false, sectionAfter(cmd, section), ""
+	newPath, reply = d.configure(cmd, path)
+	return false, newPath, reply
 }
 
 // errorText is how THIS platform says no.
@@ -556,24 +590,12 @@ func (d *Device) errorText() string {
 	}
 }
 
-// sectionAfter works out which block the NEXT line belongs to.
-func sectionAfter(cmd, section string) string {
-	if isIndented(cmd) {
-		return section
-	}
-	if isSectionOpener(cmd) {
-		return strings.TrimSpace(cmd)
-	}
-	if strings.HasPrefix(strings.ToLower(cmd), "no ") {
-		return section
-	}
-	return ""
-}
-
 func isSectionOpener(cmd string) bool {
 	l := strings.ToLower(strings.TrimSpace(cmd))
 	for _, p := range []string{"interface ", "router ", "line ", "vlan ", "class-map ",
-		"policy-map ", "vrf ", "ip access-list ", "tacacs server ", "crypto "} {
+		"policy-map ", "vrf ", "ip access-list ", "tacacs server ", "crypto ", "key chain ",
+		"route-map ", "ip sla ", "event manager applet ", "event-handler ", "radius server ",
+		"object-group ", "aaa group server ", "ip dhcp pool ", "management "} {
 		if strings.HasPrefix(l, p) {
 			return true
 		}
@@ -597,60 +619,6 @@ func addTopLevel(lines []string, add ...string) []string {
 	out := append([]string{}, lines[:at]...)
 	out = append(out, add...)
 	return append(out, lines[at:]...)
-}
-
-// applyConfigLine edits the running configuration the way a device would.
-func (d *Device) applyConfigLine(cmd, section string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	lines := strings.Split(d.running, "\n")
-	trimmed := strings.TrimSpace(cmd)
-
-	if strings.HasPrefix(strings.ToLower(trimmed), "no ") {
-		subject := strings.TrimSpace(trimmed[3:])
-		lines = removeFrom(lines, subject, section)
-		d.running = strings.Join(lines, "\n")
-		d.Running = d.running
-		d.changed = true
-		d.applied++
-		return
-	}
-
-	if section == "" && isSectionOpener(trimmed) {
-		// Opening a block that may not exist yet. A device creates it; so does this.
-		if indexOfLine(lines, trimmed) < 0 {
-			lines = addTopLevel(lines, trimmed)
-			d.running = strings.Join(lines, "\n")
-			d.Running = d.running
-			d.changed = true
-		}
-		return
-	}
-
-	want := trimmed
-	if section != "" {
-		want = " " + trimmed
-	}
-	if section == "" {
-		if indexOfLine(lines, want) < 0 {
-			lines = addTopLevel(lines, want)
-		}
-	} else {
-		at := indexOfLine(lines, section)
-		if at < 0 {
-			lines = addTopLevel(lines, section, want)
-		} else {
-			end := blockEnd(lines, at)
-			if indexWithin(lines, at+1, end, want) < 0 {
-				lines = append(lines[:end], append([]string{want}, lines[end:]...)...)
-			}
-		}
-	}
-	d.running = strings.Join(lines, "\n")
-	d.Running = d.running
-	d.changed = true
-	d.applied++
 }
 
 // loadOverride replaces the whole configuration, which is what the platforms that have
@@ -838,82 +806,6 @@ func atoiSafe(s string) int {
 		n = n*10 + int(r-'0')
 	}
 	return n
-}
-
-func sessionOf(cmd string) string {
-	l := strings.ToLower(strings.TrimSpace(cmd))
-	if !strings.HasPrefix(l, "configure session ") {
-		return ""
-	}
-	return strings.TrimSpace(cmd[len("configure session "):])
-}
-
-// --- Line surgery ---------------------------------------------------------------
-
-func indexOfLine(lines []string, want string) int {
-	for i, l := range lines {
-		if strings.TrimRight(l, " \t") == strings.TrimRight(want, " \t") {
-			return i
-		}
-	}
-	return -1
-}
-
-func indexWithin(lines []string, from, to int, want string) int {
-	for i := from; i < to && i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == strings.TrimSpace(want) {
-			return i
-		}
-	}
-	return -1
-}
-
-// blockEnd is the index just past the last indented line of the block opened at `at`.
-func blockEnd(lines []string, at int) int {
-	for i := at + 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "" || isIndented(lines[i]) {
-			continue
-		}
-		return i
-	}
-	return len(lines)
-}
-
-// removeFrom deletes a line, and where the line is a block header deletes the block
-// with it -- which is what a device does and what makes "no interface X" one command
-// rather than a dozen.
-func removeFrom(lines []string, subject, section string) []string {
-	if section != "" {
-		at := indexOfLine(lines, section)
-		if at < 0 {
-			return lines
-		}
-		end := blockEnd(lines, at)
-		if i := indexWithin(lines, at+1, end, subject); i >= 0 {
-			return append(lines[:i], lines[i+1:]...)
-		}
-		return lines
-	}
-	at := indexOfLine(lines, subject)
-	if at < 0 {
-		// A top-level line may differ only by its trailing arguments; match on prefix
-		// so that "no snmp-server community public" removes "snmp-server community
-		// public RO" the way a device does.
-		for i, l := range lines {
-			if !isIndented(l) && strings.HasPrefix(strings.TrimSpace(l), subject) {
-				at = i
-				break
-			}
-		}
-	}
-	if at < 0 {
-		return lines
-	}
-	end := at + 1
-	if isSectionOpener(lines[at]) {
-		end = blockEnd(lines, at)
-	}
-	return append(lines[:at], lines[end:]...)
 }
 
 // writeConfig sends a configuration, with a pager interruption where the device is

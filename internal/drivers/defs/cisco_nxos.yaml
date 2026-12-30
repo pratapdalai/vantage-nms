@@ -81,3 +81,7 @@ config:
       - "syntax error"
       - "Invalid number"
       - "permission denied"
+      - "(?i)authorization failed"
+    # This begins like a refusal and comes with a VRF that was changed.
+    progress:
+      - "^% ?Deleted all L3 config on interface"

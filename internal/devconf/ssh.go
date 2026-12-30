@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,7 +122,18 @@ type Session struct {
 
 	prompt  *regexp.Regexp
 	promptS string
-	opts    SSHOptions
+	// mode is what the last prompt said in brackets: "config-if", or nothing.
+	mode string
+	// echoes says that the device repeats what is typed.
+	echoes bool
+	// answered says that the last reply is known to be the answer: the prompt in it came
+	// after the command was repeated.
+	answered bool
+	// proceed reports a question that the return key answers, nil if none is expected.
+	proceed func(reply string) bool
+	// said is the end of what came since such a question was last answered.
+	said string
+	opts SSHOptions
 
 	// One reader goroutine fills buf; every read below drains it. See pump().
 	mu      sync.Mutex
@@ -369,28 +381,280 @@ func (s *Session) findPrompt(ctx context.Context) error {
 // promptPattern builds a matcher from the observed prompt. The trailing mode character
 // is made flexible so that entering privileged mode -- which turns "sw1>" into "sw1#"
 // -- does not stop the prompt being recognised.
+//
+// In a block the prompt says which one, and EOS spells that out in full:
+// "sw1(config-router-bgp-vrf-CUSTOMER-NORTH)#". IOS shortens a long hostname there.
 func promptPattern(prompt string) *regexp.Regexp {
 	body := strings.TrimRight(prompt, ">#$%")
 	if body == "" {
 		body = prompt
 	}
-	return regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(body) + `[^\n]{0,40}?[>#$%]\s*$`)
+	name := regexp.QuoteMeta(body)
+	any := name + `(?:\([^()\n]{1,200}\)|[^\n]{0,40}?)[>#$%]`
+	if short := []rune(body); len(short) > shortestName {
+		any += `|` + regexp.QuoteMeta(string(short[:shortestName])) + `[^\s()]*\([^\s()]{1,200}\)#`
+	}
+	return regexp.MustCompile(`(?m)^\s*(?:` + any + `)\s*$`)
 }
+
+// renameRe is a command after which a device goes by another name. Of a name with a domain
+// some show only the first part.
+var renameRe = regexp.MustCompile(`^(?:hostname|switchname)\s+"?([^\s".]+)`)
+
+// shortestName is how much of a hostname is left in a prompt at the least.
+const shortestName = 16
 
 // Run sends one command and returns what the device printed in reply, with the echoed
 // command and the trailing prompt removed.
 func (s *Session) Run(ctx context.Context, cmd string) (string, error) {
+	return s.RunText(ctx, []string{cmd})
+}
+
+// RunText is Run for a command that goes on over several lines. None of them is in what
+// is returned: the text of a banner is not something the device said.
+func (s *Session) RunText(ctx context.Context, text []string) (string, error) {
 	if s.prompt == nil {
 		return "", ErrPromptNotFound
 	}
-	if _, err := io.WriteString(s.stdin, cmd+"\n"); err != nil {
+	if m := renameRe.FindStringSubmatch(text[0]); m != nil {
+		// The answer comes under the new name, or if it is not taken under the old one.
+		s.prompt = regexp.MustCompile(s.prompt.String() + "|" + promptPattern(m[1]+"#").String())
+	}
+	if _, err := io.WriteString(s.stdin, text[0]+"\n"); err != nil {
 		return "", err
 	}
-	raw, err := s.readUntilPrompt(ctx, s.opts.CommandTimeout)
+	if len(text) > 1 {
+		if opened, err := s.readOpening(ctx, s.opts.CommandTimeout, text[0]); err != nil {
+			s.mode = modeOf(opened, s.prompt)
+			return trimEcho(opened, text[0], s.prompt), err
+		}
+		if _, err := io.WriteString(s.stdin, strings.Join(text[1:], "\n")+"\n"); err != nil {
+			return "", err
+		}
+	}
+	raw, err := s.readReply(ctx, s.opts.CommandTimeout, text[len(text)-1])
+	if err != nil && s.echoes && echoOf(text[len(text)-1]).find(raw) == nil {
+		// It stopped in the middle of repeating the command. That is no answer, and nobody
+		// can tell that a piece of a password is one.
+		return "", err
+	}
+	reply := trimEcho(raw, text[0], s.prompt)
+	if err == nil {
+		s.mode = modeOf(raw, s.prompt)
+	}
+	if len(text) == 1 {
+		return reply, err // half an answer can say why there is no more
+	}
+	typed := map[string]bool{}
+	for _, ln := range text {
+		typed[strings.TrimSpace(ln)] = true
+	}
+	kept := slices.DeleteFunc(strings.Split(reply, "\n"), func(ln string) bool { return typed[strings.TrimSpace(ln)] })
+	return strings.Join(kept, "\n"), err
+}
+
+// errTextNotTaken is a prompt where the device should be waiting for text.
+var errTextNotTaken = errors.New("the device did not ask for the text, so the text was not sent")
+
+// readOpening reads what a device says to the first line of a text. Only once it is waiting
+// for the rest may that be sent: any other device takes the rest for commands.
+func (s *Session) readOpening(ctx context.Context, timeout time.Duration, typed string) (string, error) {
+	deadline, echo, raw := time.Now().Add(timeout), echoOf(typed), ""
+	for {
+		more := s.readMore(ctx, min(s.idle(), time.Until(deadline)))
+		raw += more
+		at, said := echo.find(raw), raw
+		if at != nil {
+			s.echoes, said = true, raw[at[1]:]
+		}
+		known := at != nil || !s.echoes // whether that is about this line
+		switch {
+		case known && s.prompt.MatchString(tailOf([]byte(said), promptTail)):
+			return raw, errTextNotTaken
+		case more != "" && len(raw) <= maxReadBytes && time.Now().Before(deadline):
+		case more == "" && known && strings.TrimSpace(said) != "":
+			return raw, nil
+		case ctx.Err() != nil:
+			return raw, ctx.Err()
+		case !time.Now().Before(deadline), s.ended(), len(raw) > maxReadBytes:
+			return raw, fmt.Errorf("timed out after %s waiting for the device to ask for the text", timeout)
+		}
+	}
+}
+
+// ended reports a connection that nothing more comes from.
+func (s *Session) ended() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readErr != nil && s.buf.Len() == 0
+}
+
+// echoTail is how much of the end of a long command is enough to know it by. A device that
+// scrolls the line that is typed, or wraps it, does not repeat all of it in one piece.
+const echoTail = 16
+
+// echo finds a command in what a device prints on being given it.
+type echo struct{ re *regexp.Regexp }
+
+func echoOf(typed string) echo {
+	text := []rune(strings.TrimSpace(typed))
+	if len(text) < 2*echoTail {
+		return echo{regexp.MustCompile(`(?m)(?:^|[>#$%])[ \t]*` + regexp.QuoteMeta(string(text)) + `[ \t]*\r?$`)}
+	}
+	var b strings.Builder
+	for i, r := range text[len(text)-echoTail:] {
+		if i > 0 {
+			b.WriteString(`[\r\n\x08]*`)
+		}
+		b.WriteString(regexp.QuoteMeta(string(r)))
+	}
+	return echo{regexp.MustCompile(`(?m)` + b.String() + `[ \t]*\r?$`)}
+}
+
+// logRe is the name of a message. A device can log the commands it is given, and then the
+// one before, which can end like this one, is in what it prints.
+var logRe = regexp.MustCompile(`%[A-Z0-9_]+(?:-[A-Z0-9_]+)*-\d-[A-Z0-9_]+:`)
+
+// find is where the command stands, nil if it does not.
+func (e echo) find(raw string) []int {
+	for from := 0; ; {
+		at := e.re.FindStringIndex(raw[from:])
+		if at == nil {
+			return nil
+		}
+		at[0], at[1] = at[0]+from, at[1]+from
+		if !logRe.MatchString(raw[strings.LastIndexByte(raw[:at[0]], '\n')+1 : at[0]]) {
+			return at
+		}
+		from = at[1]
+	}
+}
+
+// echoWithin is how much of the beginning of an answer the command is looked for in.
+const echoWithin = 64 << 10
+
+// readReply reads the answer to a command.
+//
+// A prompt is not always the answer. A device that has something to report prints it, and
+// its prompt again, in the middle of what is being typed, and a line of a banner can look
+// like a prompt. Taken for the answer it puts every reply after it one command behind. So
+// where a device repeats what is typed, the prompt that counts is the one after that.
+func (s *Session) readReply(ctx context.Context, timeout time.Duration, typed string) (string, error) {
+	s.answered = false
+	if typed = strings.TrimSpace(typed); typed == "" {
+		return s.readUntilPrompt(ctx, timeout)
+	}
+	deadline, echo := time.Now().Add(timeout), echoOf(typed)
+	raw, err := s.readUntilPrompt(ctx, timeout)
 	if err != nil {
-		return "", err
+		return raw, err
 	}
-	return trimEcho(raw, cmd, s.prompt), nil
+	for {
+		at := echo.find(raw[:min(len(raw), echoWithin)])
+		if at != nil {
+			s.echoes = true
+			if s.prompt.MatchString(raw[max(at[1], len(raw)-promptTail):]) {
+				s.answered = true
+				return raw, ctx.Err()
+			}
+		}
+		left := time.Until(deadline)
+		if !s.echoes || len(raw) > maxReadBytes || left <= 0 {
+			return raw, ctx.Err()
+		}
+		if at == nil {
+			// Perhaps this device does not repeat everything.
+			left = min(left, s.idle())
+		}
+		more := s.readMore(ctx, left)
+		raw += more
+		if more != "" {
+			continue
+		}
+		if at != nil && ctx.Err() == nil && !s.ended() {
+			// It has taken the command and is not done with it.
+			return raw, fmt.Errorf("timed out after %s waiting for the prompt", timeout)
+		}
+		return raw, ctx.Err()
+	}
+}
+
+// readLate reads on after a prompt that may not have been the answer to a command: until
+// the device has repeated the command and prints a prompt, or is somewhere else.
+func (s *Session) readLate(ctx context.Context, timeout time.Duration, typed string) string {
+	deadline, echo, was, raw := time.Now().Add(timeout), echoOf(typed), s.mode, ""
+	for ctx.Err() == nil && time.Now().Before(deadline) && len(raw) <= maxReadBytes {
+		more := s.readMore(ctx, time.Until(deadline))
+		if raw += more; more == "" && s.ended() {
+			break
+		}
+		at, tail := echo.find(raw), raw
+		if at != nil {
+			tail = raw[at[1]:]
+		}
+		if !s.prompt.MatchString(tailOf([]byte(tail), promptTail)) {
+			continue
+		}
+		s.mode = modeOf(tail, s.prompt)
+		if s.answered = at != nil; s.answered || s.mode != was {
+			break
+		}
+	}
+	return raw
+}
+
+// readMore waits a while for the device to say anything more, and returns that.
+func (s *Session) readMore(ctx context.Context, wait time.Duration) string {
+	deadline := time.Now().Add(wait)
+	for {
+		text, err := s.take()
+		if text != "" || err != nil || ctx.Err() != nil || !time.Now().Before(deadline) {
+			return text
+		}
+		select {
+		case <-ctx.Done():
+		case <-s.notify:
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+// settle waits until the device has said everything, and takes where it is from the last
+// prompt in that. It returns what it said.
+func (s *Session) settle(ctx context.Context) string {
+	text := ""
+	for more := "."; more != "" && len(text) <= maxReadBytes; text += more {
+		more = s.readMore(ctx, s.idle())
+	}
+	if s.prompt.MatchString(tailOf([]byte(text), promptTail)) {
+		s.mode = modeOf(text, s.prompt)
+	}
+	return text
+}
+
+func (s *Session) idle() time.Duration {
+	if s.opts.IdleTimeout > 0 {
+		return s.opts.IdleTimeout
+	}
+	return 1500 * time.Millisecond
+}
+
+// promptTail is how much of the end of an answer a prompt is looked for in.
+const promptTail = 512
+
+var modeRe = regexp.MustCompile(`\(([^()\s]+)\)\s*[>#$%]\s*$`)
+
+// modeOf is what the last prompt in a text says about where the device is: "config-if" in
+// "sw1(config-if)#", nothing where it says nothing. A message can stand after it.
+func modeOf(text string, prompt *regexp.Regexp) string {
+	seen := prompt.FindAllString(tailOf([]byte(text), promptTail), -1)
+	if len(seen) == 0 {
+		return ""
+	}
+	if m := modeRe.FindStringSubmatch(seen[len(seen)-1]); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 // RunSetup sends a command and does not care what came back. The pager commands are
@@ -400,7 +664,7 @@ func (s *Session) RunSetup(ctx context.Context, cmd string) {
 	if _, err := io.WriteString(s.stdin, cmd+"\n"); err != nil {
 		return
 	}
-	_, _ = s.readUntilPrompt(ctx, 20*time.Second)
+	_, _ = s.readReply(ctx, 20*time.Second, cmd)
 }
 
 // Enable enters privileged mode, which IOS needs before it will show a running
@@ -481,10 +745,19 @@ func (s *Session) wake() {
 // take removes and returns everything buffered so far.
 func (s *Session) take() (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := s.buf.String()
+	out, err := s.buf.String(), s.readErr
 	s.buf.Reset()
-	return out, s.readErr
+	s.mu.Unlock()
+	if out != "" && s.proceed != nil {
+		// Here, because a question can come wherever an answer can.
+		if s.said = tailOf([]byte(s.said+out), promptTail); s.proceed(s.said) {
+			s.said = ""
+			if _, err := io.WriteString(s.stdin, "\n"); err != nil {
+				return out, err
+			}
+		}
+	}
+	return out, err
 }
 
 // pollInterval is a floor under the wait, so a signal that arrives in the window
@@ -505,7 +778,7 @@ func (s *Session) readUntilPrompt(ctx context.Context, timeout time.Duration) (s
 			}
 			// Only the tail can hold the prompt. Scanning the whole buffer on every
 			// chunk makes reading a 10MB configuration quadratic.
-			if s.prompt.MatchString(tailOf([]byte(acc.String()), 512)) {
+			if s.prompt.MatchString(tailOf([]byte(acc.String()), promptTail)) {
 				return acc.String(), nil
 			}
 		}
@@ -532,10 +805,7 @@ func (s *Session) readUntilPrompt(ctx context.Context, timeout time.Duration) (s
 // there is no prompt to wait for yet.
 func (s *Session) readUntilQuiet(ctx context.Context, timeout time.Duration) (string, error) {
 	deadline := time.Now().Add(timeout)
-	idle := s.opts.IdleTimeout
-	if idle <= 0 {
-		idle = 1500 * time.Millisecond
-	}
+	idle := s.idle()
 	var acc strings.Builder
 	lastData := time.Now()
 
@@ -579,6 +849,10 @@ func tailOf(b []byte, n int) string {
 // the prompt in particular would make a hostname change look like a configuration
 // change on a device whose configuration had not changed.
 func trimEcho(raw, cmd string, prompt *regexp.Regexp) string {
+	head := raw[:min(len(raw), echoWithin)]
+	if at := echoOf(cmd).find(head); at != nil && len([]rune(cmd)) >= 2*echoTail && !strings.Contains(head, strings.TrimSpace(cmd)) {
+		raw = raw[at[1]:] // it wrapped, and what is left of it can be half a password
+	}
 	s := strings.ReplaceAll(raw, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	lines := strings.Split(s, "\n")

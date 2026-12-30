@@ -40,10 +40,11 @@ import (
 //     "ip address 10.0.0.2 ..." is a renumber; the other order is a device with two
 //     addresses or an error, depending on the platform.
 //
-//  3. A change is made inside its block. A plan that says "no description uplink"
-//     without first saying "interface GigabitEthernet1/0/3" is a plan that removes the
-//     global description, or more likely is refused -- and on the platforms where it is
-//     refused, that is the lucky outcome.
+//  3. A change is made inside its block, and inside every block that one is in. A plan
+//     that says "no description uplink" without first saying "interface
+//     GigabitEthernet1/0/3" is a plan that removes the global description, or more likely
+//     is refused -- and on the platforms where it is refused, that is the lucky outcome.
+//     See restore.go.
 //
 // Everything a plan cannot be sure about is said out loud rather than smoothed over.
 // The ordering of sections relative to each other is the product's reading of a diff
@@ -62,6 +63,11 @@ var ErrPlanTooLarge = errors.New("the plan is larger than this build will send")
 // error in the ordinary sense -- the caller turns it into the "no change" outcome --
 // but distinguished from an empty plan so that nothing can accidentally apply one.
 var ErrNothingToDo = errors.New("the device already holds what was asked for")
+
+// ErrOnlyOrder is returned when the device holds the same lines in another order. Saying
+// that it already holds what was asked for would be wrong, and so would an empty plan.
+var ErrOnlyOrder = errors.New(
+	"the device holds the same lines in another order, and there is no command that changes only that")
 
 // Plan is a planned change in the two forms the product needs, for the same reason a
 // captured configuration has two: one is executed and one is read.
@@ -137,6 +143,12 @@ func PlanSnippet(body string, d *drivers.Driver, dev DeviceContext,
 	raw := splitBody(body)
 	if len(raw) == 0 {
 		return Plan{}, ErrNothingToDo
+	}
+
+	for i := range raw {
+		if end, undo, ok := textAt(raw, i); ok && strings.HasPrefix(undo, "banner") && endsEarly(raw[i:end+1]) {
+			return Plan{}, ErrBannerEnds
+		}
 	}
 
 	around := surroundings(raw, d.Config.Redact)
@@ -283,12 +295,13 @@ func PlanRestore(targetRaw string, d *drivers.Driver, dev DeviceContext,
 		if len(shown) == 0 {
 			return Plan{}, ErrNothingToDo
 		}
+		back, exact := mustReverse(target.Lines, current.Lines, d)
 		return finish(plan{
 			strategy:  drivers.RestoreReplace,
 			body:      shown,
 			payload:   target.Raw,
-			rollback:  mustReverse(target.Lines, current.Lines, d),
-			exactBack: true,
+			rollback:  back,
+			exactBack: exact,
 			baseHash:  current.Hash,
 		}, d, dev, current, red, opts)
 
@@ -297,18 +310,22 @@ func PlanRestore(targetRaw string, d *drivers.Driver, dev DeviceContext,
 		if err != nil {
 			return Plan{}, fmt.Errorf("read the stored configuration: %w", err)
 		}
-		body, _, err := diffPlan(current.Lines, target.Lines, d)
+		body, moved, err := diffPlan(current.Lines, target.Lines, d)
 		if err != nil {
 			return Plan{}, err
+		}
+		if len(body) == 0 && moved {
+			return Plan{}, ErrOnlyOrder
 		}
 		if len(body) == 0 {
 			return Plan{}, ErrNothingToDo
 		}
+		back, exact := mustReverse(target.Lines, current.Lines, d)
 		return finish(plan{
 			strategy:  drivers.RestoreDiff,
 			body:      body,
-			rollback:  mustReverse(target.Lines, current.Lines, d),
-			exactBack: true,
+			rollback:  back,
+			exactBack: exact,
 			baseHash:  current.Hash,
 		}, d, dev, current, red, opts)
 	}
@@ -321,20 +338,24 @@ func PlanRestore(targetRaw string, d *drivers.Driver, dev DeviceContext,
 // facts, and the commands between them are therefore a fact too. That is a far stronger
 // artifact than anything the planner could produce beforehand, and it costs one call.
 func PlanBetween(fromLines, toLines []string, d *drivers.Driver) ([]model.PushPlanLine, error) {
-	lines, _, err := diffPlan(fromLines, toLines, d)
+	lines, moved, err := diffPlan(fromLines, toLines, d)
+	if err == nil && moved && len(lines) == 0 {
+		err = ErrOnlyOrder
+	}
 	return lines, err
 }
 
-func mustReverse(fromLines, toLines []string, d *drivers.Driver) []model.PushPlanLine {
-	lines, _, err := diffPlan(fromLines, toLines, d)
+// mustReverse is the commands back, and whether they bring back all of it.
+func mustReverse(fromLines, toLines []string, d *drivers.Driver) (back []model.PushPlanLine, exact bool) {
+	lines, moved, err := diffPlan(fromLines, toLines, d)
 	if err != nil {
 		// A rollback that could not be computed is reported as absent rather than as
 		// empty: an empty rollback reads as "nothing to undo", which on a change that
 		// has just been made to a production device is the most misleading thing the
 		// page could say.
-		return nil
+		return nil, false
 	}
-	return lines
+	return lines, !moved
 }
 
 // plan is the planner's working value before the display forms are built.
@@ -345,146 +366,6 @@ type plan struct {
 	rollback  []model.PushPlanLine
 	exactBack bool
 	baseHash  string
-}
-
-// diffPlan is the core: the commands that turn fromLines into toLines.
-func diffPlan(fromLines, toLines []string, d *drivers.Driver) ([]model.PushPlanLine, bool, error) {
-	neg := d.Config.Push.Negate
-	if neg == "" {
-		neg = "no "
-	}
-
-	edits, truncated := Diff(fromLines, toLines)
-	aroundFrom := surroundings(fromLines, d.Config.Redact)
-	aroundTo := surroundings(toLines, d.Config.Redact)
-
-	// A block that is gone in its entirety is removed as a block, and its children are
-	// not negated one by one inside something that is about to stop existing. Finding
-	// them first is what makes the grouping below able to drop them.
-	removedBlocks := map[string]bool{}
-	addedBlocks := map[string]bool{}
-	for _, e := range edits {
-		switch e.Op {
-		case model.DiffRemove:
-			if !isIndentedLine(e.Text) && e.OldNo > 0 && blockHasChildren(fromLines, e.OldNo-1) {
-				removedBlocks[sectionName(e.Text)] = true
-			}
-		case model.DiffAdd:
-			if !isIndentedLine(e.Text) && e.NewNo > 0 && blockHasChildren(toLines, e.NewNo-1) {
-				addedBlocks[sectionName(e.Text)] = true
-			}
-		}
-	}
-
-	type group struct {
-		section string
-		// header is set when the block itself is being created, so the section line is
-		// an addition rather than navigation.
-		header  string
-		around  *model.LineSurroundings
-		removes []model.PushPlanLine
-		adds    []model.PushPlanLine
-	}
-	var order []string
-	groups := map[string]*group{}
-	at := func(section string) *group {
-		g, ok := groups[section]
-		if !ok {
-			g = &group{section: section}
-			groups[section] = g
-			order = append(order, section)
-		}
-		return g
-	}
-
-	for _, e := range edits {
-		if e.Op == model.DiffEqual {
-			continue
-		}
-		var section string
-		var opener *model.LineSurroundings
-		switch e.Op {
-		case model.DiffAdd:
-			section = model.SectionOf(toLines, e.NewNo-1)
-			opener = aroundTo[sectionStart(toLines, e.NewNo-1)]
-		case model.DiffRemove:
-			section = model.SectionOf(fromLines, e.OldNo-1)
-			opener = aroundFrom[sectionStart(fromLines, e.OldNo-1)]
-		}
-		if !isIndentedLine(e.Text) {
-			// An unindented line belongs to the top level, not to the block it opens.
-			section = ""
-		}
-
-		switch e.Op {
-		case model.DiffRemove:
-			if section != "" && removedBlocks[section] {
-				continue // the whole block is being removed; see above
-			}
-			if !isIndentedLine(e.Text) && blockHasChildren(fromLines, e.OldNo-1) {
-				// The block header itself. One negation removes the block and
-				// everything under it.
-				g := at("")
-				g.removes = append(g.removes, model.PushPlanLine{
-					Op: model.PlanRemove, Text: negate(e.Text, neg), Around: aroundFrom[e.OldNo-1],
-				})
-				continue
-			}
-			g := at(section)
-			if g.around == nil {
-				g.around = opener
-			}
-			g.removes = append(g.removes, model.PushPlanLine{
-				Op: model.PlanRemove, Section: section, Text: negate(e.Text, neg), Around: aroundFrom[e.OldNo-1],
-			})
-
-		case model.DiffAdd:
-			if !isIndentedLine(e.Text) && blockHasChildren(toLines, e.NewNo-1) {
-				// The block header of a block being created. Recorded as the group's
-				// header so the children land inside it.
-				g := at(sectionName(e.Text))
-				g.header, g.around = e.Text, aroundTo[e.NewNo-1]
-				continue
-			}
-			g := at(section)
-			if g.around == nil {
-				g.around = opener
-			}
-			g.adds = append(g.adds, model.PushPlanLine{
-				Op: model.PlanAdd, Section: section, Text: e.Text, Around: aroundTo[e.NewNo-1],
-			})
-		}
-	}
-
-	var out []model.PushPlanLine
-	for _, name := range order {
-		g := groups[name]
-		if len(g.removes) == 0 && len(g.adds) == 0 && g.header == "" {
-			continue
-		}
-		switch {
-		case g.header != "":
-			out = append(out, model.PushPlanLine{
-				Op: model.PlanSection, Text: g.header, Section: name, Around: g.around,
-			})
-		case name != "":
-			// Navigation into an existing block, so that the changes under it land
-			// there. Sent, but not counted as a change.
-			out = append(out, model.PushPlanLine{
-				Op: model.PlanSection, Text: name, Section: name, Around: g.around,
-			})
-		}
-		// Removals before additions, within the block. See the file comment: the other
-		// order renumbers an interface by giving it two addresses.
-		out = append(out, g.removes...)
-		out = append(out, g.adds...)
-	}
-
-	if len(out) > model.MaxPlanLines {
-		return nil, truncated, fmt.Errorf("%w: %d commands, limit %d",
-			ErrPlanTooLarge, len(out), model.MaxPlanLines)
-	}
-	return out, truncated, nil
 }
 
 // finish builds the display forms, classifies the risk and attaches the notes.
@@ -566,6 +447,9 @@ func finish(p plan, d *drivers.Driver, dev DeviceContext, current Prepared,
 	}
 	if p.strategy == drivers.RestoreDiff && countSections(p.body) > 1 {
 		disp.Notes = append(disp.Notes, model.NoteOrdering)
+	}
+	if slices.ContainsFunc(p.body, func(l model.PushPlanLine) bool { return l.Op == model.PlanControl }) {
+		disp.Notes = append(disp.Notes, model.NoteLeaving)
 	}
 	if n := disp.Adds + disp.Removes; n >= model.LargePlanLines {
 		disp.Notes = append(disp.Notes, model.NoteLarge)
@@ -873,34 +757,10 @@ func splitBody(body string) []string {
 
 func isIndentedLine(s string) bool { return s != "" && (s[0] == ' ' || s[0] == '\t') }
 
-// sectionStart is the line that opens the block SectionOf names.
-func sectionStart(lines []string, i int) int {
-	for i > 0 && (isIndentedLine(lines[i]) || strings.TrimSpace(lines[i]) == "") {
-		i--
-	}
-	return i
-}
-
 // sectionName is a block header reduced to the name a child's SectionOf would return,
 // so the two can be compared.
 func sectionName(s string) string {
 	return strings.TrimSpace(strings.TrimRight(strings.TrimRight(s, " \t"), "{"))
-}
-
-// blockHasChildren reports whether the line at idx opens a block with anything in it.
-// A bare unindented line -- "ip routing", "hostname sw1" -- is a command, not a block,
-// and negating it is the whole change rather than the removal of a section.
-func blockHasChildren(lines []string, idx int) bool {
-	if idx < 0 || idx >= len(lines) {
-		return false
-	}
-	for i := idx + 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "" {
-			continue
-		}
-		return isIndentedLine(lines[i])
-	}
-	return false
 }
 
 func negate(line, prefix string) string {

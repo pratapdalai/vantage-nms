@@ -336,6 +336,8 @@ const (
 	NoteSecrets = "this plan carries credentials: what is shown here is masked, and what is sent is not"
 	// NoteOrdering is on a diff-driven plan of more than one section.
 	NoteOrdering = "the order of sections is the product's reading of the diff, not the device's own"
+	// NoteLeaving is on a restore that goes from inside a block to somewhere else.
+	NoteLeaving = "exit is sent until the device's prompt says it has left a block, which can take fewer than are shown"
 	// NoteNoStrategy is on a platform that has no generated restore.
 	NoteNoStrategy = "this platform has no generated restore, so nothing can be planned from a stored version"
 	// NoteUnreadable is on a device whose current configuration could not be read.
