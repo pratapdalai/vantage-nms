@@ -21,6 +21,7 @@ import { ChangeJobPage } from './pages/ChangeJob'
 import { CompliancePage } from './pages/Compliance'
 import { CompliancePolicyPage } from './pages/CompliancePolicy'
 import { NotificationsPage } from './pages/Notifications'
+import { TrafficPage } from './pages/Traffic'
 import { PathTracePage } from './pages/PathTrace'
 import { SettingsPage } from './pages/Settings'
 import { ReportsPage } from './pages/Reports'
@@ -128,6 +129,7 @@ export function App() {
         <Route path="/devices" element={<DevicesPage />} />
         <Route path="/devices/:id" element={<DeviceDetailPage user={user} />} />
         <Route path="/events" element={<EventsPage />} />
+        <Route path="/traffic" element={<TrafficPage user={user} />} />
         <Route path="/path-trace" element={<PathTracePage />} />
         <Route path="/discovery" element={<DiscoveryPage />} />
         <Route path="/configuration" element={<ConfigurationPage user={user} />} />

@@ -95,6 +95,7 @@ export function DeviceDetailPage({ user }: { user: User }) {
           </div>
         </div>
         <div className="spacer" />
+        <Link className="btn btn-sm" to={`/traffic?device_id=${deviceId}`}>Traffic</Link>
         <div className="row" style={{ gap: 4 }}>
           {RANGES.map((r) => (
             <button
@@ -186,7 +187,14 @@ export function DeviceDetailPage({ user }: { user: User }) {
       {selectedIf && (
         <Card
           title={`${selectedIf.name} utilisation`}
-          actions={<button className="btn btn-sm" onClick={() => setSelectedIf(null)}>Close</button>}
+          actions={
+            <>
+              <Link className="btn btn-sm" to={`/traffic?device_id=${deviceId}&if_index=${selectedIf.ifindex}`}>
+                What is using it
+              </Link>
+              <button className="btn btn-sm" onClick={() => setSelectedIf(null)}>Close</button>
+            </>
+          }
           note={
             <>
               {selectedIf.alias && <>{selectedIf.alias} · </>}

@@ -14,6 +14,8 @@
 //	vantage-simnet -send-trap 127.0.0.1:162 -trap link-down -trap-ifindex 3
 //	vantage-simnet -send-syslog 127.0.0.1:514 -syslog-source 127.0.0.2 \
 //	  -syslog-message '<189>Jun 15 03:14:15 host: %LINK-3-UPDOWN: down'
+//	vantage-simnet -send-flow 127.0.0.1:2055 -flow-source 127.0.0.2 \
+//	  -flow-format ipfix -flow-file flows.json
 //
 // With -control, an outage can be injected while the collector is running:
 //
@@ -98,6 +100,22 @@ func main() {
 		syslogCount   = flag.Int("syslog-count", 1, "how many copies to send")
 		syslogTCP     = flag.Bool("syslog-tcp", false, "use TCP with RFC 6587 octet-counted framing")
 
+		// Flow export. The simulated devices answer polls but meter no traffic, so
+		// what they would have exported is stated in a file and sent from here.
+		sendFlowTo      = flag.String("send-flow", "", "send flow export datagrams to this address and exit, e.g. 127.0.0.1:2055")
+		flowFormat      = flag.String("flow-format", "netflow9", "netflow5, netflow9, ipfix or sflow")
+		flowSource      = flag.String("flow-source", "", "local address to send from, e.g. 127.0.0.2, or 127.0.0.2:5000 to keep the same port between runs")
+		flowFile        = flag.String("flow-file", "", "JSON array of flows to send, - for standard input")
+		flowSampling    = flag.Uint("flow-sampling", 1, "state that one packet out of this many was sampled")
+		flowDomain      = flag.Uint("flow-domain", 0, "source ID, observation domain or sub-agent, depending on the format")
+		flowSeq         = flag.Uint("flow-seq", 0, "sequence number of the first datagram")
+		flowClockOffset = flag.Duration("flow-clock-offset", 0, "make the exporter's clock wrong by this much")
+		flowUptime      = flag.Duration("flow-uptime", 24*time.Hour, "how long the exporter has been up")
+		flowTemplates   = flag.String("flow-templates", "with", "with: templates, sampling options, then data; none: data only; only: templates and options only")
+		flowRepeat      = flag.Int("flow-repeat", 1, "how many times to send the data, advancing the sequence")
+		flowExpanded    = flag.Bool("flow-expanded", false, "use the expanded sFlow sample formats, for an ifIndex of 2^24 and above")
+		flowRaw         = flag.String("flow-raw", "", "send the bytes of this file as one datagram instead, for malformed input")
+
 		// Notification sinks: receive what the product sends, so a harness can assert
 		// on the request that actually left rather than on the product's own account
 		// of having sent one.
@@ -117,6 +135,19 @@ func main() {
 		}
 		if err := sendSyslog(*sendSyslogTo, *syslogSource, *syslogPayload, *syslogCount, *syslogTCP); err != nil {
 			fatal("send syslog: %v", err)
+		}
+		return
+	}
+
+	if *sendFlowTo != "" {
+		if err := sendFlow(os.Stdout, *sendFlowTo, flowOptions{
+			Format: *flowFormat, Source: *flowSource, File: *flowFile,
+			Sampling: *flowSampling, Domain: *flowDomain, Seq: *flowSeq,
+			ClockOffset: *flowClockOffset, Uptime: *flowUptime,
+			Templates: *flowTemplates, Repeat: *flowRepeat,
+			Expanded: *flowExpanded, Raw: *flowRaw,
+		}); err != nil {
+			fatal("send flow: %v", err)
 		}
 		return
 	}

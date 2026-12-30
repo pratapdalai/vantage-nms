@@ -8,6 +8,18 @@ export function formatBps(bps: number): string {
   return `${Math.round(bps)} bps`
 }
 
+/** A volume of traffic, in the powers of ten that link speeds are given in too. */
+export function formatBytes(n: number): string {
+  if (!isFinite(n) || n < 0) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB']
+  let i = 0
+  while (n >= 999.5 && i < units.length - 1) {
+    n /= 1000
+    i++
+  }
+  return `${i === 0 || n >= 100 ? Math.round(n) : n.toFixed(1)} ${units[i]}`
+}
+
 export function formatSpeed(bps: number): string {
   if (!bps) return '—'
   if (bps >= 1e9) return `${Math.round(bps / 1e9)}G`

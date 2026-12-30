@@ -27,6 +27,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/discovery"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
+	"github.com/pratapdalai/vantage-nms/internal/flow"
 	"github.com/pratapdalai/vantage-nms/internal/icmpx"
 	"github.com/pratapdalai/vantage-nms/internal/ingest"
 	"github.com/pratapdalai/vantage-nms/internal/notify"
@@ -103,6 +104,9 @@ func run() error {
 	}
 	if err := st.EnsureEventPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
 		return fmt.Errorf("create event partitions: %w", err)
+	}
+	if err := st.EnsureFlowPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
+		return fmt.Errorf("create flow partitions: %w", err)
 	}
 	if *migrateOnly {
 		log.Info("migrations applied; exiting as requested")
@@ -312,6 +316,29 @@ func run() error {
 	// --- Event ingestion ---------------------------------------------------
 	pipeline := startEventIngestion(ctx, st, tenantID, cfg, log)
 
+	// --- Flow collection -----------------------------------------------------
+	//
+	// Off by default, like the listeners above and for the same reason. What it has stored
+	// can be read either way.
+	var flows *flow.Collector
+	flowsDone := make(chan struct{})
+	if cfg.Flow.Enabled {
+		flows = flow.New(st, tenantID, cfg.Flow, log.With("subsystem", "flow"))
+		go func() {
+			defer close(flowsDone)
+			if err := flows.Run(ctx); err != nil {
+				log.Error("flow collector cannot listen everywhere it should", "error", err,
+					"consequence", "flow data sent there is not received")
+			}
+		}()
+	} else {
+		close(flowsDone)
+		log.Info("flow collection is off", "enable", "set flow.enabled, and point the devices here")
+	}
+
+	// Whether or not it is on: what was stored last still has to be added up.
+	go flow.SumHours(ctx, st, tenantID, cfg.Flow.KeepPerHour, log.With("subsystem", "flow"))
+
 	// --- HTTP ----------------------------------------------------------------
 	if cfg.WebRoot == "" && !web.Built() {
 		log.Warn("the UI bundle is not built; only the API is available",
@@ -328,6 +355,9 @@ func run() error {
 		Push:                   pushSvc,
 		Compliance:             complianceSvc,
 		Masks:                  masks,
+		Flows:                  flows,
+		FlowDays:               cfg.Retention.FlowDays,
+		FlowHourDays:           cfg.Retention.FlowHourDays,
 		Log:                    log.With("subsystem", "api"),
 		WebFS:                  web.Handler(cfg.WebRoot),
 		MaxDiscoveryTargets:    cfg.Discovery.MaxTargets,
@@ -361,6 +391,12 @@ func run() error {
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("graceful shutdown incomplete", "error", err)
+	}
+	// What it has added up since its last write is still in memory.
+	select {
+	case <-flowsDone:
+	case <-shutdownCtx.Done():
+		log.Warn("the last flow data was not written in time")
 	}
 	log.Info("stopped")
 	return nil
@@ -562,6 +598,15 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 			if err := st.EnsureEventPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
 				log.Error("cannot create event partitions", "error", err)
 			}
+			if err := st.EnsureFlowPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
+				log.Error("cannot create flow partitions", "error", err)
+			}
+			if n, err := st.DropFlowPartitionsBefore(ctx, daysAgo(cfg.Retention.FlowDays), daysAgo(cfg.Retention.FlowHourDays),
+				store.FlowKeep{PerDevice: cfg.Flow.KeepPerHour}); err != nil {
+				log.Error("flow retention cleanup failed", "error", err)
+			} else if n > 0 {
+				log.Info("dropped expired flow partitions", "count", n)
+			}
 			if cfg.Retention.RawDays > 0 {
 				cutoff := time.Now().AddDate(0, 0, -cfg.Retention.RawDays)
 				// Dropping a partition is O(1); a DELETE sweep over the same data
@@ -636,6 +681,15 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 			}
 		}
 	}
+}
+
+// daysAgo is a retention cutoff, zero for one that keeps everything.
+func daysAgo(days int) time.Time {
+	if days <= 0 {
+		return time.Time{}
+	}
+	// By UTC, like the days that are dropped: where the clocks change, a day can have 23 hours.
+	return time.Now().UTC().AddDate(0, 0, -days)
 }
 
 // bootstrapAdmin creates the first administrator on an empty install.

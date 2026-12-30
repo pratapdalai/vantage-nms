@@ -1182,6 +1182,133 @@ Tests that depend on what two transactions do to each other need a real database
 `VANTAGE_TEST_DATABASE_URL` to one that may be written to and `go test ./internal/devconf`
 runs them; without it they are skipped, and say so.
 
+## A wrong traffic figure looks like a right one
+
+A flow collector that is wrong shows figures that go up during the day and down at night.
+Nothing in them says that they are a tenth of the truth, or three times it. `internal/flow`
+is mostly about the ways in which that happens.
+
+**The device's word is taken for what it forwarded, and for little else.** Who is speaking
+is decided by the source address of the datagram, because that is the one thing in it that
+was observed. An sFlow agent also states an address, which is shown and not used. When a
+flow happened is worked out as an age, from the exporter's clock and its own export time,
+and placed by the clock of the server. So a router that believes it is 2023 reports today's
+traffic under today, and its clock being wrong is a note on the page.
+
+**A sampling rate that is missing is an error and not a one.** A device that samples one in
+a thousand says so in an options record, minutes after the data or never. Data that names a
+sampler nobody has described waits for it. If it does not come, the figures are stored as
+they are and the exporter is marked, because the alternative is a link that seems nearly
+idle. Where the rate is stated once for the whole device and no record refers to it,
+nothing in the data shows that something is missing. What was stored before the rate came
+is then counted, and the exporter is marked with that. For devices that never mention sampling at all, there is the comparison with the
+interface's own counter. Those two figures come from different parts of the router, and a
+factor of a thousand between them is hard to miss.
+
+**A flow happened over a time, not at a moment.** A half-hour download is reported in one
+record at its end. Put into the minute of its arrival it is a spike of thirty times what
+the link can carry, in a minute in which nothing happened. Bytes are therefore spread over
+the minutes the flow lasted, exactly, so that they still add up to what was reported.
+
+**What is too small to keep is added up, not dropped.** A port scan is a hundred thousand
+conversations of one packet each. Rows are limited per device, the largest get their own,
+and the rest is added up by interface, protocol and application, where the application is
+one with a name. Which are the largest is decided when the room is used up and not by who
+came first: the smaller half is added up, and what comes next is kept apart again.
+Otherwise a scan would hide the transfer that starts after it. Totals are therefore complete
+whatever the limits are, and the share without a name is a figure on the page. A filter for
+an address cannot be held against that share, so the answer has it separately, as the most
+that could be missing from it.
+
+**Nothing is counted as lost that was not, and nothing is lost without being counted.** The
+number in NetFlow v9 counts datagrams by the standard and flows in some programs; it is
+only believed of a sender in which it goes up by one. Which datagrams are numbered together
+cannot be seen in any of them: a device may send from several ports with one sequence, a
+program each datagram from another port, and two programs behind one address have a sequence
+each. The collector follows both, all ports together and each by itself, and believes the
+one that has predicted the numbers better. A datagram that arrives late only takes back loss
+that was counted for it, so copies and restarts hide nothing. A batch that
+the database refuses for good is counted for the devices it came from. While the database
+cannot be reached at all, the collector goes on trying for as long as it runs. A batch has a
+random number that is stored with it, because a connection can break between a commit and
+its answer, and trying again would then store everything twice.
+
+### Counting once
+
+The same conversation is reported by every device it crosses, and twice by a device that
+watches both the way in and the way out. The usual answer is a setting: tell the product
+which interfaces to believe. Here every report is stored, and the choice is made when
+reading.
+
+*Within a device* the choice is between its two sides, made for each pair of interfaces
+and hour by which side saw more. It is not made for each conversation, and that matters:
+with sampling, the two sides catch different packets, and of a short conversation often one
+side catches one and the other none. Choosing for each conversation the side that saw it
+would count nearly every short conversation at both.
+
+*Across the estate* one device is taken for each conversation and hour: the one that looks
+at the most of its packets, and among equals the one that saw most of it. A device that
+samples is preferred to one that looks at everything only if it caught at least thirty
+packets of the conversation and has more than twice the bytes: then the other one saw only
+a part of it, or samples as well and does not say so. How a device sampled is stored with
+the traffic of each hour, so that whatever is changed about an exporter later leaves the
+totals of the past alone. Here the choice can only be made for each conversation, since that is what the devices have in common, so
+the weakness just described is real: with several devices that sample, a total over all of
+them can be too high. The answer carries a note that says so.
+
+*What was added up without addresses* cannot be compared between devices at all. Of two
+routers on one path it would count twice, of two sites it must. Each device's part is
+counted in the share that the same device won of the conversations that can be compared, in
+that hour and for that protocol. Two sites have nothing in common and win all of theirs;
+two routers on one path win half each. A protocol of which every conversation is small,
+such as ICMP, has none to compare; its part is counted in the share the device won of
+everything. It is an estimate, and the only one in these totals.
+
+For the same reason *which interface traffic came in by* is only answered for one device.
+Counted once, a conversation is at one of the devices it crossed, and the interfaces of the
+others would look idle.
+
+The hourly table is without ports, so it could not make the second choice. It carries the
+result instead: each row has what was observed, what counts for the device and what counts
+for the estate.
+
+### An hour is not finished when it is over
+
+Traffic is reported when a flow ends and counted in the minutes it took place in, so an
+hour can still change after it has been added up. Each write raises a number for the hours
+it touched, in the same transaction, and each sum notes the number it was made from. Where
+the two differ, the hour is read from the minutes and is due to be added up again. Nothing
+has to guess how late data can be, and no answer mixes an old sum with new minutes. The
+adding up does not depend on collection being on, and is done once more for the hours whose
+minutes are about to be dropped: an hour without its minutes is never added up again.
+
+### Held against the counters
+
+The comparison with an interface's own counters is made over the same ten minutes on both
+sides, and only those in which there are both. Otherwise a device that began to export an
+hour ago would seem to explain a sixth of its traffic, and the obvious remedy, a sampling
+rate set by hand, would make every later figure wrong.
+
+### What is not believed about the network
+
+The port is open and unauthenticated, and UDP source addresses can be forged. Anybody who
+can reach it and knows a device's address can invent traffic for it; that is a property of
+these protocols, and the port belongs in a management network. What the collector does
+ensure is that it stays bounded: datagrams for each sender, templates, waiting data,
+conversations and rows all have limits, for each device and for all of them together, so
+has the work that records of long flows can cause, and
+only addresses in the inventory get anything stored. A counter with a value that no link
+could have reached stops at a limit instead of running over, so that one broken device does
+not stop everybody's figures from being stored.
+
+What an exporter has said about its records is stored with it, since it says so only every
+few minutes. A server that is started again reads the next datagram and does not wait.
+
+The simulator (`internal/flowsim`) was written from the published formats by somebody who
+had not seen the collector, and its output was read by two independent decoders. That
+protects against a misreading shared by both ends. It does not replace a real router, whose
+mistakes nobody would think of simulating.
+
 ## Path trace without probes
 
 `internal/pathtrace` walks the routing tables already collected, so it answers for
@@ -1191,14 +1318,15 @@ answer from a stale table is worse than an honest one, so staleness is on screen
 
 ## What is deliberately not here
 
-gNMI streaming, and putting a compliance violation right automatically. A policy reports
-and says how to fix it; the change itself goes through a push, which somebody reads and
-approves.
+gNMI streaming, cloud flow logs, and putting a compliance violation right automatically. A
+policy reports and says how to fix it; the change itself goes through a push, which
+somebody reads and approves. Flow data does not raise alerts yet, and is not used by path
+trace or by the capacity report.
 
-Seven things that were on that list have since been built and have moved into the sections
+Eight things that were on that list have since been built and have moved into the sections
 above: syslog and SNMP trap ingestion, an event rule that can raise, group and clear an
 alert, configuration backup with diff and search, notification channels, reporting over
-a period, configuration push and restore, and compliance policy. Notification stayed separate from the
+a period, configuration push and restore, compliance policy, and flow analytics. Notification stayed separate from the
 alerting engine on purpose — deciding that something matters and deciding where to send
 it are different decisions, and a product that conflates them ends up with a notifier
 that cannot be reasoned about. The seam is visible in the code: `internal/alerting`

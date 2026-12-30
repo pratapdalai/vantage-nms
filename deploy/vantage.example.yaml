@@ -96,6 +96,11 @@ retention:
   # position and have no age, the daily posture history lasts as long as its policy, and
   # waivers are kept for as long as their policy and their device both exist.
   compliance_run_days: 30
+  # Conversations to the minute, for "what filled this link at 14:20", and by the hour,
+  # for "what has it been used for since spring". The first is by far the larger table.
+  # flow_days cannot be 1: an hour is added up after it is over.
+  flow_days: 7
+  flow_hour_days: 90
 
 # --- Configuration backup -----------------------------------------------------
 #
@@ -355,6 +360,33 @@ trap:
   #     auth_password: "..."
   #     priv_protocol: AES256
   #     priv_password: "..."
+
+# --- Flow data ----------------------------------------------------------------
+#
+# NetFlow v5 and v9, IPFIX and sFlow v5: what a link is used for, and by whom. OFF by
+# default like the two listeners above, and an unauthenticated UDP port like them.
+#
+# Only data from addresses in the inventory is stored. An address no device has is listed
+# on the Traffic page, under Exporters, where somebody can say whose it is.
+
+flow:
+  enabled: false
+  # The format is read from the datagram, so every port takes all four.
+  listen: [":2055", ":4739", ":6343"]
+  read_buffer_bytes: 8388608  # for each socket. Linux grants at most net.core.rmem_max
+  queue_size: 8192            # datagrams waiting to be read
+  per_source_rate: 5000       # datagrams a second from one address, of about 30 flows each
+  per_source_burst: 20000
+  flush_interval: 30s         # how far behind the page is
+  senders_interval: 30s       # how long a device added to the inventory waits
+  # How many conversations of one device are kept apart, the largest first. The traffic of
+  # the rest is added up without its addresses, so totals are complete whatever is set here.
+  # In the first two a conversation counts once for every minute that it lasted: a device
+  # that reports a long one every half hour (its active timeout) needs thirty times the room
+  # of one that does so every minute.
+  max_conversations: 100000   # in memory between two writes
+  keep_per_flush: 5000        # rows for each minute that a write is about
+  keep_per_hour: 1000         # rows for each hour of the hourly table
 
 ingest:
   # The buffer between the listeners and the database. It absorbs bursts; it is not a

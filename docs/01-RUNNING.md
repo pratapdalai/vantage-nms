@@ -46,7 +46,7 @@ On start it will:
    be re-credentialled by hand. It logs loudly when it generates one.
 4. Create the bootstrap admin if the users table is empty.
 5. Start the poller, the alerting engine, the discovery worker, the HTTP server, and
-   the syslog and trap listeners if they are enabled — they are not, by default.
+   the syslog, trap and flow listeners if they are enabled — they are not, by default.
 6. Start the configuration backup scheduler if it is enabled — it is not, by default.
    When it is, it logs the host-key policy it is running under, and warns loudly if
    that policy is `insecure` or the legacy SSH algorithms are on.
@@ -718,6 +718,149 @@ wrong since March is not worth waking anybody for.
 `VANTAGE_TEST_DATABASE_URL` names a database. They create and delete tenants in it, so
 do not point it at one you care about.
 
+## 12. Seeing what uses a link
+
+An interface counter says that a link is full. Flow data says with what. Routers and
+switches can send a summary of every conversation they forward, as NetFlow v5, NetFlow v9,
+IPFIX or sFlow v5, and the **Traffic** page adds those up by application, address,
+conversation, interface, marking or autonomous system. Like the other listeners it is an
+unauthenticated UDP port, so it is **off by default**.
+
+```yaml
+flow:
+  enabled: true
+  listen: [":2055", ":4739", ":6343"]
+```
+
+The format is read from the datagram, so any port takes all four. There are three only
+because devices come with three different ones filled in.
+
+Then point the devices at this server. On IOS-XE, for instance:
+
+```
+flow exporter VANTAGE
+ destination 192.0.2.10
+ source Loopback0
+ transport udp 2055
+ template data timeout 60
+ option sampler-table
+flow monitor VANTAGE-IN
+ record netflow ipv4 original-input
+ exporter VANTAGE
+ cache timeout active 60
+interface GigabitEthernet0/0/1
+ ip flow monitor VANTAGE-IN input
+```
+
+**Repeat the last two lines on every interface that traffic can come in by.** What leaves
+by an interface is known from having come in by another, so with the monitor on the uplink
+alone, the page shows its downloads and none of its uploads. If only one interface can have
+it, put it there as `input` and as `output`; what crosses both sides of a device is still
+counted once. **IPv6 needs a monitor of its own**, with `record netflow ipv6 original-input`,
+applied with `ipv6 flow monitor`.
+
+Three things in there matter:
+
+- **`source`** has to be an address the inventory knows for the device: its management
+  address, or an address of one of its interfaces. Data from any other address is counted
+  and not stored.
+- **`cache timeout active 60`** makes the router report a long conversation every minute.
+  The default on much equipment is half an hour. The traffic is still put into the minutes
+  it was sent in, spread evenly, but it arrives half an hour late. A record that covers
+  more than an hour is taken as the last hour.
+- **`option sampler-table`** makes the device say what it samples. See below.
+
+### Reading the page
+
+**Overview** is the traffic over time and what it was made of. Click a line to look inside
+it: an application leads to its conversations, a sender to whom it sent to. Each step is a
+filter at the top, and the address of the page holds all of them, so it can be sent to
+somebody. **Conversations** lists single conversations with ports, for up to a day.
+**Interfaces** and **Exporters** say whether the rest can be believed.
+
+The time shown ends now, unless **Until** says otherwise: 15 minutes until 14:30 last
+Tuesday are the ones in which the link was full. Do that before sending somebody the
+address, or they will see another quarter of an hour than you did.
+
+- **Everything is counted once.** A conversation that crosses four routers is reported four
+  times, and by a router that watches both sides of itself, eight. With no device chosen,
+  each is counted at one device; with a device chosen, at one side of it. What passes one
+  device twice, such as a core switch with a firewall attached to it, counts twice at that
+  device, and in the total of the whole network too if that is the device it is counted at.
+- **An application is a port number.** Anything can run on port 443.
+- **"Added up without addresses"** is traffic of conversations too small to have been kept
+  apart. It is in the total and, if its port has a name, under its application, but nobody
+  can say whose it was. With a filter for an address, or for a port without a name, it
+  cannot be known whether it belongs there. It is then left out, and the page says how much
+  could be missing.
+- **Anything longer than six hours, or older than `retention.flow_days`, is read by the
+  hour**, where fewer conversations are kept apart (`flow.keep_per_hour`).
+- **Averages are over the time shown**, including the part of it before the device began to
+  export. Only the Interfaces tab leaves that out, since it compares with something that has
+  been measured all along.
+
+### Checking that the figures are right
+
+Flow figures can be wrong by a factor of a thousand without looking wrong, because a device
+that samples one packet in a thousand has to say so and not every device does.
+
+The **Interfaces** tab puts what the flows add up to next to what the interface counted
+itself. Near 100% is right. A tenth of a per cent means a sampling rate that nobody
+mentioned; 200% means that something is reported twice, or scaled twice; nothing in one
+direction means that the export is on for the other one only; and a large part missing in
+both is often IPv6. It needs polling, and an interface with little traffic is not judged. A
+few per cent below is normal: counters include Ethernet headers, and traffic that is not
+IP. Interfaces that are busy by their counters and in no flow data at all are listed below
+the others.
+
+The **Exporters** tab lists every address that sends, and for each what is wrong with it:
+nobody claims it, it does not say whether it samples, part of what it numbered did not
+arrive, its clock is wrong, or it sends data without the template that describes it. An
+operator can say there which device an address belongs to, set a sampling rate, or have an
+address ignored. A rate set by hand is believed over what the device says, and applies to
+what arrives from then on. All of these are in the audit log.
+
+With **sampled** data, two more things hold. Large totals are close and small ones are
+guesses: a conversation of which one packet was caught is shown as a thousand packets or
+not at all. And with several devices that sample, the total over all of them can be too
+high, because two devices rarely catch the same short conversation in a way that shows it
+to be the same one. The page says so when it applies; choose a device for an exact answer.
+
+### What it costs
+
+Rows per minute depend on how many conversations are kept apart, and that has limits. They
+are for each device **and each minute that a write is about**: at most `flow.keep_per_flush`
+conversations of every such minute get a row, and `flow.keep_per_hour` of every hour in the
+table that is kept longer. That is where the active timeout counts. Reported every minute, a
+write is about two or three minutes. Reported every half hour, a long conversation is about
+thirty-one, takes that many rows, and takes that many of the `flow.max_conversations` too.
+For planning, take about 200 bytes a row, or measure with one busy router for a day.
+
+A question about one device is answered in a second or two. One about every device has to
+find each conversation in the reports of all of them, and on a large estate a long window
+can take longer than the 45 seconds it is given. The page then says so and asks for a
+shorter time or a device. A server works on three questions about traffic at a time and
+lets the others wait their turn, so that asking cannot keep the database from storing.
+
+| | |
+|---|---|
+| `flow.per_source_rate` | **5000** datagrams a second from one address, with bursts of `per_source_burst` (**20000**). A datagram holds about thirty flows. |
+| `flow.read_buffer_bytes` | **8 MB**, asked of the kernel for each socket. Linux grants no more than `net.core.rmem_max`, which is far less until raised, and does not say so. |
+| `flow.flush_interval` | **30s**. How far behind the page is. |
+| `flow.senders_interval` | **30s**. How long a device added to the inventory waits before its data is taken. |
+| `flow.max_conversations` | **100000** for each device in memory between two writes, counted once for every minute they lasted. Beyond it the smallest are added up. All devices together have room for ten times that. |
+| `flow.keep_per_flush` | **5000** of each minute get a row, the largest. |
+| `flow.keep_per_hour` | **1000** for each device in the hourly table. |
+| `retention.flow_days` | **7** days to the minute; at least 2. |
+| `retention.flow_hour_days` | **90** days to the hour. |
+
+It has been tested against a simulator written from the published formats and against
+reference packets, not against real equipment. Before relying on a new platform, look at
+its line on both tabs. One case is known to be read as half of the truth: nProbe can put
+both directions of a conversation into one NetFlow v9 record, as fields 1 and 23, and the
+second is not read, because on routers it is the same traffic once more. Use a template
+with one direction in each record.
+
 ## Scaling out
 
 The binary is stateless. Run more of it against the same database:
@@ -737,6 +880,11 @@ The binary is stateless. Run more of it against the same database:
   address and write to the same `events` table. Per-sender rate limiting is also
   per-process, which means a sender reaching two nodes gets two budgets — point each
   device at one node, or put a load balancer in front that keeps a source on one node.
+  For flow data that is a requirement and not advice: NetFlow v9 and IPFIX describe their
+  records in separate datagrams, and a node that did not get the description cannot read
+  the data. Each node stores the descriptions it has and reads them when it starts, so a
+  restart loses nothing but what arrives during it. A node that takes over while it is
+  running keeps the data until the device repeats the description, for half an hour at most.
 
 ## Operational notes
 

@@ -44,6 +44,9 @@ const (
 	// product storing anything that address says, which is suppression by another
 	// name and belongs in the same part of the trail.
 	AuditEventSourceDecide = "event_source.decide"
+	// The same decision about a sender of flow data, and the sampling rate its figures are
+	// multiplied by.
+	AuditFlowExporterDecide = "flow_exporter.decide"
 
 	AuditConfigBackup     = "config.backup"
 	AuditConfigToggle     = "config.toggle"
@@ -312,7 +315,8 @@ var auditActions = map[string]AuditActionInfo{
 	// this address sends". An operator reading the trail after a quiet night needs
 	// that alongside the maintenance windows, not in a separate category they have to
 	// know to look in.
-	AuditEventSourceDecide: {AuditEventSourceDecide, "Decided about an event sender", AuditCatEvents, false, true},
+	AuditEventSourceDecide:  {AuditEventSourceDecide, "Decided about an event sender", AuditCatEvents, false, true},
+	AuditFlowExporterDecide: {AuditFlowExporterDecide, "Decided about a flow exporter", AuditCatEvents, false, true},
 }
 
 // AuditCatalog returns every action the product can record, ordered by category then

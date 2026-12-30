@@ -19,18 +19,19 @@ reported over a period and exportable, and held against a service level with an 
 budget, a configuration can be written back — planned against the live device, reviewed
 command by command, applied by a second person, and proved by reading the device again
 afterwards — and every stored configuration can be checked against a policy, with a
-report that says how much of the estate it could not read.**
+report that says how much of the estate it could not read. Phase 3 has begun: flow data
+from NetFlow, IPFIX and sFlow now says what a link is used for, and by whom.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~88,000 lines across 211 files |
-| Schema | PostgreSQL, 19 migrations |
+| Backend | Go, ~99,000 lines across 234 files |
+| Schema | PostgreSQL, 20 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 26 pages |
-| Tests | 67 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 1,641 checks across fourteen harnesses — 245 configuration compliance, 189 configuration backup, 169 configuration push, 159 notification delivery, 127 event rules, 126 service levels, 112 reporting, 91 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
+| Frontend | React + TypeScript, 27 pages |
+| Tests | 73 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 1,782 checks across fifteen harnesses — 245 configuration compliance, 189 configuration backup, 169 configuration push, 159 notification delivery, 141 traffic analysis, 127 event rules, 126 service levels, 112 reporting, 91 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -55,7 +56,7 @@ Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
 
 ## Verification
 
-Fourteen harnesses, all against a real database — none of them mocks anything, and four of
+Fifteen harnesses, all against a real database — none of them mocks anything, and five of
 them do not mock what is on the other end of the wire either:
 
 ```bash
@@ -75,6 +76,7 @@ PSQL=psql scripts/verify-reports.sh       # 112 checks: the figures, and what th
 PSQL=psql scripts/verify-push.sh          # 169 checks: writing to a network, and everything it declines to do
 PSQL=psql scripts/verify-sla.sh           # 126 checks: the promise, and whether it can still be kept
 PSQL=psql scripts/verify-compliance.sh    # 245 checks: whether "compliant" can be believed
+PSQL=psql scripts/verify-flow.sh          # 141 checks: traffic by application and address, to the byte
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -433,6 +435,18 @@ announced once and never to a pager.
 What the harness could not show, tests against a database do: a policy corrected, a waiver
 granted, a device deleted or the sweep cut short half-way through an evaluation.
 
+`verify-flow.sh` compares figures with what was sent, because a flow collector that is
+wrong looks exactly like one that is right. It sends all four formats from simulated
+exporters and requires the answers to match to the byte: after sampling has been multiplied
+out, when the template comes after the data, from a router whose clock is three years slow,
+for a flow that took half an hour, and for one conversation reported by two devices and from
+both sides of one. It also checks what is refused: data from an address nobody claims, from
+one that two devices claim, and from one an operator chose to ignore.
+
+It found that looking up the names of addresses failed for every question that had any, and
+a test against a database in India's time zone found that no hour was ever added up there.
+Neither showed in anything run before.
+
 The devices harness is where most of the real bugs were found, because they were the kind
 that only appear end to end and over time: role inference that rooted the dependency tree on
 an access switch and left the core a leaf, OSPF routes reported as BGP from the wrong
@@ -485,6 +499,8 @@ internal/notifysim/    HTTP and SMTP sinks on real sockets, for the harness
 internal/reporting/    availability, capacity and inventory over a period; the scheduler
 internal/syslogd/      syslog listeners and the RFC 3164/5424/Cisco parser
 internal/trapd/        SNMP trap and inform receiver, v1 to v2c translation
+internal/flow/         NetFlow v5/v9, IPFIX and sFlow: decoders, templates, sampling, accounting
+internal/flowsim/      simulated flow exporters, for the harness
 internal/ingest/       sender resolution, per-source flood control, batched writes
 internal/vault/        envelope encryption for device credentials
 internal/auth/         Argon2id passwords, pinned-algorithm JWT sessions
@@ -494,6 +510,9 @@ deploy/                Dockerfile, compose, example configuration
 ```
 
 ## Next
+
+Phase 3 continues with the digital twin and snapshot diff, a query language over the
+network, what-if simulation, gNMI streaming and controller APIs. Besides those:
 
 1. Redaction against real equipment. Masking now reads a line with the blocks around it,
    covers change plans, transcripts, syslog text and alerts as well as configurations,
@@ -506,7 +525,10 @@ deploy/                Dockerfile, compose, example configuration
 3. On-call rotations and escalation policies are deliberately not on this list. That is
    a paging product, and the honest thing is to integrate with the ones that exist —
    which is what the PagerDuty channel does.
-4. Re-quote competitor pricing before committing to the pricing wedge.
+4. Flow data against real routers. The decoders were checked against the published formats
+   and against two independent implementations, and never against a device. Sampling is
+   where platforms differ most.
+5. Re-quote competitor pricing before committing to the pricing wedge.
 
 Done since the first draft of this list: SNMP collection, driver identification and
 neighbour discovery are now proven against live agents rather than by unit test alone
@@ -526,7 +548,8 @@ armed with a revert timer the device itself enforces, and proved by reading the 
 again over a new connection (`verify-push.sh`, 169 checks); availability is held
 against an objective with an error budget (`verify-sla.sh`, 126 checks); every stored
 configuration is checked against policies that say what they could not assess, with
-exceptions that expire (`verify-compliance.sh`, 245 checks); and the module path is
+exceptions that expire (`verify-compliance.sh`, 245 checks); traffic is broken down by who and what, counted
+once however many devices report it (`verify-flow.sh`, 141 checks); and the module path is
 settled at `github.com/pratapdalai/vantage-nms`.
 
 ## Licence

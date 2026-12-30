@@ -80,6 +80,10 @@ type Config struct {
 	Trap   TrapConfig   `yaml:"trap"`
 	Ingest IngestConfig `yaml:"ingest"`
 
+	// Flow receives NetFlow, IPFIX and sFlow. Off by default for the reason the two
+	// listeners above are: it opens a port without authentication.
+	Flow FlowConfig `yaml:"flow"`
+
 	// Bootstrap creates the first admin account on an empty install.
 	BootstrapEmail    string `yaml:"bootstrap_email"`
 	BootstrapPassword string `yaml:"bootstrap_password"`
@@ -256,6 +260,42 @@ type IngestConfig struct {
 	ResolveNegativeTTL time.Duration `yaml:"resolve_negative_ttl"`
 }
 
+// FlowConfig configures the flow collector.
+type FlowConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Listen are the UDP bind addresses. Which format a datagram is in is read from the
+	// datagram, so any of them takes all four; there are three because devices come with
+	// three different ports filled in.
+	Listen []string `yaml:"listen"`
+
+	// ReadBufferBytes is the kernel receive buffer requested for each socket. See
+	// SyslogConfig.ReadBufferBytes: the same clamp applies, and here it matters more,
+	// because a router sends its flows in bursts.
+	ReadBufferBytes int `yaml:"read_buffer_bytes"`
+	// QueueSize is how many datagrams may wait to be read.
+	QueueSize int `yaml:"queue_size"`
+	// PerSourceRate and PerSourceBurst bound the datagrams a second accepted from one
+	// exporter, so that one gone wrong loses its own and not everybody's. A datagram holds
+	// about thirty flows.
+	PerSourceRate  float64 `yaml:"per_source_rate"`
+	PerSourceBurst float64 `yaml:"per_source_burst"`
+
+	// FlushInterval is how often what has been added up is written.
+	FlushInterval time.Duration `yaml:"flush_interval"`
+	// SendersInterval is how often the addresses that data is accepted from are read from
+	// inventory, and so how long a new device waits.
+	SendersInterval time.Duration `yaml:"senders_interval"`
+
+	// MaxConversations is how many conversations of one device are kept apart in memory
+	// between two writes, and KeepPerFlush how many of those get a row for each minute,
+	// largest first. In both, a conversation counts once for every minute that it lasted. The
+	// traffic of the rest is added up without its addresses, so totals stay complete.
+	MaxConversations int `yaml:"max_conversations"`
+	KeepPerFlush     int `yaml:"keep_per_flush"`
+	// KeepPerHour is the same for the hourly table, which is the one that is kept.
+	KeepPerHour int `yaml:"keep_per_hour"`
+}
+
 // RetentionConfig controls how long raw samples are kept.
 type RetentionConfig struct {
 	// RawDays is the retention of raw samples, enforced by dropping whole partitions.
@@ -267,6 +307,11 @@ type RetentionConfig struct {
 	// rolled up, whereas an event is evidence and the question it answers -- "what
 	// did this device say before it failed" -- is usually asked long afterwards.
 	EventDays int `yaml:"event_days"`
+
+	// FlowDays is how long conversations are kept to the minute, and FlowHourDays how long
+	// they are kept to the hour. The first is by far the larger table.
+	FlowDays     int `yaml:"flow_days"`
+	FlowHourDays int `yaml:"flow_hour_days"`
 
 	// ConfigVersions is how many configuration versions to keep per device and kind.
 	// Counted rather than aged because the question a history answers is "what did this
@@ -346,6 +391,8 @@ func Default() Config {
 			RawDays:         90,
 			PartitionsAhead: 3,
 			EventDays:       180,
+			FlowDays:        7,
+			FlowHourDays:    90,
 			ConfigVersions:  50,
 			ConfigDays:      0,
 			BackupRunDays:   30,
@@ -385,6 +432,19 @@ func Default() Config {
 			// device is being added right now, and an operator who has just adopted
 			// a sender should not wait five minutes to see it resolve.
 			ResolveNegativeTTL: 30 * time.Second,
+		},
+		Flow: FlowConfig{
+			// NetFlow, IPFIX and sFlow, in that order.
+			Listen:           []string{":2055", ":4739", ":6343"},
+			ReadBufferBytes:  8 << 20,
+			QueueSize:        8192,
+			PerSourceRate:    5000,
+			PerSourceBurst:   20000,
+			FlushInterval:    30 * time.Second,
+			SendersInterval:  30 * time.Second,
+			MaxConversations: 100000,
+			KeepPerFlush:     5000,
+			KeepPerHour:      1000,
 		},
 	}
 }
@@ -433,6 +493,8 @@ func Load(path string) (Config, error) {
 
 	envInt("VANTAGE_RETENTION_RAW_DAYS", &cfg.Retention.RawDays)
 	envInt("VANTAGE_RETENTION_EVENT_DAYS", &cfg.Retention.EventDays)
+	envInt("VANTAGE_RETENTION_FLOW_DAYS", &cfg.Retention.FlowDays)
+	envInt("VANTAGE_RETENTION_FLOW_HOUR_DAYS", &cfg.Retention.FlowHourDays)
 	envInt("VANTAGE_RETENTION_CONFIG_VERSIONS", &cfg.Retention.ConfigVersions)
 	envInt("VANTAGE_RETENTION_CONFIG_DAYS", &cfg.Retention.ConfigDays)
 
@@ -489,6 +551,18 @@ func Load(path string) (Config, error) {
 	envInt("VANTAGE_INGEST_QUEUE_SIZE", &cfg.Ingest.QueueSize)
 	envFloat("VANTAGE_INGEST_PER_SOURCE_RATE", &cfg.Ingest.PerSourceRate)
 	envFloat("VANTAGE_INGEST_PER_SOURCE_BURST", &cfg.Ingest.PerSourceBurst)
+
+	envBool("VANTAGE_FLOW_ENABLED", &cfg.Flow.Enabled)
+	envList("VANTAGE_FLOW_LISTEN", &cfg.Flow.Listen)
+	envInt("VANTAGE_FLOW_READ_BUFFER", &cfg.Flow.ReadBufferBytes)
+	envInt("VANTAGE_FLOW_QUEUE_SIZE", &cfg.Flow.QueueSize)
+	envFloat("VANTAGE_FLOW_PER_SOURCE_RATE", &cfg.Flow.PerSourceRate)
+	envFloat("VANTAGE_FLOW_PER_SOURCE_BURST", &cfg.Flow.PerSourceBurst)
+	envDur("VANTAGE_FLOW_FLUSH_INTERVAL", &cfg.Flow.FlushInterval)
+	envDur("VANTAGE_FLOW_SENDERS_INTERVAL", &cfg.Flow.SendersInterval)
+	envInt("VANTAGE_FLOW_MAX_CONVERSATIONS", &cfg.Flow.MaxConversations)
+	envInt("VANTAGE_FLOW_KEEP_PER_FLUSH", &cfg.Flow.KeepPerFlush)
+	envInt("VANTAGE_FLOW_KEEP_PER_HOUR", &cfg.Flow.KeepPerHour)
 
 	if cfg.DatabaseURL == "" {
 		return cfg, fmt.Errorf("database_url is required " +
@@ -552,6 +626,19 @@ func Load(path string) (Config, error) {
 		// anything wrong with it, and the operator is told the wrong thing.
 		return cfg, fmt.Errorf("reporting.timeout is %s; a report over a long window "+
 			"legitimately takes longer than that", cfg.Reporting.Timeout)
+	}
+	if cfg.Flow.Enabled && len(cfg.Flow.Listen) == 0 {
+		return cfg, fmt.Errorf("flow.enabled is true but flow.listen is empty; " +
+			"there is nothing to receive flow data on")
+	}
+	// The hour a flow is counted in can be the one before last, and has to be added up from
+	// its minutes before those are dropped.
+	if cfg.Retention.FlowDays == 1 {
+		return cfg, fmt.Errorf("retention.flow_days is 1; the floor is 2, because the hourly " +
+			"figures are made from the minutes")
+	}
+	if cfg.Retention.FlowDays < 0 || cfg.Retention.FlowHourDays < 0 {
+		return cfg, fmt.Errorf("retention.flow_days and retention.flow_hour_days cannot be negative")
 	}
 	if cfg.Retention.ReportDays < 0 {
 		return cfg, fmt.Errorf("retention.report_days is %d; it cannot be negative",

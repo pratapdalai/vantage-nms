@@ -30,6 +30,9 @@
   --series-1: #338ced;
   --series-2: #e76624;
   --series-3: #00a888;
+  --series-4: #d28e05;
+  --series-5: #e24d8b;
+  --series-rest: #5c5c5c; /* what is not named; neutral, so that it is no series */
 
   /* Status — fixed, never themed, always paired with an icon and a label */
   --good: #0aac23;
@@ -81,6 +84,9 @@
   --series-1: #257de0;
   --series-2: #f47230;
   --series-3: #00b894;
+  --series-4: #f2a600;
+  --series-5: #ee7fac;
+  --series-rest: #b4b4b4;
 
   --good-ink: #097a19;      /* 5.0:1 on --surface-2 */
   --warning-ink: #8a5a00;   /* 5.4:1 */
@@ -1904,4 +1910,43 @@ input.cfg-pattern { flex: 1; width: auto; min-width: 220px; }
   .cmp-finding { border-left: 3px solid CanvasText; }
   .cmp-day-fail { background: CanvasText; }
   .cmp-day-open { background: repeating-linear-gradient(135deg, CanvasText 0 1px, Canvas 1px 5px); }
+}
+
+/* ---------------------------------------------------------------------------
+   Traffic
+   --------------------------------------------------------------------------- */
+.traffic-filters {
+  display: grid; gap: 12px; align-items: end;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+}
+.traffic-filters .field { margin-bottom: 0; }
+/* An inline select sits on a text baseline, and leaves its label higher or lower than the
+   next one's. */
+.traffic-filters select { display: block; }
+.traffic-filters .field > label { margin-bottom: 0; }
+.traffic-until, .traffic-until label { align-items: center; margin: 0; }
+.traffic-until input { width: auto; height: 27px; padding: 2px 8px; font-size: 13px; }
+.traffic-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 12px; }
+.traffic-chips .chip { display: inline-flex; gap: 6px; align-items: center; }
+
+/* A square, not the line that a line chart's legend has: these are areas. */
+.traffic-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; display: inline-block; }
+
+.traffic-table td { vertical-align: top; }
+.traffic-table .traffic-name { display: flex; gap: 9px; align-items: baseline; }
+.traffic-table .traffic-name > div { min-width: 0; overflow-wrap: anywhere; }
+.traffic-table .link-btn { text-align: left; font-weight: 600; }
+.traffic-share { min-width: 130px; }
+.traffic-share .bar-track { margin-top: 5px; }
+.traffic-notes { margin: 0; padding: 0; list-style: none; font-size: 12.5px; line-height: 1.45; }
+.traffic-notes li { padding-left: 16px; position: relative; color: var(--text-secondary); }
+.traffic-notes li + li { margin-top: 4px; }
+.traffic-notes li::before { content: '·'; position: absolute; left: 5px; }
+.traffic-notes li.attention { color: var(--text-primary); }
+.traffic-notes li.attention::before { content: '▲'; font-size: 9px; left: 0; top: 3px; color: var(--warning-ink); }
+.traffic-decide { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+.traffic-decide .field { margin-bottom: 0; min-width: 200px; }
+
+@media (forced-colors: active) {
+  .traffic-swatch { border: 1px solid CanvasText; }
 }

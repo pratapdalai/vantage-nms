@@ -24,6 +24,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/auth"
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
+	"github.com/pratapdalai/vantage-nms/internal/flow"
 	"github.com/pratapdalai/vantage-nms/internal/ingest"
 	"github.com/pratapdalai/vantage-nms/internal/notify"
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
@@ -47,6 +48,11 @@ type Deps struct {
 	// is the default; the health endpoint reports that rather than pretending to be
 	// receiving.
 	Ingest *ingest.Pipeline
+	// Flows is the flow collector, nil when it is off. FlowDays and FlowHourDays are how
+	// long its two tables are kept, 0 for ever.
+	Flows        *flow.Collector
+	FlowDays     int
+	FlowHourDays int
 	// Backup captures device configurations. Present even when the scheduler is off,
 	// so that "back up now" works on an install that has not turned the schedule on --
 	// which is how most operators will try it for the first time.
@@ -168,6 +174,12 @@ func (s *Server) routes() chi.Router {
 			priv.Get("/events/health", s.handleIngestHealth)
 			priv.Get("/events/catalog", s.handleTrapCatalog)
 
+			// Traffic. Open to any signed-in reader, as the topology and the events are.
+			priv.Get("/flow/status", s.handleFlowStatus)
+			priv.Get("/flow/breakdown", s.handleFlowBreakdown)
+			priv.Get("/flow/records", s.handleFlowRecords)
+			priv.Get("/flow/interfaces", s.handleFlowInterfaces)
+
 			// Configuration backup. Everything readable here serves the REDACTED
 			// rendering, in which every credential is a keyed fingerprint; the real
 			// bytes are an administrator action below.
@@ -278,6 +290,7 @@ func (s *Server) routes() chi.Router {
 				// Adopting or ignoring a sender changes what the product will store
 				// in future, so it is a write even though it stores nothing itself.
 				wr.Post("/events/sources/decide", s.handleDecideEventSource)
+				wr.Post("/flow/exporters/decide", s.handleDecideFlowExporter)
 
 				// Asking for a backup logs in to a device, so it is a write even
 				// though it only reads the device.

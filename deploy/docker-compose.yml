@@ -41,6 +41,18 @@ services:
       VANTAGE_BOOTSTRAP_PASSWORD: ${VANTAGE_BOOTSTRAP_PASSWORD:?set a bootstrap password in .env}
     ports:
       - "8080:8080"
+      # What devices send, if the listeners are turned on. Docker's own forwarding can
+      # replace the sender's address with its gateway's, and then no device is recognised.
+      # Where that happens, use network_mode: host instead of this list of ports. More has to
+      # change with it: vantaged is then no longer on the network where the database is
+      # called db, so publish 127.0.0.1:5432:5432 there and put 127.0.0.1 into
+      # VANTAGE_DATABASE_URL. And it does not run as root, so have it listen for syslog and
+      # traps above port 1023 and send them there, or give it cap_net_bind_service.
+      # - "514:514/udp"
+      # - "162:162/udp"
+      # - "2055:2055/udp"
+      # - "4739:4739/udp"
+      # - "6343:6343/udp"
     volumes:
       # Holds the key-encryption key. Back this volume up: without it, every stored
       # device credential is unreadable.

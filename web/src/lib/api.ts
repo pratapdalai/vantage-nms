@@ -42,7 +42,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T
 }
 
-const get = <T,>(path: string) => request<T>(path)
+const get = <T,>(path: string, signal?: AbortSignal) => request<T>(path, { signal })
 const post = <T,>(path: string, data?: unknown) =>
   request<T>(path, { method: 'POST', body: data === undefined ? undefined : JSON.stringify(data) })
 const put = <T,>(path: string, data?: unknown) =>
@@ -1860,7 +1860,134 @@ export interface ConfigMatch {
   line: string
 }
 
+// ---- Traffic ----------------------------------------------------------------
+
+export interface FlowNote { text: string; attention: boolean }
+
+export interface FlowExporter {
+  source_ip: string
+  state: 'resolved' | 'unknown' | 'ignored'
+  device_id?: number
+  hostname?: string
+  /** Somebody said whose it is, rather than inventory. */
+  decided: boolean
+  format?: string
+  agent_ip?: string
+  /** One packet in how many; 0 where the device does not say. */
+  sampling: number
+  sampling_override: number
+  clock_skew_sec: number
+  held: number
+  first_seen: string
+  last_seen: string
+  silent: boolean
+  datagrams: number
+  records: number
+  refused: number
+  lost_pct: number
+  notes: FlowNote[]
+}
+
+export interface FlowStatus {
+  enabled: boolean
+  listening?: string[]
+  exporters: FlowExporter[]
+  /** needs_device is a breakdown that means something for one device only. */
+  dimensions: { id: string; label: string; note?: string; needs_device?: boolean }[]
+  minute_days: number
+  /** When the minutes begin, if traffic from before that is known by the hour. */
+  minutes_from?: string
+  hour_days: number
+}
+
+export interface FlowLine {
+  key: string
+  label: string
+  note?: string
+  /** What to filter by to look at only this. Absent where there is no such filter. */
+  filter?: Record<string, string>
+  bytes: number
+  packets: number
+  flows: number
+  bps: number
+  pct: number
+  /** Bits a second, one for each of the answer's times. */
+  series: number[] | null
+}
+
+export interface FlowBreakdown {
+  by: string
+  from: string
+  to: string
+  step_sec: number
+  resolution: 'minute' | 'hour'
+  times: string[]
+  total: FlowLine
+  top: FlowLine[]
+  not_kept_apart: FlowLine
+  /** Traffic whose address or port was not kept, so that the filter cannot be held against
+   *  it. It is not in the total, and the most that could be missing from it. */
+  unplaced: { bytes: number; packets: number }
+  notes: string[]
+}
+
+export interface FlowRecord {
+  first: string
+  last: string
+  device_id: number
+  device: string
+  in_if: number
+  in_name?: string
+  out_if: number
+  out_name?: string
+  observed: string
+  src: string
+  dst: string
+  src_port: number
+  dst_port: number
+  proto: string
+  app: string
+  dscp: string
+  tcp_flags?: string
+  bytes: number
+  packets: number
+  flows: number
+}
+
+export interface FlowInterface {
+  device_id: number
+  hostname: string
+  if_index: number
+  name: string
+  alias?: string
+  speed_bps: number
+  in_bps: number
+  out_bps: number
+  in_counted_bps: number | null
+  out_counted_bps: number | null
+  in_explained_pct: number | null
+  out_explained_pct: number | null
+  /** How much of the time asked for the figures are about. */
+  compared_sec: number
+}
+
+export interface FlowInterfaces {
+  from: string
+  to: string
+  interfaces: FlowInterface[]
+  /** Busy by their counters, on devices that send flow data, and not in it. */
+  unseen: Omit<FlowInterface, 'in_explained_pct' | 'out_explained_pct'>[]
+}
+
 export const api = {
+  flowStatus: () => get<FlowStatus>('/flow/status'),
+  flowBreakdown: (q: URLSearchParams, signal?: AbortSignal) => get<FlowBreakdown>(`/flow/breakdown?${q}`, signal),
+  flowRecords: (q: URLSearchParams, signal?: AbortSignal) =>
+    get<{ records: FlowRecord[]; more: boolean }>(`/flow/records?${q}`, signal),
+  flowInterfaces: (q: URLSearchParams, signal?: AbortSignal) => get<FlowInterfaces>(`/flow/interfaces?${q}`, signal),
+  decideFlowExporter: (body: { source_ip: string; state?: string; device_id?: number; sampling?: number }) =>
+    post<{ source_ip: string }>('/flow/exporters/decide', body),
+
   login: (email: string, password: string) =>
     post<{ token: string; expires_at: string; user: User }>('/auth/login', { email, password }),
   logout: () => post<{ status: string }>('/auth/logout'),

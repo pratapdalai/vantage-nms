@@ -19,6 +19,9 @@ const nav: { group: string; items: NavItem[] }[] = [
     { to: '/devices', label: 'Devices', glyph: '▤' },
   ]},
   { group: 'Diagnose', items: [
+    // First, because "what is filling this link" is the question that follows most often
+    // on "this link is full".
+    { to: '/traffic', label: 'Traffic', glyph: '⇄' },
     { to: '/events', label: 'Events', glyph: '⚡' },
     { to: '/path-trace', label: 'Path trace', glyph: '↝' },
     // Under Diagnose rather than Configure, because the question a report answers --

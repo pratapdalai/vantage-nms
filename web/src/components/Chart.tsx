@@ -265,7 +265,7 @@ export function TimeSeriesChart({
 }
 
 /** Produces axis ticks at round numbers rather than at arbitrary data extremes. */
-function niceTicks(min: number, max: number, count: number): number[] {
+export function niceTicks(min: number, max: number, count: number): number[] {
   if (max <= min) return [min]
   const raw = (max - min) / count
   const mag = Math.pow(10, Math.floor(Math.log10(raw)))
@@ -279,7 +279,7 @@ function niceTicks(min: number, max: number, count: number): number[] {
   return out.length > 0 ? out : [min, max]
 }
 
-function shortNumber(v: number): string {
+export function shortNumber(v: number): string {
   const abs = Math.abs(v)
   if (abs >= 1e9) return `${(v / 1e9).toFixed(abs >= 1e10 ? 0 : 1)}G`
   if (abs >= 1e6) return `${(v / 1e6).toFixed(abs >= 1e7 ? 0 : 1)}M`

@@ -1,0 +1,1782 @@
+[
+  {
+    "name": "netflow5-two-records",
+    "spec": "Cisco NetFlow Collection Engine user guide, NetFlow Export Datagram Format, tables B-3 (version 5 header, 24 octets) and B-4 (version 5 flow record, 48 octets)",
+    "datagrams": [
+      "0005 0002 0036ee80 3b9aca00 075bcd15 00001267 00 00 0000 c000020a c6336414 cb007101 0003 0007 0000000c 00002328 00360420 0036e8a4 c93a 01bb 00 1b 06 00 fbf4 fbf5 18 18 0000 0a010203 0a090807 00000000 012c 0000 00000001 000000c8 0036ee80 0036ee80 13c4 13c5 00 00 11 b8 0000 0000 00 00 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.10",
+        "dst": "198.51.100.20",
+        "sport": 51514,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 27,
+        "in_if": 3,
+        "out_if": 7,
+        "bytes": 9000,
+        "packets": 12,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 64500,
+        "dst_as": 64501,
+        "start": "2026-03-14T09:25:53.500Z",
+        "end": "2026-03-14T09:26:52.000Z"
+      },
+      {
+        "src": "10.1.2.3",
+        "dst": "10.9.8.7",
+        "sport": 5060,
+        "dport": 5061,
+        "proto": 17,
+        "tos": 184,
+        "tcp_flags": 0,
+        "in_if": 300,
+        "out_if": 0,
+        "bytes": 200,
+        "packets": 1,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Two records after one header. The clock in the header says 2001 and must not show in the result: only SysUptime - Last counts. Record 1: 3600000 - 3598500 = 1500 ms before the export, lasting 3598500 - 3540000 = 58500 ms. Record 2: Last = SysUptime, so it ends when received, and lasts 0 ms. sampling_interval is all zero bits: mode 0, interval 0. Older exporters send these octets as reserved, so this is read as \"nothing stated\" (sampling 0), and nothing is scaled.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 5 [0005]\n  2: count = 2 [0002]\n  4: SysUptime ms = 3600000 [0036ee80]\n  8: unix_secs = 1000000000 [3b9aca00]\n  12: unix_nsecs = 123456789 [075bcd15]\n  16: flow_sequence = 4711 [00001267]\n  20: engine_type = 0 [00]\n  21: engine_id = 0 [00]\n  22: sampling_interval = mode 0, interval 0 [0000]\n  -- flow record\n  24: srcaddr = 192.0.2.10 [c000020a]\n  28: dstaddr = 198.51.100.20 [c6336414]\n  32: nexthop = 203.0.113.1 [cb007101]\n  36: input = 3 [0003]\n  38: output = 7 [0007]\n  40: dPkts = 12 [0000000c]\n  44: dOctets = 9000 [00002328]\n  48: First = 3540000 [00360420]\n  52: Last = 3598500 [0036e8a4]\n  56: srcport = 51514 [c93a]\n  58: dstport = 443 [01bb]\n  60: pad1 = 0 [00]\n  61: tcp_flags = 27 [1b]\n  62: prot = 6 [06]\n  63: tos = 0 [00]\n  64: src_as = 64500 [fbf4]\n  66: dst_as = 64501 [fbf5]\n  68: src_mask = 24 [18]\n  69: dst_mask = 24 [18]\n  70: pad2 = 0 [0000]\n  -- flow record\n  72: srcaddr = 10.1.2.3 [0a010203]\n  76: dstaddr = 10.9.8.7 [0a090807]\n  80: nexthop = 0.0.0.0 [00000000]\n  84: input = 300 [012c]\n  86: output = 0 [0000]\n  88: dPkts = 1 [00000001]\n  92: dOctets = 200 [000000c8]\n  96: First = 3600000 [0036ee80]\n  100: Last = 3600000 [0036ee80]\n  104: srcport = 5060 [13c4]\n  106: dstport = 5061 [13c5]\n  108: pad1 = 0 [00]\n  109: tcp_flags = 0 [00]\n  110: prot = 17 [11]\n  111: tos = 184 [b8]\n  112: src_as = 0 [0000]\n  114: dst_as = 0 [0000]\n  116: src_mask = 0 [00]\n  117: dst_mask = 0 [00]\n  118: pad2 = 0 [0000]\n  120 octets in all."
+  },
+  {
+    "name": "netflow5-sampled-1-in-100",
+    "spec": "Cisco NetFlow Collection Engine user guide, NetFlow Export Datagram Format, tables B-3 (version 5 header, 24 octets) and B-4 (version 5 flow record, 48 octets)",
+    "datagrams": [
+      "0005 0001 000f4240 6553f100 00000000 00000001 00 00 4064 c0000201 c6336401 cb007101 0001 0002 00000007 00001068 000f1b30 000f3e58 9c40 0050 00 18 06 00 0000 0000 18 18 0000",
+      "0005 0001 000f4628 6553f101 00000000 00000002 00 00 8064 c0000202 c6336402 cb007101 0001 0002 00000003 0000014d 000f433a 000f452e 9c41 0035 00 00 11 00 0000 0000 18 18 0000",
+      "0005 0001 000f4a10 6553f102 00000000 00000003 00 00 4001 c0000203 c6336403 cb007101 0001 0002 00000005 0000022b 000f49fc 000f4a06 9c42 0035 00 00 11 00 0000 0000 18 18 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.1",
+        "dst": "198.51.100.1",
+        "sport": 40000,
+        "dport": 80,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 24,
+        "in_if": 1,
+        "out_if": 2,
+        "bytes": 420000,
+        "packets": 700,
+        "sampling": 100,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:43.500Z",
+        "end": "2026-03-14T09:26:52.500Z"
+      },
+      {
+        "src": "192.0.2.2",
+        "dst": "198.51.100.2",
+        "sport": 40001,
+        "dport": 53,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 1,
+        "out_if": 2,
+        "bytes": 33300,
+        "packets": 300,
+        "sampling": 100,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.750Z",
+        "end": "2026-03-14T09:26:53.250Z"
+      },
+      {
+        "src": "192.0.2.3",
+        "dst": "198.51.100.3",
+        "sport": 40002,
+        "dport": 53,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 1,
+        "out_if": 2,
+        "bytes": 555,
+        "packets": 5,
+        "sampling": 1,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.480Z",
+        "end": "2026-03-14T09:26:53.490Z"
+      }
+    ],
+    "notes": "The top two bits of sampling_interval are the mode, the low 14 the interval. 0x4064 = 01 + 100, 0x8064 = 10 + 100, 0x4001 = 01 + 1. Read as one 16 bit number they would be 16484, 32868 and 16385. The last one states 1 in 1, that is unsampled, so sampling is 1 and not 0. Times: 1000 ms before export lasting 9000 ms; 250 ms lasting 500 ms; 10 ms lasting 10 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 5 [0005]\n  2: count = 1 [0001]\n  4: SysUptime ms = 1000000 [000f4240]\n  8: unix_secs = 1700000000 [6553f100]\n  12: unix_nsecs = 0 [00000000]\n  16: flow_sequence = 1 [00000001]\n  20: engine_type = 0 [00]\n  21: engine_id = 0 [00]\n  22: sampling_interval = mode 01, interval 100 [4064]\n  -- flow record\n  24: srcaddr = 192.0.2.1 [c0000201]\n  28: dstaddr = 198.51.100.1 [c6336401]\n  32: nexthop = 203.0.113.1 [cb007101]\n  36: input = 1 [0001]\n  38: output = 2 [0002]\n  40: dPkts = 7 [00000007]\n  44: dOctets = 4200 [00001068]\n  48: First = 990000 [000f1b30]\n  52: Last = 999000 [000f3e58]\n  56: srcport = 40000 [9c40]\n  58: dstport = 80 [0050]\n  60: pad1 = 0 [00]\n  61: tcp_flags = 24 [18]\n  62: prot = 6 [06]\n  63: tos = 0 [00]\n  64: src_as = 0 [0000]\n  66: dst_as = 0 [0000]\n  68: src_mask = 24 [18]\n  69: dst_mask = 24 [18]\n  70: pad2 = 0 [0000]\n  72 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- header\n  0: version = 5 [0005]\n  2: count = 1 [0001]\n  4: SysUptime ms = 1001000 [000f4628]\n  8: unix_secs = 1700000001 [6553f101]\n  12: unix_nsecs = 0 [00000000]\n  16: flow_sequence = 2 [00000002]\n  20: engine_type = 0 [00]\n  21: engine_id = 0 [00]\n  22: sampling_interval = mode 10, interval 100 [8064]\n  -- flow record\n  24: srcaddr = 192.0.2.2 [c0000202]\n  28: dstaddr = 198.51.100.2 [c6336402]\n  32: nexthop = 203.0.113.1 [cb007101]\n  36: input = 1 [0001]\n  38: output = 2 [0002]\n  40: dPkts = 3 [00000003]\n  44: dOctets = 333 [0000014d]\n  48: First = 1000250 [000f433a]\n  52: Last = 1000750 [000f452e]\n  56: srcport = 40001 [9c41]\n  58: dstport = 53 [0035]\n  60: pad1 = 0 [00]\n  61: tcp_flags = 0 [00]\n  62: prot = 17 [11]\n  63: tos = 0 [00]\n  64: src_as = 0 [0000]\n  66: dst_as = 0 [0000]\n  68: src_mask = 24 [18]\n  69: dst_mask = 24 [18]\n  70: pad2 = 0 [0000]\n  72 octets in all.\nDatagram 3 (offset: field = value [octets]):\n  -- header\n  0: version = 5 [0005]\n  2: count = 1 [0001]\n  4: SysUptime ms = 1002000 [000f4a10]\n  8: unix_secs = 1700000002 [6553f102]\n  12: unix_nsecs = 0 [00000000]\n  16: flow_sequence = 3 [00000003]\n  20: engine_type = 0 [00]\n  21: engine_id = 0 [00]\n  22: sampling_interval = mode 01, interval 1 [4001]\n  -- flow record\n  24: srcaddr = 192.0.2.3 [c0000203]\n  28: dstaddr = 198.51.100.3 [c6336403]\n  32: nexthop = 203.0.113.1 [cb007101]\n  36: input = 1 [0001]\n  38: output = 2 [0002]\n  40: dPkts = 5 [00000005]\n  44: dOctets = 555 [0000022b]\n  48: First = 1001980 [000f49fc]\n  52: Last = 1001990 [000f4a06]\n  56: srcport = 40002 [9c42]\n  58: dstport = 53 [0035]\n  60: pad1 = 0 [00]\n  61: tcp_flags = 0 [00]\n  62: prot = 17 [11]\n  63: tos = 0 [00]\n  64: src_as = 0 [0000]\n  66: dst_as = 0 [0000]\n  68: src_mask = 24 [18]\n  69: dst_mask = 24 [18]\n  70: pad2 = 0 [0000]\n  72 octets in all."
+  },
+  {
+    "name": "netflow5-uptime-wrapped",
+    "spec": "Cisco NetFlow Collection Engine user guide, NetFlow Export Datagram Format, tables B-3 (version 5 header, 24 octets) and B-4 (version 5 flow record, 48 octets)",
+    "datagrams": [
+      "0005 0002 00002000 6553f100 00000000 00000009 00 00 0000 c000021e c633641e cb007101 0004 0005 00000014 00000bb8 ffffe000 00000800 c350 0016 00 1a 06 00 0000 0000 18 18 0000 c000021f c633641f cb007101 0004 0005 00000002 0000008c ffffd000 fffffc00 c351 0035 00 00 11 00 0000 0000 18 18 0000"
+    ],
+    "received": "2026-01-01T00:00:05.000Z",
+    "expect": [
+      {
+        "src": "192.0.2.30",
+        "dst": "198.51.100.30",
+        "sport": 50000,
+        "dport": 22,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 26,
+        "in_if": 4,
+        "out_if": 5,
+        "bytes": 3000,
+        "packets": 20,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2025-12-31T23:59:48.616Z",
+        "end": "2025-12-31T23:59:58.856Z"
+      },
+      {
+        "src": "192.0.2.31",
+        "dst": "198.51.100.31",
+        "sport": 50001,
+        "dport": 53,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 4,
+        "out_if": 5,
+        "bytes": 140,
+        "packets": 2,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2025-12-31T23:59:44.520Z",
+        "end": "2025-12-31T23:59:55.784Z"
+      }
+    ],
+    "notes": "SysUptime is a 32 bit count of milliseconds and wraps after 49.7 days. Differences are taken modulo 2^32. Record 1: First 0xFFFFE000 is 8192 ms before the wrap, Last is 2048 ms after it, export is 8192 ms after it. Ended 8192 - 2048 = 6144 ms before export, lasted 2048 + 8192 = 10240 ms. Record 2: First 12288 ms and Last 1024 ms before the wrap. Ended 8192 + 1024 = 9216 ms before export, lasted 11264 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 5 [0005]\n  2: count = 2 [0002]\n  4: SysUptime ms = 8192 [00002000]\n  8: unix_secs = 1700000000 [6553f100]\n  12: unix_nsecs = 0 [00000000]\n  16: flow_sequence = 9 [00000009]\n  20: engine_type = 0 [00]\n  21: engine_id = 0 [00]\n  22: sampling_interval = mode 0, interval 0 [0000]\n  -- flow record\n  24: srcaddr = 192.0.2.30 [c000021e]\n  28: dstaddr = 198.51.100.30 [c633641e]\n  32: nexthop = 203.0.113.1 [cb007101]\n  36: input = 4 [0004]\n  38: output = 5 [0005]\n  40: dPkts = 20 [00000014]\n  44: dOctets = 3000 [00000bb8]\n  48: First = 4294959104 [ffffe000]\n  52: Last = 2048 [00000800]\n  56: srcport = 50000 [c350]\n  58: dstport = 22 [0016]\n  60: pad1 = 0 [00]\n  61: tcp_flags = 26 [1a]\n  62: prot = 6 [06]\n  63: tos = 0 [00]\n  64: src_as = 0 [0000]\n  66: dst_as = 0 [0000]\n  68: src_mask = 24 [18]\n  69: dst_mask = 24 [18]\n  70: pad2 = 0 [0000]\n  -- flow record\n  72: srcaddr = 192.0.2.31 [c000021f]\n  76: dstaddr = 198.51.100.31 [c633641f]\n  80: nexthop = 203.0.113.1 [cb007101]\n  84: input = 4 [0004]\n  86: output = 5 [0005]\n  88: dPkts = 2 [00000002]\n  92: dOctets = 140 [0000008c]\n  96: First = 4294955008 [ffffd000]\n  100: Last = 4294966272 [fffffc00]\n  104: srcport = 50001 [c351]\n  106: dstport = 53 [0035]\n  108: pad1 = 0 [00]\n  109: tcp_flags = 0 [00]\n  110: prot = 17 [11]\n  111: tos = 0 [00]\n  112: src_as = 0 [0000]\n  114: dst_as = 0 [0000]\n  116: src_mask = 24 [18]\n  117: dst_mask = 24 [18]\n  118: pad2 = 0 [0000]\n  120 octets in all."
+  },
+  {
+    "name": "netflow9-rfc3954-example",
+    "spec": "RFC 3954 section 11 (11.1 to 11.5), the worked example",
+    "datagrams": [
+      "0009 0007 000003e8 6553f100 00000001 00000000 0000 001c 0100 0005 00080004 000c0004 000f0004 00020004 00010004 0100 0040 c6a8010c 0a050cfe c0a80101 00001391 00518c81 c0a8011b 0a050c17 c0a80101 000002ec 0005ef46 c0a80138 0a050c41 c0a80101 00000005 00001986 0001 0018 0101 0004 0008 00030002 00290002 002a0002 0000 0101 0010 0001 0159 27d9 0002 02b2 4fb2"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "198.168.1.12",
+        "dst": "10.5.12.254",
+        "sport": 0,
+        "dport": 0,
+        "proto": 0,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 5344385,
+        "packets": 5009,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.168.1.27",
+        "dst": "10.5.12.23",
+        "sport": 0,
+        "dport": 0,
+        "proto": 0,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 388934,
+        "packets": 748,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.168.1.56",
+        "dst": "10.5.12.65",
+        "sport": 0,
+        "dport": 0,
+        "proto": 0,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 6534,
+        "packets": 5,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "The layout and values of the RFC, 198.168.1.12 included, as printed there. The RFC leaves sysUpTime, UNIX Secs, sequence and source ID open; those are chosen here. The options template (line card scope, fields 41 and 42) and its two records say nothing about sampling and give no flows. The records carry no times, so start = end = received.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 7 records, templates included [0007]\n  4: sysUpTime ms = 1000 [000003e8]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 28 [001c]\n  24: template id = 256 [0100]\n  26: field count = 5 [0005]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field IPV4_NEXT_HOP = id 15 length 4 [000f0004]\n  40: field IN_PKTS = id 2 length 4 [00020004]\n  44: field IN_BYTES = id 1 length 4 [00010004]\n  -- Data FlowSet id 256\n  48: id = 256 [0100]\n  50: length = 64 [0040]\n  52: source = 198.168.1.12 [c6a8010c]\n  56: destination = 10.5.12.254 [0a050cfe]\n  60: next hop = 192.168.1.1 [c0a80101]\n  64: packets = 5009 [00001391]\n  68: bytes = 5344385 [00518c81]\n  72: source = 192.168.1.27 [c0a8011b]\n  76: destination = 10.5.12.23 [0a050c17]\n  80: next hop = 192.168.1.1 [c0a80101]\n  84: packets = 748 [000002ec]\n  88: bytes = 388934 [0005ef46]\n  92: source = 192.168.1.56 [c0a80138]\n  96: destination = 10.5.12.65 [0a050c41]\n  100: next hop = 192.168.1.1 [c0a80101]\n  104: packets = 5 [00000005]\n  108: bytes = 6534 [00001986]\n  -- Options Template FlowSet id 1\n  112: id = 1 [0001]\n  114: length = 24 [0018]\n  116: template id = 257 [0101]\n  118: option scope length = 4 [0004]\n  120: option length = 8 [0008]\n  122: field scope 1: line card = id 3 length 2 [00030002]\n  126: field TOTAL_PKTS_EXP = id 41 length 2 [00290002]\n  130: field TOTAL_FLOWS_EXP = id 42 length 2 [002a0002]\n  134: padding = 2 zero octets [0000]\n  -- Data FlowSet (options) id 257\n  136: id = 257 [0101]\n  138: length = 16 [0010]\n  140: line card = 1 [0001]\n  142: packets exported = 345 [0159]\n  144: flows exported = 10201 [27d9]\n  146: line card = 2 [0002]\n  148: packets exported = 690 [02b2]\n  150: flows exported = 20402 [4fb2]\n  152 octets in all."
+  },
+  {
+    "name": "netflow9-template-and-data-in-one-datagram",
+    "spec": "RFC 3954 sections 5.1, 5.2, 5.3 and 8",
+    "datagrams": [
+      "0009 0002 004c4b40 6553f100 00000001 00000000 0000 0048 0100 0010 00080004 000c0004 00070002 000b0002 00040001 00050001 00060001 000a0002 000e0002 00010004 00020004 00150004 00160004 00100002 00110002 003d0001 0100 002c c0000228 cb007128 d903 01bb 06 28 1f 000a 0201 0001e240 00000096 004c4370 004bce40 fbf0 fde9 00"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.40",
+        "dst": "203.0.113.40",
+        "sport": 55555,
+        "dport": 443,
+        "proto": 6,
+        "tos": 40,
+        "tcp_flags": 31,
+        "in_if": 10,
+        "out_if": 513,
+        "bytes": 123456,
+        "packets": 150,
+        "sampling": 0,
+        "direction": "ingress",
+        "src_as": 64496,
+        "dst_as": 65001,
+        "start": "2026-03-14T09:26:21.500Z",
+        "end": "2026-03-14T09:26:51.500Z"
+      }
+    ],
+    "notes": "Interface numbers of 2 octets, the default N of INPUT_SNMP and OUTPUT_SNMP. DIRECTION 0 = ingress. Record: 4+4+2+2+1+1+1+2+2+4+4+4+4+2+2+1 = 40 octets, no padding needed. Ended 5000000 - 4998000 = 2000 ms before export, lasted 4998000 - 4968000 = 30000 ms. Nothing states a sampling rate.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 2 records, templates included [0002]\n  4: sysUpTime ms = 5000000 [004c4b40]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 72 [0048]\n  24: template id = 256 [0100]\n  26: field count = 16 [0010]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field TOS = id 5 length 1 [00050001]\n  52: field TCP_FLAGS = id 6 length 1 [00060001]\n  56: field INPUT_SNMP = id 10 length 2 [000a0002]\n  60: field OUTPUT_SNMP = id 14 length 2 [000e0002]\n  64: field IN_BYTES = id 1 length 4 [00010004]\n  68: field IN_PKTS = id 2 length 4 [00020004]\n  72: field LAST_SWITCHED = id 21 length 4 [00150004]\n  76: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  80: field SRC_AS = id 16 length 2 [00100002]\n  84: field DST_AS = id 17 length 2 [00110002]\n  88: field DIRECTION = id 61 length 1 [003d0001]\n  -- Data FlowSet id 256\n  92: id = 256 [0100]\n  94: length = 44 [002c]\n  96: source = 192.0.2.40 [c0000228]\n  100: destination = 203.0.113.40 [cb007128]\n  104: source port = 55555 [d903]\n  106: destination port = 443 [01bb]\n  108: protocol = 6 [06]\n  109: tos = 40 [28]\n  110: tcp flags = 31 [1f]\n  111: input = 10 [000a]\n  113: output = 513 [0201]\n  115: bytes = 123456 [0001e240]\n  119: packets = 150 [00000096]\n  123: last switched = 4998000 [004c4370]\n  127: first switched = 4968000 [004bce40]\n  131: source as = 64496 [fbf0]\n  133: destination as = 65001 [fde9]\n  135: direction = 0 [00]\n  136 octets in all."
+  },
+  {
+    "name": "netflow9-padding",
+    "spec": "RFC 3954 section 5.3, Padding (counted in Length)",
+    "datagrams": [
+      "0009 0004 0000ea60 6553f100 00000001 00000000 0000 002c 0101 0009 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 00150004 00160004 0101 0040 c0000232 cb007132 0400 0019 06 000005dc 00000003 0000e86c 0000e484 c0000233 cb007133 0401 0035 11 00000050 00000001 0000e678 0000e57e 0000 0101 0024 c0000234 cb007134 0402 007b 11 0000004c 00000001 0000ea60 0000e9fc 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.50",
+        "dst": "203.0.113.50",
+        "sport": 1024,
+        "dport": 25,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 1500,
+        "packets": 3,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.000Z",
+        "end": "2026-03-14T09:26:53.000Z"
+      },
+      {
+        "src": "192.0.2.51",
+        "dst": "203.0.113.51",
+        "sport": 1025,
+        "dport": 53,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 80,
+        "packets": 1,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.250Z",
+        "end": "2026-03-14T09:26:52.500Z"
+      },
+      {
+        "src": "192.0.2.52",
+        "dst": "203.0.113.52",
+        "sport": 1026,
+        "dport": 123,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 76,
+        "packets": 1,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.400Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Records of 29 octets. The first data FlowSet holds 4 + 2 x 29 = 62 octets and 2 of padding, the second 4 + 29 = 33 and 3 of padding. Padding must not become a record, and the next FlowSet starts after it. Ended 500, 1000 and 0 ms before export, lasting 1000, 250 and 100 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 4 records, templates included [0004]\n  4: sysUpTime ms = 60000 [0000ea60]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 44 [002c]\n  24: template id = 257 [0101]\n  26: field count = 9 [0009]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field IN_BYTES = id 1 length 4 [00010004]\n  52: field IN_PKTS = id 2 length 4 [00020004]\n  56: field LAST_SWITCHED = id 21 length 4 [00150004]\n  60: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  -- Data FlowSet id 257\n  64: id = 257 [0101]\n  66: length = 64 [0040]\n  -- record, 29 octets\n  68: source = 192.0.2.50 [c0000232]\n  72: destination = 203.0.113.50 [cb007132]\n  76: source port = 1024 [0400]\n  78: destination port = 25 [0019]\n  80: protocol = 6 [06]\n  81: bytes = 1500 [000005dc]\n  85: packets = 3 [00000003]\n  89: last switched = 59500 [0000e86c]\n  93: first switched = 58500 [0000e484]\n  -- record, 29 octets\n  97: source = 192.0.2.51 [c0000233]\n  101: destination = 203.0.113.51 [cb007133]\n  105: source port = 1025 [0401]\n  107: destination port = 53 [0035]\n  109: protocol = 17 [11]\n  110: bytes = 80 [00000050]\n  114: packets = 1 [00000001]\n  118: last switched = 59000 [0000e678]\n  122: first switched = 58750 [0000e57e]\n  126: padding = 2 zero octets [0000]\n  -- Data FlowSet id 257\n  128: id = 257 [0101]\n  130: length = 36 [0024]\n  -- record, 29 octets\n  132: source = 192.0.2.52 [c0000234]\n  136: destination = 203.0.113.52 [cb007134]\n  140: source port = 1026 [0402]\n  142: destination port = 123 [007b]\n  144: protocol = 17 [11]\n  145: bytes = 76 [0000004c]\n  149: packets = 1 [00000001]\n  153: last switched = 60000 [0000ea60]\n  157: first switched = 59900 [0000e9fc]\n  161: padding = 3 zero octets [000000]\n  164 octets in all."
+  },
+  {
+    "name": "netflow9-template-in-earlier-datagram",
+    "spec": "RFC 3954 sections 5.2, 5.3 and 9",
+    "datagrams": [
+      "0009 0001 00895440 6553f100 00000001 00000007 0000 0034 0102 000b 00080004 000c0004 00070002 000b0002 00040001 000a0004 000e0004 00010008 00020008 00150004 00160004",
+      "0009 0001 00897b50 6553f10a 00000002 00000007 0102 0034 c000023c cb00713c 0801 0320 06 1a000000 1a001000 000000012a05f200 00000000003d0900 008979c0 008890f0 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.60",
+        "dst": "203.0.113.60",
+        "sport": 2049,
+        "dport": 800,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 436207616,
+        "out_if": 436211712,
+        "bytes": 5000000000,
+        "packets": 4000000,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:25:53.500Z",
+        "end": "2026-03-14T09:26:53.100Z"
+      }
+    ],
+    "notes": "The template comes alone, the data in the next datagram. Counters of 8 octets (N = 8) with a byte count above 2^32, and interface numbers of 4 octets. Record: 4+4+2+2+1+4+4+8+8+4+4 = 45 octets, 3 of padding. Ended 9010000 - 9009600 = 400 ms before export, lasted 59600 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 1 records, templates included [0001]\n  4: sysUpTime ms = 9000000 [00895440]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 7 [00000007]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 52 [0034]\n  24: template id = 258 [0102]\n  26: field count = 11 [000b]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field INPUT_SNMP = id 10 length 4 [000a0004]\n  52: field OUTPUT_SNMP = id 14 length 4 [000e0004]\n  56: field IN_BYTES = id 1 length 8 [00010008]\n  60: field IN_PKTS = id 2 length 8 [00020008]\n  64: field LAST_SWITCHED = id 21 length 4 [00150004]\n  68: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  72 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 1 records, templates included [0001]\n  4: sysUpTime ms = 9010000 [00897b50]\n  8: UNIX secs = 1700000010 [6553f10a]\n  12: sequence = 2 [00000002]\n  16: source ID = 7 [00000007]\n  -- Data FlowSet id 258\n  20: id = 258 [0102]\n  22: length = 52 [0034]\n  24: source = 192.0.2.60 [c000023c]\n  28: destination = 203.0.113.60 [cb00713c]\n  32: source port = 2049 [0801]\n  34: destination port = 800 [0320]\n  36: protocol = 6 [06]\n  37: input = 436207616 [1a000000]\n  41: output = 436211712 [1a001000]\n  45: bytes = 5000000000 [000000012a05f200]\n  53: packets = 4000000 [00000000003d0900]\n  61: last switched = 9009600 [008979c0]\n  65: first switched = 8950000 [008890f0]\n  69: padding = 3 zero octets [000000]\n  72 octets in all."
+  },
+  {
+    "name": "netflow9-data-before-template",
+    "spec": "RFC 3954 section 9 (the collector SHOULD store records and decode them after the template is received)",
+    "datagrams": [
+      "0009 0001 006ddd00 6553f100 00000001 00000000 0103 0024 c0000246 cb007146 80e8 20fb 06 00001b58 0000000a 006dd918 006db5f0 000000",
+      "0009 0001 006df088 6553f105 00000002 00000000 0000 002c 0103 0009 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 00150004 00160004"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.70",
+        "dst": "203.0.113.70",
+        "sport": 33000,
+        "dport": 8443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 7000,
+        "packets": 10,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:43.500Z",
+        "end": "2026-03-14T09:26:52.500Z"
+      }
+    ],
+    "notes": "The data comes first and is kept until its template arrives in datagram 2. It is measured against the header it came with: 7200000 - 7199000 = 1000 ms before export, lasting 9000 ms. Measured against the header of datagram 2 (sysUpTime 7205000) it would wrongly be 6000 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 1 records, templates included [0001]\n  4: sysUpTime ms = 7200000 [006ddd00]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Data FlowSet id 259\n  20: id = 259 [0103]\n  22: length = 36 [0024]\n  -- record, 29 octets\n  24: source = 192.0.2.70 [c0000246]\n  28: destination = 203.0.113.70 [cb007146]\n  32: source port = 33000 [80e8]\n  34: destination port = 8443 [20fb]\n  36: protocol = 6 [06]\n  37: bytes = 7000 [00001b58]\n  41: packets = 10 [0000000a]\n  45: last switched = 7199000 [006dd918]\n  49: first switched = 7190000 [006db5f0]\n  53: padding = 3 zero octets [000000]\n  56 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 1 records, templates included [0001]\n  4: sysUpTime ms = 7205000 [006df088]\n  8: UNIX secs = 1700000005 [6553f105]\n  12: sequence = 2 [00000002]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 44 [002c]\n  24: template id = 259 [0103]\n  26: field count = 9 [0009]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field IN_BYTES = id 1 length 4 [00010004]\n  52: field IN_PKTS = id 2 length 4 [00020004]\n  56: field LAST_SWITCHED = id 21 length 4 [00150004]\n  60: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  64 octets in all."
+  },
+  {
+    "name": "netflow9-options-sampler",
+    "spec": "RFC 3954 sections 6.1, 6.2 and 8 (fields 48, 49, 50); mode 1 from the IANA registry, element 49",
+    "datagrams": [
+      "0009 0003 000186a0 6553f100 00000001 00000000 0001 001c 0200 0004 000c 00010004 00300001 00310001 00320004 0000 0200 0018 00000000 01 02 000003e8 00000000 02 01 00000040",
+      "0009 0003 00018a88 6553f101 00000002 00000000 0000 0030 0104 000a 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 00150004 00160004 00300001 0104 0040 c0000250 cb007150 0bb8 01bb 06 000004b0 00000002 00018a24 000186a0 01 c0000251 cb007151 0bb9 0035 11 00000384 00000003 000189c0 000186a0 02"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.80",
+        "dst": "203.0.113.80",
+        "sport": 3000,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 1200000,
+        "packets": 2000,
+        "sampling": 1000,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.500Z",
+        "end": "2026-03-14T09:26:53.400Z"
+      },
+      {
+        "src": "192.0.2.81",
+        "dst": "203.0.113.81",
+        "sport": 3001,
+        "dport": 53,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 57600,
+        "packets": 192,
+        "sampling": 64,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.500Z",
+        "end": "2026-03-14T09:26:53.300Z"
+      }
+    ],
+    "notes": "In an options template the header carries the LENGTHS of the scope and option field definitions in octets (4 and 12), not counts. Scope type 1 is \"System\", not IN_BYTES. The options FlowSet is 4 + 6 + 4 + 12 = 26 octets and 2 of padding. Its data records of 4+1+1+4 = 10 octets state sampler 1 = 1 in 1000 and sampler 2 = 1 in 64, and are not flows. The data records of 30 octets name their sampler in field 48. Record 1: 1200 x 1000 bytes, 2 x 1000 packets. Record 2: 900 x 64 = 57600, 3 x 64 = 192. Ended 100 and 200 ms before export, lasting 900 and 800 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 3 records, templates included [0003]\n  4: sysUpTime ms = 100000 [000186a0]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Options Template FlowSet id 1\n  20: id = 1 [0001]\n  22: length = 28 [001c]\n  24: template id = 512 [0200]\n  26: option scope length = 4 [0004]\n  28: option length = 12 [000c]\n  30: field scope 1: System = id 1 length 4 [00010004]\n  34: field FLOW_SAMPLER_ID = id 48 length 1 [00300001]\n  38: field FLOW_SAMPLER_MODE = id 49 length 1 [00310001]\n  42: field FLOW_SAMPLER_RANDOM_INTERVAL = id 50 length 4 [00320004]\n  46: padding = 2 zero octets [0000]\n  -- Data FlowSet (options) id 512\n  48: id = 512 [0200]\n  50: length = 24 [0018]\n  52: system = 0 [00000000]\n  56: sampler id = 1 [01]\n  57: mode = 2 random [02]\n  58: interval = 1000 [000003e8]\n  62: system = 0 [00000000]\n  66: sampler id = 2 [02]\n  67: mode = 1 deterministic [01]\n  68: interval = 64 [00000040]\n  72 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 3 records, templates included [0003]\n  4: sysUpTime ms = 101000 [00018a88]\n  8: UNIX secs = 1700000001 [6553f101]\n  12: sequence = 2 [00000002]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 48 [0030]\n  24: template id = 260 [0104]\n  26: field count = 10 [000a]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field IN_BYTES = id 1 length 4 [00010004]\n  52: field IN_PKTS = id 2 length 4 [00020004]\n  56: field LAST_SWITCHED = id 21 length 4 [00150004]\n  60: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  64: field FLOW_SAMPLER_ID = id 48 length 1 [00300001]\n  -- Data FlowSet id 260\n  68: id = 260 [0104]\n  70: length = 64 [0040]\n  -- record, 29 octets\n  72: source = 192.0.2.80 [c0000250]\n  76: destination = 203.0.113.80 [cb007150]\n  80: source port = 3000 [0bb8]\n  82: destination port = 443 [01bb]\n  84: protocol = 6 [06]\n  85: bytes = 1200 [000004b0]\n  89: packets = 2 [00000002]\n  93: last switched = 100900 [00018a24]\n  97: first switched = 100000 [000186a0]\n  101: sampler id = 1 [01]\n  -- record, 29 octets\n  102: source = 192.0.2.81 [c0000251]\n  106: destination = 203.0.113.81 [cb007151]\n  110: source port = 3001 [0bb9]\n  112: destination port = 53 [0035]\n  114: protocol = 17 [11]\n  115: bytes = 900 [00000384]\n  119: packets = 3 [00000003]\n  123: last switched = 100800 [000189c0]\n  127: first switched = 100000 [000186a0]\n  131: sampler id = 2 [02]\n  132 octets in all."
+  },
+  {
+    "name": "netflow9-sampling-interval-in-record",
+    "spec": "RFC 3954 section 8 (fields 34 and 35)",
+    "datagrams": [
+      "0009 0003 00030d40 6553f100 00000001 00000000 0000 0034 0105 000b 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 00150004 00160004 00220004 00230001 0105 0048 c000025a cb00715a 0fa0 0050 06 00000280 00000008 00030958 00030570 0000000a 01 c000025b cb00715b 0fa1 0050 06 00000200 00000004 00030d40 00030570 00000001 01"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.90",
+        "dst": "203.0.113.90",
+        "sport": 4000,
+        "dport": 80,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 6400,
+        "packets": 80,
+        "sampling": 10,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:51.500Z",
+        "end": "2026-03-14T09:26:52.500Z"
+      },
+      {
+        "src": "192.0.2.91",
+        "dst": "203.0.113.91",
+        "sport": 4001,
+        "dport": 80,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 512,
+        "packets": 4,
+        "sampling": 1,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:51.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Each record carries its own SAMPLING_INTERVAL. Record: 29 + 4 + 1 = 34 octets, and 4 + 2 x 34 = 72. The first says 1 in 10, the second 1 in 1, which states that it is unsampled. Ended 1000 and 0 ms before export, lasting 1000 and 2000 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 3 records, templates included [0003]\n  4: sysUpTime ms = 200000 [00030d40]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 52 [0034]\n  24: template id = 261 [0105]\n  26: field count = 11 [000b]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field IN_BYTES = id 1 length 4 [00010004]\n  52: field IN_PKTS = id 2 length 4 [00020004]\n  56: field LAST_SWITCHED = id 21 length 4 [00150004]\n  60: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  64: field SAMPLING_INTERVAL = id 34 length 4 [00220004]\n  68: field SAMPLING_ALGORITHM = id 35 length 1 [00230001]\n  -- Data FlowSet id 261\n  72: id = 261 [0105]\n  74: length = 72 [0048]\n  -- record, 29 octets\n  76: source = 192.0.2.90 [c000025a]\n  80: destination = 203.0.113.90 [cb00715a]\n  84: source port = 4000 [0fa0]\n  86: destination port = 80 [0050]\n  88: protocol = 6 [06]\n  89: bytes = 640 [00000280]\n  93: packets = 8 [00000008]\n  97: last switched = 199000 [00030958]\n  101: first switched = 198000 [00030570]\n  105: sampling interval = 10 [0000000a]\n  109: algorithm = 1 deterministic [01]\n  -- record, 29 octets\n  110: source = 192.0.2.91 [c000025b]\n  114: destination = 203.0.113.91 [cb00715b]\n  118: source port = 4001 [0fa1]\n  120: destination port = 80 [0050]\n  122: protocol = 6 [06]\n  123: bytes = 512 [00000200]\n  127: packets = 4 [00000004]\n  131: last switched = 200000 [00030d40]\n  135: first switched = 198000 [00030570]\n  139: sampling interval = 1 [00000001]\n  143: algorithm = 1 deterministic [01]\n  144 octets in all."
+  },
+  {
+    "name": "netflow9-template-redefined",
+    "spec": "RFC 3954 section 9 (a new Template Record MUST immediately override the existing one)",
+    "datagrams": [
+      "0009 0002 000493e0 6553f100 00000001 00000000 0000 002c 0106 0009 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 00150004 00160004 0106 0024 c0000264 cb007164 1388 01bb 06 00000bb8 00000004 0004937c 00048ff8 000000",
+      "0009 0002 000497c8 6553f101 00000002 00000000 0000 002c 0106 0009 000c0004 00080004 000b0002 00070002 00040001 00020004 00010004 00160004 00150004 0106 0024 cb007165 c0000265 03e1 1389 06 00000005 000007d0 00049444 00049764 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.100",
+        "dst": "203.0.113.100",
+        "sport": 5000,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 3000,
+        "packets": 4,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.500Z",
+        "end": "2026-03-14T09:26:53.400Z"
+      },
+      {
+        "src": "192.0.2.101",
+        "dst": "203.0.113.101",
+        "sport": 5001,
+        "dport": 993,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 2000,
+        "packets": 5,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.600Z",
+        "end": "2026-03-14T09:26:53.400Z"
+      }
+    ],
+    "notes": "Template 262 comes twice. The second has the same fields and the same record length but every pair is in the other order, so a stale template gives believable wrong values: ends, ports, counters and times all swapped. Ended 100 ms before export both times, lasting 900 and 800 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 2 records, templates included [0002]\n  4: sysUpTime ms = 300000 [000493e0]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 44 [002c]\n  24: template id = 262 [0106]\n  26: field count = 9 [0009]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field IN_BYTES = id 1 length 4 [00010004]\n  52: field IN_PKTS = id 2 length 4 [00020004]\n  56: field LAST_SWITCHED = id 21 length 4 [00150004]\n  60: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  -- Data FlowSet id 262\n  64: id = 262 [0106]\n  66: length = 36 [0024]\n  -- record, 29 octets\n  68: source = 192.0.2.100 [c0000264]\n  72: destination = 203.0.113.100 [cb007164]\n  76: source port = 5000 [1388]\n  78: destination port = 443 [01bb]\n  80: protocol = 6 [06]\n  81: bytes = 3000 [00000bb8]\n  85: packets = 4 [00000004]\n  89: last switched = 299900 [0004937c]\n  93: first switched = 299000 [00048ff8]\n  97: padding = 3 zero octets [000000]\n  100 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 2 records, templates included [0002]\n  4: sysUpTime ms = 301000 [000497c8]\n  8: UNIX secs = 1700000001 [6553f101]\n  12: sequence = 2 [00000002]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 44 [002c]\n  24: template id = 262 [0106]\n  26: field count = 9 [0009]\n  28: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  32: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  36: field L4_DST_PORT = id 11 length 2 [000b0002]\n  40: field L4_SRC_PORT = id 7 length 2 [00070002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field IN_PKTS = id 2 length 4 [00020004]\n  52: field IN_BYTES = id 1 length 4 [00010004]\n  56: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  60: field LAST_SWITCHED = id 21 length 4 [00150004]\n  -- Data FlowSet id 262\n  64: id = 262 [0106]\n  66: length = 36 [0024]\n  -- record, 29 octets, second layout\n  68: destination = 203.0.113.101 [cb007165]\n  72: source = 192.0.2.101 [c0000265]\n  76: destination port = 993 [03e1]\n  78: source port = 5001 [1389]\n  80: protocol = 6 [06]\n  81: packets = 5 [00000005]\n  85: bytes = 2000 [000007d0]\n  89: first switched = 300100 [00049444]\n  93: last switched = 300900 [00049764]\n  97: padding = 3 zero octets [000000]\n  100 octets in all."
+  },
+  {
+    "name": "netflow9-same-template-id-in-two-source-ids",
+    "spec": "RFC 3954 sections 5.1 and 9 (template ids are unique per exporter and per observation domain)",
+    "datagrams": [
+      "0009 0002 00061a80 6553f100 00000001 00000100 0000 002c 0107 0009 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 00150004 00160004 0107 0024 c000026e cb00716e 1770 01bb 06 000003e8 00000001 00061a1c 00061698 000000",
+      "0009 0002 00061e68 6553f101 00000001 00000200 0000 002c 0107 0009 000c0004 00080004 000b0002 00070002 00040001 00020004 00010004 00160004 00150004 0107 0024 cb00716f c000026f 03e1 1771 06 00000002 000007d0 00061a80 00061e04 000000",
+      "0009 0001 00062250 6553f102 00000002 00000100 0107 0024 c0000270 cb007170 1772 0016 06 00000bb8 00000003 000621ec 00061e68 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.110",
+        "dst": "203.0.113.110",
+        "sport": 6000,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 1000,
+        "packets": 1,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.500Z",
+        "end": "2026-03-14T09:26:53.400Z"
+      },
+      {
+        "src": "192.0.2.111",
+        "dst": "203.0.113.111",
+        "sport": 6001,
+        "dport": 993,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 2000,
+        "packets": 2,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.500Z",
+        "end": "2026-03-14T09:26:53.400Z"
+      },
+      {
+        "src": "192.0.2.112",
+        "dst": "203.0.113.112",
+        "sport": 6002,
+        "dport": 22,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 3000,
+        "packets": 3,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.500Z",
+        "end": "2026-03-14T09:26:53.400Z"
+      }
+    ],
+    "notes": "Source ID 256 and source ID 512 both use template 263, with different layouts. The third datagram, from source ID 256 again, must be read with the layout of source ID 256. All ended 100 ms before export, lasting 900 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 2 records, templates included [0002]\n  4: sysUpTime ms = 400000 [00061a80]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 256 [00000100]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 44 [002c]\n  24: template id = 263 [0107]\n  26: field count = 9 [0009]\n  28: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  32: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field IN_BYTES = id 1 length 4 [00010004]\n  52: field IN_PKTS = id 2 length 4 [00020004]\n  56: field LAST_SWITCHED = id 21 length 4 [00150004]\n  60: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  -- Data FlowSet id 263\n  64: id = 263 [0107]\n  66: length = 36 [0024]\n  -- record, 29 octets\n  68: source = 192.0.2.110 [c000026e]\n  72: destination = 203.0.113.110 [cb00716e]\n  76: source port = 6000 [1770]\n  78: destination port = 443 [01bb]\n  80: protocol = 6 [06]\n  81: bytes = 1000 [000003e8]\n  85: packets = 1 [00000001]\n  89: last switched = 399900 [00061a1c]\n  93: first switched = 399000 [00061698]\n  97: padding = 3 zero octets [000000]\n  100 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 2 records, templates included [0002]\n  4: sysUpTime ms = 401000 [00061e68]\n  8: UNIX secs = 1700000001 [6553f101]\n  12: sequence = 1 [00000001]\n  16: source ID = 512 [00000200]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 44 [002c]\n  24: template id = 263 [0107]\n  26: field count = 9 [0009]\n  28: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  32: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  36: field L4_DST_PORT = id 11 length 2 [000b0002]\n  40: field L4_SRC_PORT = id 7 length 2 [00070002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field IN_PKTS = id 2 length 4 [00020004]\n  52: field IN_BYTES = id 1 length 4 [00010004]\n  56: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  60: field LAST_SWITCHED = id 21 length 4 [00150004]\n  -- Data FlowSet id 263\n  64: id = 263 [0107]\n  66: length = 36 [0024]\n  -- record, 29 octets, second layout\n  68: destination = 203.0.113.111 [cb00716f]\n  72: source = 192.0.2.111 [c000026f]\n  76: destination port = 993 [03e1]\n  78: source port = 6001 [1771]\n  80: protocol = 6 [06]\n  81: packets = 2 [00000002]\n  85: bytes = 2000 [000007d0]\n  89: first switched = 400000 [00061a80]\n  93: last switched = 400900 [00061e04]\n  97: padding = 3 zero octets [000000]\n  100 octets in all.\nDatagram 3 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 1 records, templates included [0001]\n  4: sysUpTime ms = 402000 [00062250]\n  8: UNIX secs = 1700000002 [6553f102]\n  12: sequence = 2 [00000002]\n  16: source ID = 256 [00000100]\n  -- Data FlowSet id 263\n  20: id = 263 [0107]\n  22: length = 36 [0024]\n  -- record, 29 octets\n  24: source = 192.0.2.112 [c0000270]\n  28: destination = 203.0.113.112 [cb007170]\n  32: source port = 6002 [1772]\n  34: destination port = 22 [0016]\n  36: protocol = 6 [06]\n  37: bytes = 3000 [00000bb8]\n  41: packets = 3 [00000003]\n  45: last switched = 401900 [000621ec]\n  49: first switched = 401000 [00061e68]\n  53: padding = 3 zero octets [000000]\n  56 octets in all."
+  },
+  {
+    "name": "netflow9-ipv6",
+    "spec": "RFC 3954 section 8 (fields 27, 28, 60, 61; SRC_AS and DST_AS with N = 4)",
+    "datagrams": [
+      "0009 0002 0007a120 6553f100 00000001 00000000 0000 004c 0108 0011 001b0010 001c0010 00070002 000b0002 00040001 00050001 00060001 000a0002 000e0002 00010004 00020004 00150004 00160004 003d0001 00100004 00110004 003c0001 0108 004c 20010db8000000000000000000000010 20010db8000100020000000000000020 ea60 01bb 06 48 12 000b 000c 0001869f 00000058 0007a0ee 0007720e 01 fa56ea01 0000fbff 06 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "2001:db8::10",
+        "dst": "2001:db8:1:2::20",
+        "sport": 60000,
+        "dport": 443,
+        "proto": 6,
+        "tos": 72,
+        "tcp_flags": 18,
+        "in_if": 11,
+        "out_if": 12,
+        "bytes": 99999,
+        "packets": 88,
+        "sampling": 0,
+        "direction": "egress",
+        "src_as": 4200000001,
+        "dst_as": 64511,
+        "start": "2026-03-14T09:26:41.450Z",
+        "end": "2026-03-14T09:26:53.450Z"
+      }
+    ],
+    "notes": "DIRECTION 1 = egress. AS numbers of 4 octets. Record: 16+16+2+2+1+1+1+2+2+4+4+4+4+1+4+4+1 = 69 octets, 3 of padding. Ended 50 ms before export, lasted 12000 ms.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 2 records, templates included [0002]\n  4: sysUpTime ms = 500000 [0007a120]\n  8: UNIX secs = 1700000000 [6553f100]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 76 [004c]\n  24: template id = 264 [0108]\n  26: field count = 17 [0011]\n  28: field IPV6_SRC_ADDR = id 27 length 16 [001b0010]\n  32: field IPV6_DST_ADDR = id 28 length 16 [001c0010]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field L4_DST_PORT = id 11 length 2 [000b0002]\n  44: field PROTOCOL = id 4 length 1 [00040001]\n  48: field TOS = id 5 length 1 [00050001]\n  52: field TCP_FLAGS = id 6 length 1 [00060001]\n  56: field INPUT_SNMP = id 10 length 2 [000a0002]\n  60: field OUTPUT_SNMP = id 14 length 2 [000e0002]\n  64: field IN_BYTES = id 1 length 4 [00010004]\n  68: field IN_PKTS = id 2 length 4 [00020004]\n  72: field LAST_SWITCHED = id 21 length 4 [00150004]\n  76: field FIRST_SWITCHED = id 22 length 4 [00160004]\n  80: field DIRECTION = id 61 length 1 [003d0001]\n  84: field SRC_AS = id 16 length 4 [00100004]\n  88: field DST_AS = id 17 length 4 [00110004]\n  92: field IP_PROTOCOL_VERSION = id 60 length 1 [003c0001]\n  -- Data FlowSet id 264\n  96: id = 264 [0108]\n  98: length = 76 [004c]\n  100: source = 2001:db8::10 [20010db8000000000000000000000010]\n  116: destination = 2001:db8:1:2::20 [20010db8000100020000000000000020]\n  132: source port = 60000 [ea60]\n  134: destination port = 443 [01bb]\n  136: protocol = 6 [06]\n  137: traffic class = 72 [48]\n  138: tcp flags = 18 [12]\n  139: input = 11 [000b]\n  141: output = 12 [000c]\n  143: bytes = 99999 [0001869f]\n  147: packets = 88 [00000058]\n  151: last switched = 499950 [0007a0ee]\n  155: first switched = 487950 [0007720e]\n  159: direction = 1 [01]\n  160: source as = 4200000001 [fa56ea01]\n  164: destination as = 64511 [0000fbff]\n  168: ip version = 6 [06]\n  169: padding = 3 zero octets [000000]\n  172 octets in all."
+  },
+  {
+    "name": "netflow9-asa-initiator-responder",
+    "spec": "RFC 3954 sections 5.2 and 5.3 for the layout; IANA IPFIX registry, elements 148, 152, 231, 232, 233 and 323",
+    "datagrams": [
+      "0009 0002 000927c0 6553f22c 00000001 00000000 0000 003c 0109 000d 00940004 00080004 00070002 000a0002 000c0004 000b0002 000e0002 00040001 00980008 01430008 00e90001 00e70004 00e80004 0109 0034 00000309 0a141e28 c000 0003 c6336463 01bb 0004 06 0000018bcfe95fa0 0000018bcfe9fbe0 02 00000457 000056ce 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "10.20.30.40",
+        "dst": "198.51.100.99",
+        "sport": 49152,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 3,
+        "out_if": 4,
+        "bytes": 1111,
+        "packets": 0,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:13.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "198.51.100.99",
+        "dst": "10.20.30.40",
+        "sport": 443,
+        "dport": 49152,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 4,
+        "out_if": 3,
+        "bytes": 22222,
+        "packets": 0,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:13.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "One record in the style of Cisco ASA event logging: the bytes sent by the initiator and by the responder. The second flow has ends, ports and interfaces swapped. No field gives a packet count, so packets is 0. The event time (323) is exactly the export time (UNIX secs 1700000300), so the flow ends when received; it started (152) 40000 ms earlier. Record: 4+4+2+2+4+2+2+1+8+8+1+4+4 = 46 octets, 2 of padding. The choice of fields follows the ASA documentation from memory; the meaning of each is from the registry.\n\nDatagram 1 (offset: field = value [octets]):\n  -- header\n  0: version = 9 [0009]\n  2: count = 2 records, templates included [0002]\n  4: sysUpTime ms = 600000 [000927c0]\n  8: UNIX secs = 1700000300 [6553f22c]\n  12: sequence = 1 [00000001]\n  16: source ID = 0 [00000000]\n  -- Template FlowSet id 0\n  20: id = 0 [0000]\n  22: length = 60 [003c]\n  24: template id = 265 [0109]\n  26: field count = 13 [000d]\n  28: field flowId = id 148 length 4 [00940004]\n  32: field IPV4_SRC_ADDR = id 8 length 4 [00080004]\n  36: field L4_SRC_PORT = id 7 length 2 [00070002]\n  40: field INPUT_SNMP = id 10 length 2 [000a0002]\n  44: field IPV4_DST_ADDR = id 12 length 4 [000c0004]\n  48: field L4_DST_PORT = id 11 length 2 [000b0002]\n  52: field OUTPUT_SNMP = id 14 length 2 [000e0002]\n  56: field PROTOCOL = id 4 length 1 [00040001]\n  60: field flowStartMilliseconds = id 152 length 8 [00980008]\n  64: field observationTimeMilliseconds = id 323 length 8 [01430008]\n  68: field firewallEvent = id 233 length 1 [00e90001]\n  72: field initiatorOctets = id 231 length 4 [00e70004]\n  76: field responderOctets = id 232 length 4 [00e80004]\n  -- Data FlowSet id 265\n  80: id = 265 [0109]\n  82: length = 52 [0034]\n  84: flow id = 777 [00000309]\n  88: source = 10.20.30.40 [0a141e28]\n  92: source port = 49152 [c000]\n  94: input = 3 [0003]\n  96: destination = 198.51.100.99 [c6336463]\n  100: destination port = 443 [01bb]\n  102: output = 4 [0004]\n  104: protocol = 6 [06]\n  105: start ms = 1700000260000 [0000018bcfe95fa0]\n  113: event time ms = 1700000300000 [0000018bcfe9fbe0]\n  121: firewall event = 2 flow deleted [02]\n  122: initiator octets = 1111 [00000457]\n  126: responder octets = 22222 [000056ce]\n  130: padding = 2 zero octets [0000]\n  132 octets in all."
+  },
+  {
+    "name": "ipfix-rfc7011-appendix-a",
+    "spec": "RFC 7011 appendix A.1, A.2.1, A.3, A.4.1 and the values of A.4.4",
+    "datagrams": [
+      "000a 0098 52412100 00000000 00000000 0002 001c 0100 0005 00080004 000c0004 000f0004 00020004 00010004 0100 0040 c000020c c00002fe c0000201 00001391 00518c81 c000021b c0000217 c0000202 000002ec 0005ef46 c0000238 c0000241 c0000203 00000005 00001986 0003 0018 0102 0003 0001 008d0004 00290002 002a0002 0000 0102 0014 00000001 0159 27d9 00000002 02b2 4fb2"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.12",
+        "dst": "192.0.2.254",
+        "sport": 0,
+        "dport": 0,
+        "proto": 0,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 5344385,
+        "packets": 5009,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.27",
+        "dst": "192.0.2.23",
+        "sport": 0,
+        "dport": 0,
+        "proto": 0,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 388934,
+        "packets": 748,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.56",
+        "dst": "192.0.2.65",
+        "sport": 0,
+        "dport": 0,
+        "proto": 0,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 6534,
+        "packets": 5,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "The message the appendix describes: 16 + 28 + 64 + 24 + 20 = 152 octets, the length A.1 states. The second data set uses template 258 of A.4.1; the appendix prints its two records under set 260 (A.4.4), whose records have the same layout. Export time, sequence and domain are left open by the RFC and chosen here. The options records are not flows. There are no times in the records, so start = end = received.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 152 [0098]\n  4: export time = 1380000000 [52412100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 0 [00000000]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 28 [001c]\n  20: template id = 256 [0100]\n  22: field count = 5 [0005]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field ipNextHopIPv4Address = id 15 length 4 [000f0004]\n  36: field packetDeltaCount = id 2 length 4 [00020004]\n  40: field octetDeltaCount = id 1 length 4 [00010004]\n  -- Data Set id 256\n  44: id = 256 [0100]\n  46: length = 64 [0040]\n  48: source = 192.0.2.12 [c000020c]\n  52: destination = 192.0.2.254 [c00002fe]\n  56: next hop = 192.0.2.1 [c0000201]\n  60: packets = 5009 [00001391]\n  64: octets = 5344385 [00518c81]\n  68: source = 192.0.2.27 [c000021b]\n  72: destination = 192.0.2.23 [c0000217]\n  76: next hop = 192.0.2.2 [c0000202]\n  80: packets = 748 [000002ec]\n  84: octets = 388934 [0005ef46]\n  88: source = 192.0.2.56 [c0000238]\n  92: destination = 192.0.2.65 [c0000241]\n  96: next hop = 192.0.2.3 [c0000203]\n  100: packets = 5 [00000005]\n  104: octets = 6534 [00001986]\n  -- Options Template Set id 3\n  108: id = 3 [0003]\n  110: length = 24 [0018]\n  112: template id = 258 [0102]\n  114: field count = 3 [0003]\n  116: scope field count = 1 [0001]\n  118: field lineCardId (scope) = id 141 length 4 [008d0004]\n  122: field exportedMessageTotalCount = id 41 length 2 [00290002]\n  126: field exportedFlowRecordTotalCount = id 42 length 2 [002a0002]\n  130: padding = 2 zero octets [0000]\n  -- Data Set (options) id 258\n  132: id = 258 [0102]\n  134: length = 20 [0014]\n  136: line card = 1 [00000001]\n  140: messages = 345 [0159]\n  142: flow records = 10201 [27d9]\n  144: line card = 2 [00000002]\n  148: messages = 690 [02b2]\n  150: flow records = 20402 [4fb2]\n  152 octets in all."
+  },
+  {
+    "name": "ipfix-enterprise-field",
+    "spec": "RFC 7011 section 3.2 and appendix A.2.2; times are IANA elements 150 and 151, RFC 7011 section 6.1.7",
+    "datagrams": [
+      "000a 006c 6553f100 00000000 00000001 0002 0034 012c 000a 00080004 000c0004 8001000400007ed9 00070002 000b0002 00040001 00020004 00010004 00960004 00970004 012c 0028 c0000278 cb007178 deadbeef 1b58 00b3 06 00000006 000001a4 6553f0ce 6553f0fb 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.120",
+        "dst": "203.0.113.120",
+        "sport": 7000,
+        "dport": 179,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 420,
+        "packets": 6,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:03.500Z",
+        "end": "2026-03-14T09:26:48.500Z"
+      }
+    ],
+    "notes": "The third field has the enterprise bit set and id 1 under PEN 32473 (the number reserved for documentation). It is not octetDeltaCount, and its 4 octets are to be passed over. Its field specifier is 8 octets, so the template set is 4 + 4 + 9 x 4 + 8 = 52. Record: 4+4+4+2+2+1+4+4+4+4 = 33 octets, 3 of padding. Ended 1700000000 - 1699999995 = 5 s before export, lasted 45 s.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 108 [006c]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 52 [0034]\n  20: template id = 300 [012c]\n  22: field count = 10 [000a]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field enterprise-specific = E=1 id 1 length 4 PEN 32473 [8001000400007ed9]\n  40: field sourceTransportPort = id 7 length 2 [00070002]\n  44: field destinationTransportPort = id 11 length 2 [000b0002]\n  48: field protocolIdentifier = id 4 length 1 [00040001]\n  52: field packetDeltaCount = id 2 length 4 [00020004]\n  56: field octetDeltaCount = id 1 length 4 [00010004]\n  60: field flowStartSeconds = id 150 length 4 [00960004]\n  64: field flowEndSeconds = id 151 length 4 [00970004]\n  -- Data Set id 300\n  68: id = 300 [012c]\n  70: length = 40 [0028]\n  72: source = 192.0.2.120 [c0000278]\n  76: destination = 203.0.113.120 [cb007178]\n  80: enterprise value [deadbeef]\n  84: source port = 7000 [1b58]\n  86: destination port = 179 [00b3]\n  88: protocol = 6 [06]\n  89: packets = 6 [00000006]\n  93: octets = 420 [000001a4]\n  97: start = 1699999950 [6553f0ce]\n  101: end = 1699999995 [6553f0fb]\n  105: padding = 3 zero octets [000000]\n  108 octets in all."
+  },
+  {
+    "name": "ipfix-variable-length",
+    "spec": "RFC 7011 section 7 (figures R and S) and appendix A.5",
+    "datagrams": [
+      "000a 01d0 6553f100 00000000 00000001 0002 0028 012d 0008 00080004 0052ffff 000c0004 00070002 000b0002 00040001 00020004 00010004 012d 0198 c0000283 05 4769302f31 cb007183 1f41 01bb 06 0000000a 000003e8 c0000284 ff 0005 4769302f32 cb007184 1f42 01bb 06 00000014 000007d0 c0000285 ff 012c 414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141 cb007185 1f43 01bb 06 0000001e 00000bb8 c0000286 00 cb007186 1f44 01bb 06 00000028 00000fa0 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.131",
+        "dst": "203.0.113.131",
+        "sport": 8001,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 1000,
+        "packets": 10,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.132",
+        "dst": "203.0.113.132",
+        "sport": 8002,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 2000,
+        "packets": 20,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.133",
+        "dst": "203.0.113.133",
+        "sport": 8003,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 3000,
+        "packets": 30,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.134",
+        "dst": "203.0.113.134",
+        "sport": 8004,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 4000,
+        "packets": 40,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "interfaceName (82) has length 65535 in the template, in the middle of the record, so everything after it depends on reading its length right. The fixed part is 4+4+2+2+1+4+4 = 21 octets. Record 1: short form, 1 + 5, 27 in all. Record 2: long form (255, then 2 octets) for a value of only 5 octets, which section 7 allows (\"0 to 65535\"), 29. Record 3: long form, 300 octets, 324. Record 4: short form with length 0, 22. Set: 4 + 27 + 29 + 324 + 22 = 406, and 2 of padding. No times, so start = end = received.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 464 [01d0]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 40 [0028]\n  20: template id = 301 [012d]\n  22: field count = 8 [0008]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field interfaceName (variable) = id 82 length 65535 [0052ffff]\n  32: field destinationIPv4Address = id 12 length 4 [000c0004]\n  36: field sourceTransportPort = id 7 length 2 [00070002]\n  40: field destinationTransportPort = id 11 length 2 [000b0002]\n  44: field protocolIdentifier = id 4 length 1 [00040001]\n  48: field packetDeltaCount = id 2 length 4 [00020004]\n  52: field octetDeltaCount = id 1 length 4 [00010004]\n  -- Data Set id 301\n  56: id = 301 [012d]\n  58: length = 408 [0198]\n  60: source = 192.0.2.131 [c0000283]\n  64: length = 5 [05]\n  65: interface name = \"Gi0/1\" [4769302f31]\n  70: destination = 203.0.113.131 [cb007183]\n  74: source port = 8001 [1f41]\n  76: destination port = 443 [01bb]\n  78: protocol = 6 [06]\n  79: packets = 10 [0000000a]\n  83: octets = 1000 [000003e8]\n  87: source = 192.0.2.132 [c0000284]\n  91: long form = 255 [ff]\n  92: length = 5 [0005]\n  94: interface name = \"Gi0/2\" [4769302f32]\n  99: destination = 203.0.113.132 [cb007184]\n  103: source port = 8002 [1f42]\n  105: destination port = 443 [01bb]\n  107: protocol = 6 [06]\n  108: packets = 20 [00000014]\n  112: octets = 2000 [000007d0]\n  116: source = 192.0.2.133 [c0000285]\n  120: long form = 255 [ff]\n  121: length = 300 [012c]\n  123: interface name = 300 times \"A\" [4141414141414141...]\n  423: destination = 203.0.113.133 [cb007185]\n  427: source port = 8003 [1f43]\n  429: destination port = 443 [01bb]\n  431: protocol = 6 [06]\n  432: packets = 30 [0000001e]\n  436: octets = 3000 [00000bb8]\n  440: source = 192.0.2.134 [c0000286]\n  444: length = 0 [00]\n  445: destination = 203.0.113.134 [cb007186]\n  449: source port = 8004 [1f44]\n  451: destination port = 443 [01bb]\n  453: protocol = 6 [06]\n  454: packets = 40 [00000028]\n  458: octets = 4000 [00000fa0]\n  462: padding = 2 zero octets [0000]\n  464 octets in all."
+  },
+  {
+    "name": "ipfix-reduced-size-and-milliseconds",
+    "spec": "RFC 7011 section 6.2 (reduced-size encoding) and section 6.1.8 (dateTimeMilliseconds)",
+    "datagrams": [
+      "000a 00ac 6553f164 00000000 00000001 0002 0058 012e 000c 00080004 000c0004 00070002 000b0002 00040001 00060001 000a0002 000e0002 00010003 00020002 00980008 00990008 012f 0007 00080004 000c0004 00040001 00010005 00020003 000a0001 000e0001 012e 002c c000028c cb00718c 2328 2329 06 1b 0102 0103 0f4240 0384 0000018bcfe6c88a 0000018bcfe6e9be 00 012f 0018 c000028d cb00718d 2f 0100000001 2dc6c0 09 c8 00"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.140",
+        "dst": "203.0.113.140",
+        "sport": 9000,
+        "dport": 9001,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 27,
+        "in_if": 258,
+        "out_if": 259,
+        "bytes": 1000000,
+        "packets": 900,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:43.750Z",
+        "end": "2026-03-14T09:26:52.250Z"
+      },
+      {
+        "src": "192.0.2.141",
+        "dst": "203.0.113.141",
+        "sport": 0,
+        "dport": 0,
+        "proto": 47,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 9,
+        "out_if": 200,
+        "bytes": 4294967297,
+        "packets": 3000000,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "One template set with two templates. Template 302: octetDeltaCount in 3 octets, packetDeltaCount in 2, interfaces in 2, tcpControlBits in 1; record 4+4+2+2+1+1+2+2+3+2+8+8 = 39 octets, 1 of padding. Template 303: octetDeltaCount in 5 octets (4294967297 = 2^32 + 1, so cutting it to 32 bits leaves 1), packetDeltaCount in 3, interfaces in 1; record 4+4+1+5+3+1+1 = 19 octets, 1 of padding. First flow: export 1700000100000 ms - end 1700000098750 = 1250 ms, lasting 8500 ms. The second has no times.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 172 [00ac]\n  4: export time = 1700000100 [6553f164]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 88 [0058]\n  20: template id = 302 [012e]\n  22: field count = 12 [000c]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field tcpControlBits = id 6 length 1 [00060001]\n  48: field ingressInterface = id 10 length 2 [000a0002]\n  52: field egressInterface = id 14 length 2 [000e0002]\n  56: field octetDeltaCount = id 1 length 3 [00010003]\n  60: field packetDeltaCount = id 2 length 2 [00020002]\n  64: field flowStartMilliseconds = id 152 length 8 [00980008]\n  68: field flowEndMilliseconds = id 153 length 8 [00990008]\n  72: template id = 303 [012f]\n  74: field count = 7 [0007]\n  76: field sourceIPv4Address = id 8 length 4 [00080004]\n  80: field destinationIPv4Address = id 12 length 4 [000c0004]\n  84: field protocolIdentifier = id 4 length 1 [00040001]\n  88: field octetDeltaCount = id 1 length 5 [00010005]\n  92: field packetDeltaCount = id 2 length 3 [00020003]\n  96: field ingressInterface = id 10 length 1 [000a0001]\n  100: field egressInterface = id 14 length 1 [000e0001]\n  -- Data Set id 302\n  104: id = 302 [012e]\n  106: length = 44 [002c]\n  108: source = 192.0.2.140 [c000028c]\n  112: destination = 203.0.113.140 [cb00718c]\n  116: source port = 9000 [2328]\n  118: destination port = 9001 [2329]\n  120: protocol = 6 [06]\n  121: tcp flags = 27 [1b]\n  122: ingress = 258 [0102]\n  124: egress = 259 [0103]\n  126: octets = 1000000 [0f4240]\n  129: packets = 900 [0384]\n  131: start ms = 1700000090250 [0000018bcfe6c88a]\n  139: end ms = 1700000098750 [0000018bcfe6e9be]\n  147: padding = 1 zero octets [00]\n  -- Data Set id 303\n  148: id = 303 [012f]\n  150: length = 24 [0018]\n  152: source = 192.0.2.141 [c000028d]\n  156: destination = 203.0.113.141 [cb00718d]\n  160: protocol = 47 [2f]\n  161: octets = 4294967297 [0100000001]\n  166: packets = 3000000 [2dc6c0]\n  169: ingress = 9 [09]\n  170: egress = 200 [c8]\n  171: padding = 1 zero octets [00]\n  172 octets in all."
+  },
+  {
+    "name": "ipfix-microseconds",
+    "spec": "RFC 7011 section 6.1.9 (dateTimeMicroseconds: NTP format, seconds since 1900 and a fraction of 2^-32 s); IANA elements 154 and 155",
+    "datagrams": [
+      "000a 009c 6553f1c8 00000000 00000001 0002 002c 0130 0009 00080004 000c0004 00070002 000b0002 00040001 00010008 00020008 009a0008 009b0008 0130 0060 c0000296 cb007196 2710 01bb 11 0000000000011170 000000000000003c e8fe703e 80000000 e8fe7045 40000000 c0000297 cb007197 2711 01bb 11 0000000000013880 0000000000000046 e8fe7046 1f9ac800 e8fe7047 1f9ac800 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.150",
+        "dst": "203.0.113.150",
+        "sport": 10000,
+        "dport": 443,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 70000,
+        "packets": 60,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:44.000Z",
+        "end": "2026-03-14T09:26:50.750Z"
+      },
+      {
+        "src": "192.0.2.151",
+        "dst": "203.0.113.151",
+        "sport": 10001,
+        "dport": 443,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 80000,
+        "packets": 70,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:51.623Z",
+        "end": "2026-03-14T09:26:52.623Z"
+      }
+    ],
+    "notes": "These are not counts of microseconds. The NTP second is the Unix second + 2208988800, so the export time 1700000200 is NTP 3908989000. Record 1: end 3908988997 + 0x40000000/2^32 = .25, that is 2.750 s before export; start 3908988990 + .5; lasting 6.750 s. Record 2: the fraction 0x1F9AC800 is 0.1234555 with the bottom 11 bits zero, as the RFC asks; end 3908988999.1234555 is 0.8765445 s before export, which gives 52.6234555, and .623 whether milliseconds are cut or rounded. It lasted 1 s. Record: 4+4+2+2+1+8+8+8+8 = 45 octets; 4 + 90 = 94 and 2 of padding.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 156 [009c]\n  4: export time = 1700000200 [6553f1c8]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 44 [002c]\n  20: template id = 304 [0130]\n  22: field count = 9 [0009]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field octetDeltaCount = id 1 length 8 [00010008]\n  48: field packetDeltaCount = id 2 length 8 [00020008]\n  52: field flowStartMicroseconds = id 154 length 8 [009a0008]\n  56: field flowEndMicroseconds = id 155 length 8 [009b0008]\n  -- Data Set id 304\n  60: id = 304 [0130]\n  62: length = 96 [0060]\n  64: source = 192.0.2.150 [c0000296]\n  68: destination = 203.0.113.150 [cb007196]\n  72: source port = 10000 [2710]\n  74: destination port = 443 [01bb]\n  76: protocol = 17 [11]\n  77: octets = 70000 [0000000000011170]\n  85: packets = 60 [000000000000003c]\n  93: start NTP seconds = 3908988990 [e8fe703e]\n  97: start fraction = 0.5 [80000000]\n  101: end NTP seconds = 3908988997 [e8fe7045]\n  105: end fraction = 0.25 [40000000]\n  109: source = 192.0.2.151 [c0000297]\n  113: destination = 203.0.113.151 [cb007197]\n  117: source port = 10001 [2711]\n  119: destination port = 443 [01bb]\n  121: protocol = 17 [11]\n  122: octets = 80000 [0000000000013880]\n  130: packets = 70 [0000000000000046]\n  138: start NTP seconds = 3908988998 [e8fe7046]\n  142: start fraction = 0.1234555 [1f9ac800]\n  146: end NTP seconds = 3908988999 [e8fe7047]\n  150: end fraction = 0.1234555 [1f9ac800]\n  154: padding = 2 zero octets [0000]\n  156 octets in all."
+  },
+  {
+    "name": "ipfix-delta-microseconds",
+    "spec": "RFC 7011 section 5.1; IANA elements 158 and 159 (negative offsets from the export time, in microseconds)",
+    "datagrams": [
+      "000a 0054 6553f100 00000000 00000001 0002 0024 0131 0007 00080004 000c0004 00040001 00010004 00020004 009e0004 009f0004 0131 0020 c00002a0 cb0071a0 32 00001388 00000005 002dc6c0 0016e360 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.160",
+        "dst": "203.0.113.160",
+        "sport": 0,
+        "dport": 0,
+        "proto": 50,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 5000,
+        "packets": 5,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:50.500Z",
+        "end": "2026-03-14T09:26:52.000Z"
+      }
+    ],
+    "notes": "End 1500000 us and start 3000000 us before the export time: ended 1.5 s before receipt, lasted 1.5 s. Record: 4+4+1+4+4+4+4 = 25 octets, 3 of padding.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 84 [0054]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 36 [0024]\n  20: template id = 305 [0131]\n  22: field count = 7 [0007]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field protocolIdentifier = id 4 length 1 [00040001]\n  36: field octetDeltaCount = id 1 length 4 [00010004]\n  40: field packetDeltaCount = id 2 length 4 [00020004]\n  44: field flowStartDeltaMicroseconds = id 158 length 4 [009e0004]\n  48: field flowEndDeltaMicroseconds = id 159 length 4 [009f0004]\n  -- Data Set id 305\n  52: id = 305 [0131]\n  54: length = 32 [0020]\n  56: source = 192.0.2.160 [c00002a0]\n  60: destination = 203.0.113.160 [cb0071a0]\n  64: protocol = 50 [32]\n  65: octets = 5000 [00001388]\n  69: packets = 5 [00000005]\n  73: start delta us = 3000000 [002dc6c0]\n  77: end delta us = 1500000 [0016e360]\n  81: padding = 3 zero octets [000000]\n  84 octets in all."
+  },
+  {
+    "name": "ipfix-withdrawal-ignored-over-udp",
+    "spec": "RFC 7011 section 8.1 figure T (format) and section 8.4 (over UDP withdrawals MUST be ignored by the collector)",
+    "datagrams": [
+      "000a 0050 6553f100 00000000 00000001 0002 0024 0132 0007 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 0132 001c c00002aa cb0071aa 2af8 01bb 06 000003e8 00000002 000000",
+      "000a 0018 6553f101 00000001 00000001 0002 0008 0132 0000",
+      "000a 002c 6553f102 00000001 00000001 0132 001c c00002ab cb0071ab 2af9 01bb 06 000007d0 00000003 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.170",
+        "dst": "203.0.113.170",
+        "sport": 11000,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 1000,
+        "packets": 2,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.171",
+        "dst": "203.0.113.171",
+        "sport": 11001,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 2000,
+        "packets": 3,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Datagram 2 withdraws template 306 (field count 0), datagram 3 still uses it. Section 8.4 takes precedence over 8.1 for UDP: \"Template Withdrawals ... MUST NOT be sent by Exporting Processes exporting via UDP and MUST be ignored by Collecting Processes collecting via UDP\". So the third datagram is decoded with the template of the first, and there are two flows. A decoder that obeys the withdrawal gives only the first flow. In no case may the withdrawal be stored as a template with records of zero length. No times, so start = end = received.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 80 [0050]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 36 [0024]\n  20: template id = 306 [0132]\n  22: field count = 7 [0007]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field octetDeltaCount = id 1 length 4 [00010004]\n  48: field packetDeltaCount = id 2 length 4 [00020004]\n  -- Data Set id 306\n  52: id = 306 [0132]\n  54: length = 28 [001c]\n  -- record, 21 octets\n  56: source = 192.0.2.170 [c00002aa]\n  60: destination = 203.0.113.170 [cb0071aa]\n  64: source port = 11000 [2af8]\n  66: destination port = 443 [01bb]\n  68: protocol = 6 [06]\n  69: octets = 1000 [000003e8]\n  73: packets = 2 [00000002]\n  77: padding = 3 zero octets [000000]\n  80 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 24 [0018]\n  4: export time = 1700000001 [6553f101]\n  8: sequence = 1 [00000001]\n  12: observation domain = 1 [00000001]\n  -- Template Set (withdrawal) id 2\n  16: id = 2 [0002]\n  18: length = 8 [0008]\n  20: template id = 306 [0132]\n  22: field count = 0 [0000]\n  24 octets in all.\nDatagram 3 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 44 [002c]\n  4: export time = 1700000002 [6553f102]\n  8: sequence = 1 [00000001]\n  12: observation domain = 1 [00000001]\n  -- Data Set id 306\n  16: id = 306 [0132]\n  18: length = 28 [001c]\n  -- record, 21 octets\n  20: source = 192.0.2.171 [c00002ab]\n  24: destination = 203.0.113.171 [cb0071ab]\n  28: source port = 11001 [2af9]\n  30: destination port = 443 [01bb]\n  32: protocol = 6 [06]\n  33: octets = 2000 [000007d0]\n  37: packets = 3 [00000003]\n  41: padding = 3 zero octets [000000]\n  44 octets in all."
+  },
+  {
+    "name": "ipfix-withdrawal-then-redefinition",
+    "spec": "RFC 7011 section 8.1 figures T and U (one template, all templates) and section 8.4 (a new template replaces the old one)",
+    "datagrams": [
+      "000a 0050 6553f100 00000000 00000001 0002 0024 0133 0007 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 0133 001c c00002ac cb0071ac 2afa 01bb 06 000003e8 00000002 000000",
+      "000a 0060 6553f101 00000001 00000001 0002 0008 0133 0000 0002 0008 0002 0000 0002 0024 0133 0007 000c0004 00080004 000b0002 00070002 00040001 00020004 00010004 0133 001c cb0071ad c00002ad 03e1 2afb 06 00000003 000007d0 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.172",
+        "dst": "203.0.113.172",
+        "sport": 11002,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 1000,
+        "packets": 2,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.173",
+        "dst": "203.0.113.173",
+        "sport": 11003,
+        "dport": 993,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 2000,
+        "packets": 3,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Datagram 2 withdraws template 307, then all templates (template id 2, field count 0), and then defines 307 anew with every pair in the other order. The result is the same whether withdrawals are ignored or obeyed in the order they appear.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 80 [0050]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 36 [0024]\n  20: template id = 307 [0133]\n  22: field count = 7 [0007]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field octetDeltaCount = id 1 length 4 [00010004]\n  48: field packetDeltaCount = id 2 length 4 [00020004]\n  -- Data Set id 307\n  52: id = 307 [0133]\n  54: length = 28 [001c]\n  -- record, 21 octets\n  56: source = 192.0.2.172 [c00002ac]\n  60: destination = 203.0.113.172 [cb0071ac]\n  64: source port = 11002 [2afa]\n  66: destination port = 443 [01bb]\n  68: protocol = 6 [06]\n  69: octets = 1000 [000003e8]\n  73: packets = 2 [00000002]\n  77: padding = 3 zero octets [000000]\n  80 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 96 [0060]\n  4: export time = 1700000001 [6553f101]\n  8: sequence = 1 [00000001]\n  12: observation domain = 1 [00000001]\n  -- Template Set (withdrawal) id 2\n  16: id = 2 [0002]\n  18: length = 8 [0008]\n  20: template id = 307 [0133]\n  22: field count = 0 [0000]\n  -- Template Set (withdrawal of all) id 2\n  24: id = 2 [0002]\n  26: length = 8 [0008]\n  28: template id = 2 [0002]\n  30: field count = 0 [0000]\n  -- Template Set id 2\n  32: id = 2 [0002]\n  34: length = 36 [0024]\n  36: template id = 307 [0133]\n  38: field count = 7 [0007]\n  40: field destinationIPv4Address = id 12 length 4 [000c0004]\n  44: field sourceIPv4Address = id 8 length 4 [00080004]\n  48: field destinationTransportPort = id 11 length 2 [000b0002]\n  52: field sourceTransportPort = id 7 length 2 [00070002]\n  56: field protocolIdentifier = id 4 length 1 [00040001]\n  60: field packetDeltaCount = id 2 length 4 [00020004]\n  64: field octetDeltaCount = id 1 length 4 [00010004]\n  -- Data Set id 307\n  68: id = 307 [0133]\n  70: length = 28 [001c]\n  -- record, 21 octets, second layout\n  72: destination = 203.0.113.173 [cb0071ad]\n  76: source = 192.0.2.173 [c00002ad]\n  80: destination port = 993 [03e1]\n  82: source port = 11003 [2afb]\n  84: protocol = 6 [06]\n  85: packets = 3 [00000003]\n  89: octets = 2000 [000007d0]\n  93: padding = 3 zero octets [000000]\n  96 octets in all."
+  },
+  {
+    "name": "ipfix-options-sampling-for-the-domain",
+    "spec": "RFC 7011 section 3.4.2.2; IANA elements 149, 304, 305 and 306",
+    "datagrams": [
+      "000a 0040 6553f100 00000000 00000009 0003 001c 0190 0004 0001 00950004 01300002 01310004 01320004 0000 0190 0014 00000009 0001 00000001 000003e7 0000",
+      "000a 0050 6553f101 00000001 00000009 0002 0024 0134 0007 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 0134 001c c00002b4 cb0071b4 2ee0 01bb 06 000002bc 00000005 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.180",
+        "dst": "203.0.113.180",
+        "sport": 12000,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 700000,
+        "packets": 5000,
+        "sampling": 1000,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "An IPFIX options template states COUNTS (4 fields, 1 of them scope), where NetFlow v9 states lengths. Scope: observation domain 9, the one that sends it. 1 packet taken, then 999 passed over: 1 in (1 + 999) / 1 = 1000. Options set 4 + 6 + 16 = 26 and 2 of padding, its data 4 + 14 = 18 and 2 of padding. The flow names no selector, so the rate of its domain applies: 700 x 1000 octets, 5 x 1000 packets.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 64 [0040]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 9 [00000009]\n  -- Options Template Set id 3\n  16: id = 3 [0003]\n  18: length = 28 [001c]\n  20: template id = 400 [0190]\n  22: field count = 4 [0004]\n  24: scope field count = 1 [0001]\n  26: field observationDomainId (scope) = id 149 length 4 [00950004]\n  30: field selectorAlgorithm = id 304 length 2 [01300002]\n  34: field samplingPacketInterval = id 305 length 4 [01310004]\n  38: field samplingPacketSpace = id 306 length 4 [01320004]\n  42: padding = 2 zero octets [0000]\n  -- Data Set (options) id 400\n  44: id = 400 [0190]\n  46: length = 20 [0014]\n  48: observation domain = 9 [00000009]\n  52: algorithm = 1 systematic count-based [0001]\n  54: packet interval = 1 [00000001]\n  58: packet space = 999 [000003e7]\n  62: padding = 2 zero octets [0000]\n  64 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 80 [0050]\n  4: export time = 1700000001 [6553f101]\n  8: sequence = 1 [00000001]\n  12: observation domain = 9 [00000009]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 36 [0024]\n  20: template id = 308 [0134]\n  22: field count = 7 [0007]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field octetDeltaCount = id 1 length 4 [00010004]\n  48: field packetDeltaCount = id 2 length 4 [00020004]\n  -- Data Set id 308\n  52: id = 308 [0134]\n  54: length = 28 [001c]\n  -- record, 21 octets\n  56: source = 192.0.2.180 [c00002b4]\n  60: destination = 203.0.113.180 [cb0071b4]\n  64: source port = 12000 [2ee0]\n  66: destination port = 443 [01bb]\n  68: protocol = 6 [06]\n  69: octets = 700 [000002bc]\n  73: packets = 5 [00000005]\n  77: padding = 3 zero octets [000000]\n  80 octets in all."
+  },
+  {
+    "name": "ipfix-options-sampling-by-selector",
+    "spec": "RFC 7011 section 3.4.2.2; IANA elements 302, 304, 305 and 306",
+    "datagrams": [
+      "000a 0054 6553f100 00000000 00000001 0003 001c 0191 0004 0001 012e0008 01300002 01310004 01320004 0000 0191 0028 0000000000000005 0001 00000002 000000c6 0000000000000006 0001 00000001 00000000",
+      "000a 0068 6553f101 00000002 00000001 0002 0028 0135 0008 00080004 000c0004 00070002 000b0002 00040001 00010004 00020004 012e0001 0135 0030 c00002b5 cb0071b5 2ee1 01bb 06 000005dc 00000001 05 c00002b6 cb0071b6 2ee2 01bb 06 00000640 00000002 06"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.181",
+        "dst": "203.0.113.181",
+        "sport": 12001,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 150000,
+        "packets": 100,
+        "sampling": 100,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.182",
+        "dst": "203.0.113.182",
+        "sport": 12002,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 1600,
+        "packets": 2,
+        "sampling": 1,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Scope: selectorId, in 8 octets. Selector 5 takes 2 packets and passes over 198: 1 in (2 + 198) / 2 = 100, not 198, 199 or 200. Selector 6 takes 1 and passes over 0, so it states that nothing is left out: sampling 1. The flows name their selector in 1 octet (reduced size), so ids are to be compared as numbers. Options data: 4 + 2 x 18 = 40. Flow records: 21 + 1 = 22 octets, 4 + 44 = 48.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 84 [0054]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Options Template Set id 3\n  16: id = 3 [0003]\n  18: length = 28 [001c]\n  20: template id = 401 [0191]\n  22: field count = 4 [0004]\n  24: scope field count = 1 [0001]\n  26: field selectorId (scope) = id 302 length 8 [012e0008]\n  30: field selectorAlgorithm = id 304 length 2 [01300002]\n  34: field samplingPacketInterval = id 305 length 4 [01310004]\n  38: field samplingPacketSpace = id 306 length 4 [01320004]\n  42: padding = 2 zero octets [0000]\n  -- Data Set (options) id 401\n  44: id = 401 [0191]\n  46: length = 40 [0028]\n  48: selector = 5 [0000000000000005]\n  56: algorithm = 1 systematic count-based [0001]\n  58: packet interval = 2 [00000002]\n  62: packet space = 198 [000000c6]\n  66: selector = 6 [0000000000000006]\n  74: algorithm = 1 systematic count-based [0001]\n  76: packet interval = 1 [00000001]\n  80: packet space = 0 [00000000]\n  84 octets in all.\nDatagram 2 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 104 [0068]\n  4: export time = 1700000001 [6553f101]\n  8: sequence = 2 [00000002]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 40 [0028]\n  20: template id = 309 [0135]\n  22: field count = 8 [0008]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field octetDeltaCount = id 1 length 4 [00010004]\n  48: field packetDeltaCount = id 2 length 4 [00020004]\n  52: field selectorId = id 302 length 1 [012e0001]\n  -- Data Set id 309\n  56: id = 309 [0135]\n  58: length = 48 [0030]\n  -- record, 21 octets\n  60: source = 192.0.2.181 [c00002b5]\n  64: destination = 203.0.113.181 [cb0071b5]\n  68: source port = 12001 [2ee1]\n  70: destination port = 443 [01bb]\n  72: protocol = 6 [06]\n  73: octets = 1500 [000005dc]\n  77: packets = 1 [00000001]\n  81: selector = 5 [05]\n  -- record, 21 octets\n  82: source = 192.0.2.182 [c00002b6]\n  86: destination = 203.0.113.182 [cb0071b6]\n  90: source port = 12002 [2ee2]\n  92: destination port = 443 [01bb]\n  94: protocol = 6 [06]\n  95: octets = 1600 [00000640]\n  99: packets = 2 [00000002]\n  103: selector = 6 [06]\n  104 octets in all."
+  },
+  {
+    "name": "ipfix-biflow-reverse-counters",
+    "spec": "RFC 5103 sections 4 and 6.1 (enterprise number 29305 marks the reverse of the IANA element with the same id)",
+    "datagrams": [
+      "000a 00f0 6553f100 00000000 00000001 0002 0058 0136 0011 00080004 000c0004 00070002 000b0002 00040001 000a0004 000e0004 00010004 8001000400007279 00020004 8002000400007279 00060002 8006000200007279 00100004 00110004 00980008 00990008 0136 0088 c00002be cb0071be 32c8 01bb 06 00000015 00000016 000005dc 0000fa00 0000000f 00000032 001b 0012 0000fbf4 0000fbf5 0000018bcfe55478 0000018bcfe56418 c00002bf cb0071bf 32c9 0202 11 00000015 00000016 0000012c 00000000 00000003 00000000 0000 0000 00000000 00000000 0000018bcfe5679c 0000018bcfe56800 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.190",
+        "dst": "203.0.113.190",
+        "sport": 13000,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 27,
+        "in_if": 21,
+        "out_if": 22,
+        "bytes": 1500,
+        "packets": 15,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 64500,
+        "dst_as": 64501,
+        "start": "2026-03-14T09:26:48.500Z",
+        "end": "2026-03-14T09:26:52.500Z"
+      },
+      {
+        "src": "203.0.113.190",
+        "dst": "192.0.2.190",
+        "sport": 443,
+        "dport": 13000,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 18,
+        "in_if": 22,
+        "out_if": 21,
+        "bytes": 64000,
+        "packets": 50,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 64501,
+        "dst_as": 64500,
+        "start": "2026-03-14T09:26:48.500Z",
+        "end": "2026-03-14T09:26:52.500Z"
+      },
+      {
+        "src": "192.0.2.191",
+        "dst": "203.0.113.191",
+        "sport": 13001,
+        "dport": 514,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 21,
+        "out_if": 22,
+        "bytes": 300,
+        "packets": 3,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.400Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Record 1 gives two flows: the reverse one has the ends, ports, AS numbers and interfaces swapped, the reverse counters and the reverse TCP flags. There are no reverse times, so both have the times of the record: 1000 ms before export, lasting 4000 ms. Record 2 has reverse counters of 0: one flow. Section 4 calls zero counters \"semantically equivalent to no reverse direction\", but only for a template whose reverse elements are all counters. This template also has the reverse tcpControlBits, so a strict exporter would not send record 2 this way, and giving no flow for a direction without packets is a choice made here. Times: 0 ms before export, lasting 100 ms. Template: 14 x 4 + 3 x 8 = 80, + 8 = 88. Record: 4+4+2+2+1+4+4+4+4+4+4+2+2+4+4+8+8 = 65 octets; 4 + 130 = 134 and 2 of padding.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 240 [00f0]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 88 [0058]\n  20: template id = 310 [0136]\n  22: field count = 17 [0011]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field ingressInterface = id 10 length 4 [000a0004]\n  48: field egressInterface = id 14 length 4 [000e0004]\n  52: field octetDeltaCount = id 1 length 4 [00010004]\n  56: field reverse octetDeltaCount = E=1 id 1 length 4 PEN 29305 [8001000400007279]\n  64: field packetDeltaCount = id 2 length 4 [00020004]\n  68: field reverse packetDeltaCount = E=1 id 2 length 4 PEN 29305 [8002000400007279]\n  76: field tcpControlBits = id 6 length 2 [00060002]\n  80: field reverse tcpControlBits = E=1 id 6 length 2 PEN 29305 [8006000200007279]\n  88: field bgpSourceAsNumber = id 16 length 4 [00100004]\n  92: field bgpDestinationAsNumber = id 17 length 4 [00110004]\n  96: field flowStartMilliseconds = id 152 length 8 [00980008]\n  100: field flowEndMilliseconds = id 153 length 8 [00990008]\n  -- Data Set id 310\n  104: id = 310 [0136]\n  106: length = 136 [0088]\n  108: source = 192.0.2.190 [c00002be]\n  112: destination = 203.0.113.190 [cb0071be]\n  116: source port = 13000 [32c8]\n  118: destination port = 443 [01bb]\n  120: protocol = 6 [06]\n  121: ingress = 21 [00000015]\n  125: egress = 22 [00000016]\n  129: octets = 1500 [000005dc]\n  133: reverse octets = 64000 [0000fa00]\n  137: packets = 15 [0000000f]\n  141: reverse packets = 50 [00000032]\n  145: tcp flags = 27 [001b]\n  147: reverse tcp flags = 18 [0012]\n  149: source as = 64500 [0000fbf4]\n  153: destination as = 64501 [0000fbf5]\n  157: start ms = 1699999995000 [0000018bcfe55478]\n  165: end ms = 1699999999000 [0000018bcfe56418]\n  173: source = 192.0.2.191 [c00002bf]\n  177: destination = 203.0.113.191 [cb0071bf]\n  181: source port = 13001 [32c9]\n  183: destination port = 514 [0202]\n  185: protocol = 17 [11]\n  186: ingress = 21 [00000015]\n  190: egress = 22 [00000016]\n  194: octets = 300 [0000012c]\n  198: reverse octets = 0 [00000000]\n  202: packets = 3 [00000003]\n  206: reverse packets = 0 [00000000]\n  210: tcp flags = 0 [0000]\n  212: reverse tcp flags = 0 [0000]\n  214: source as = 0 [00000000]\n  218: destination as = 0 [00000000]\n  222: start ms = 1699999999900 [0000018bcfe5679c]\n  230: end ms = 1700000000000 [0000018bcfe56800]\n  238: padding = 2 zero octets [0000]\n  240 octets in all."
+  },
+  {
+    "name": "ipfix-biflow-reverse-times",
+    "spec": "RFC 5103 section 4 (forward and reverse values for each non-key field) and section 6.1",
+    "datagrams": [
+      "000a 00a0 6553f100 00000000 00000001 0002 004c 0137 000d 00080004 000c0004 00070002 000b0002 00040001 00010004 8001000400007279 00020004 8002000400007279 00980008 00990008 8098000800007279 8099000800007279 0137 0044 c00002c0 cb0071c0 32ca 0016 06 00001388 00002328 00000028 0000002d 0000018bcfe548c0 0000018bcfe55c48 0000018bcfe54b18 0000018bcfe55e3c 000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.192",
+        "dst": "203.0.113.192",
+        "sport": 13002,
+        "dport": 22,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 5000,
+        "packets": 40,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:45.500Z",
+        "end": "2026-03-14T09:26:50.500Z"
+      },
+      {
+        "src": "203.0.113.192",
+        "dst": "192.0.2.192",
+        "sport": 22,
+        "dport": 13002,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 0,
+        "out_if": 0,
+        "bytes": 9000,
+        "packets": 45,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:46.100Z",
+        "end": "2026-03-14T09:26:51.000Z"
+      }
+    ],
+    "notes": "The reverse direction has its own start and end, so the second flow uses those. Forward: ended 3000 ms before export, lasted 5000 ms. Reverse: ended 2500 ms before export, lasted 4900 ms. Template: 9 x 4 + 4 x 8 = 68, + 8 = 76. Record: 4+4+2+2+1+4+4+4+4+8+8+8+8 = 61 octets, 3 of padding.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 160 [00a0]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 76 [004c]\n  20: template id = 311 [0137]\n  22: field count = 13 [000d]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field octetDeltaCount = id 1 length 4 [00010004]\n  48: field reverse octetDeltaCount = E=1 id 1 length 4 PEN 29305 [8001000400007279]\n  56: field packetDeltaCount = id 2 length 4 [00020004]\n  60: field reverse packetDeltaCount = E=1 id 2 length 4 PEN 29305 [8002000400007279]\n  68: field flowStartMilliseconds = id 152 length 8 [00980008]\n  72: field flowEndMilliseconds = id 153 length 8 [00990008]\n  76: field reverse flowStartMilliseconds = E=1 id 152 length 8 PEN 29305 [8098000800007279]\n  84: field reverse flowEndMilliseconds = E=1 id 153 length 8 PEN 29305 [8099000800007279]\n  -- Data Set id 311\n  92: id = 311 [0137]\n  94: length = 68 [0044]\n  96: source = 192.0.2.192 [c00002c0]\n  100: destination = 203.0.113.192 [cb0071c0]\n  104: source port = 13002 [32ca]\n  106: destination port = 22 [0016]\n  108: protocol = 6 [06]\n  109: octets = 5000 [00001388]\n  113: reverse octets = 9000 [00002328]\n  117: packets = 40 [00000028]\n  121: reverse packets = 45 [0000002d]\n  125: start ms = 1699999992000 [0000018bcfe548c0]\n  133: end ms = 1699999997000 [0000018bcfe55c48]\n  141: reverse start ms = 1699999992600 [0000018bcfe54b18]\n  149: reverse end ms = 1699999997500 [0000018bcfe55e3c]\n  157: padding = 3 zero octets [000000]\n  160 octets in all."
+  },
+  {
+    "name": "ipfix-initiator-responder",
+    "spec": "IANA IPFIX registry, elements 231, 232, 298 and 299, in the layout of RFC 7011 sections 3.4.1 and 3.4.3",
+    "datagrams": [
+      "000a 00dc 6553f100 00000000 00000001 0002 003c 0138 000d 00080004 000c0004 00070002 000b0002 00040001 000a0004 000e0004 00e70008 00e80008 012a0008 012b0008 00980008 00990008 0138 0090 0a000005 c6336405 36b0 01bb 06 00000001 00000002 00000000000009c4 000000000001d4c0 0000000000000014 000000000000005a 0000018bcfe548c0 0000018bcfe56030 0a000006 c6336406 36b1 0017 06 00000001 00000002 0000000000000028 0000000000000000 0000000000000001 0000000000000000 0000018bcfe56418 0000018bcfe56418 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "10.0.0.5",
+        "dst": "198.51.100.5",
+        "sport": 14000,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 1,
+        "out_if": 2,
+        "bytes": 2500,
+        "packets": 20,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:45.500Z",
+        "end": "2026-03-14T09:26:51.500Z"
+      },
+      {
+        "src": "198.51.100.5",
+        "dst": "10.0.0.5",
+        "sport": 443,
+        "dport": 14000,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 2,
+        "out_if": 1,
+        "bytes": 120000,
+        "packets": 90,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:45.500Z",
+        "end": "2026-03-14T09:26:51.500Z"
+      },
+      {
+        "src": "10.0.0.6",
+        "dst": "198.51.100.6",
+        "sport": 14001,
+        "dport": 23,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 1,
+        "out_if": 2,
+        "bytes": 40,
+        "packets": 1,
+        "sampling": 0,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:52.500Z",
+        "end": "2026-03-14T09:26:52.500Z"
+      }
+    ],
+    "notes": "initiatorOctets/responderOctets with initiatorPackets/responderPackets. Record 1 gives two flows, the second with ends, ports and interfaces swapped. In record 2 the responder sent nothing: one flow. Ended 2000 and 1000 ms before export, lasting 6000 and 0 ms. Record: 4+4+2+2+1+4+4+8+8+8+8+8+8 = 69 octets; 4 + 138 = 142 and 2 of padding.\n\nDatagram 1 (offset: field = value [octets]):\n  -- message header\n  0: version = 10 [000a]\n  2: length = 220 [00dc]\n  4: export time = 1700000000 [6553f100]\n  8: sequence = 0 [00000000]\n  12: observation domain = 1 [00000001]\n  -- Template Set id 2\n  16: id = 2 [0002]\n  18: length = 60 [003c]\n  20: template id = 312 [0138]\n  22: field count = 13 [000d]\n  24: field sourceIPv4Address = id 8 length 4 [00080004]\n  28: field destinationIPv4Address = id 12 length 4 [000c0004]\n  32: field sourceTransportPort = id 7 length 2 [00070002]\n  36: field destinationTransportPort = id 11 length 2 [000b0002]\n  40: field protocolIdentifier = id 4 length 1 [00040001]\n  44: field ingressInterface = id 10 length 4 [000a0004]\n  48: field egressInterface = id 14 length 4 [000e0004]\n  52: field initiatorOctets = id 231 length 8 [00e70008]\n  56: field responderOctets = id 232 length 8 [00e80008]\n  60: field initiatorPackets = id 298 length 8 [012a0008]\n  64: field responderPackets = id 299 length 8 [012b0008]\n  68: field flowStartMilliseconds = id 152 length 8 [00980008]\n  72: field flowEndMilliseconds = id 153 length 8 [00990008]\n  -- Data Set id 312\n  76: id = 312 [0138]\n  78: length = 144 [0090]\n  80: source = 10.0.0.5 [0a000005]\n  84: destination = 198.51.100.5 [c6336405]\n  88: source port = 14000 [36b0]\n  90: destination port = 443 [01bb]\n  92: protocol = 6 [06]\n  93: ingress = 1 [00000001]\n  97: egress = 2 [00000002]\n  101: initiator octets = 2500 [00000000000009c4]\n  109: responder octets = 120000 [000000000001d4c0]\n  117: initiator packets = 20 [0000000000000014]\n  125: responder packets = 90 [000000000000005a]\n  133: start ms = 1699999992000 [0000018bcfe548c0]\n  141: end ms = 1699999998000 [0000018bcfe56030]\n  149: source = 10.0.0.6 [0a000006]\n  153: destination = 198.51.100.6 [c6336406]\n  157: source port = 14001 [36b1]\n  159: destination port = 23 [0017]\n  161: protocol = 6 [06]\n  162: ingress = 1 [00000001]\n  166: egress = 2 [00000002]\n  170: initiator octets = 40 [0000000000000028]\n  178: responder octets = 0 [0000000000000000]\n  186: initiator packets = 1 [0000000000000001]\n  194: responder packets = 0 [0000000000000000]\n  202: start ms = 1699999999000 [0000018bcfe56418]\n  210: end ms = 1699999999000 [0000018bcfe56418]\n  218: padding = 2 zero octets [0000]\n  220 octets in all."
+  },
+  {
+    "name": "sflow5-ipv4-tcp",
+    "spec": "sFlow version 5 (sflow.org, July 2004), sample_datagram_v5, flow_sample, sampled_header",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000001 05265c00 00000001 00000001 000000b8 00000001 00000003 00000200 00000200 00000000 00000003 00000004 00000001 00000001 00000090 00000001 000005ee 00000004 00000080 00005e005301 00005e005302 0800 45 20 05dc 0001 4000 40 06 4737 c00002c8 c63364c8 01bb c3b4 00000001 00000000 50 10 ffff 0000 0000 0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.200",
+        "dst": "198.51.100.200",
+        "sport": 443,
+        "dport": 50100,
+        "proto": 6,
+        "tos": 32,
+        "tcp_flags": 16,
+        "in_if": 3,
+        "out_if": 4,
+        "bytes": 768000,
+        "packets": 512,
+        "sampling": 512,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". The header is cut at 128 octets: 14 Ethernet + 20 IP + 20 TCP + 74 of payload. The IP total length 1500 counts, not the 128 sampled nor the frame length 1518. 1500 x 512 = 768000. Sample: 32 + 8 + 16 + 128 = 184; datagram 28 + 8 + 184 = 220.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 1 [00000001]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 1 [00000001]\n  -- flow_sample\n  28: sample type = enterprise 0 format 1 [00000001]\n  32: sample length = 184 [000000b8]\n  36: sequence = 1 [00000001]\n  40: source id = type 0 index 3 [00000003]\n  44: sampling rate = 512 [00000200]\n  48: sample pool = 512 [00000200]\n  52: drops = 0 [00000000]\n  56: input = 0x00000003 [00000003]\n  60: output = 0x00000004 [00000004]\n  64: number of records = 1 [00000001]\n  -- sampled_header\n  68: record format = enterprise 0 format 1 [00000001]\n  72: record length = 144 [00000090]\n  76: header protocol = 1 Ethernet [00000001]\n  80: frame length = 1518 [000005ee]\n  84: stripped = 4, the FCS [00000004]\n  88: header length = 128 [00000080]\n  92: destination MAC [00005e005301]\n  98: source MAC [00005e005302]\n  104: ethertype [0800]\n  106: IPv4 version and header length = 4, 5 words [45]\n  107: tos = 32 [20]\n  108: total length = 1500 [05dc]\n  110: identification = 1 [0001]\n  112: flags and fragment offset = do not fragment, offset 0 [4000]\n  114: ttl = 64 [40]\n  115: protocol = 6 [06]\n  116: header checksum [4737]\n  118: source = 192.0.2.200 [c00002c8]\n  122: destination = 198.51.100.200 [c63364c8]\n  126: source port = 443 [01bb]\n  128: destination port = 50100 [c3b4]\n  130: sequence = 1 [00000001]\n  134: acknowledgment = 0 [00000000]\n  138: data offset = 5 words [50]\n  139: tcp flags = 16 [10]\n  140: window = 65535 [ffff]\n  142: checksum = 0, not computed [0000]\n  144: urgent = 0 [0000]\n  146: payload = 74 zero octets [0000000000000000...]\n  220 octets in all."
+  },
+  {
+    "name": "sflow5-802.1q-tag",
+    "spec": "sFlow version 5 (sflow.org, July 2004), sampled_header; the tag is that of IEEE 802.1Q (TPID 0x8100, from memory)",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000002 05265c00 00000001 00000001 00000078 00000002 00000005 00000400 00000800 00000000 00000005 00000006 00000001 00000001 00000050 00000001 00000044 00000004 00000040 00005e005301 00005e005302 8100 a064 0800 45 00 0028 0002 0000 40 06 8d08 c00002c9 c63364c9 c3b5 1f90 00000001 00000000 50 02 ffff 0000 0000 000000000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.201",
+        "dst": "198.51.100.201",
+        "sport": 50101,
+        "dport": 8080,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 2,
+        "in_if": 5,
+        "out_if": 6,
+        "bytes": 40960,
+        "packets": 1024,
+        "sampling": 1024,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". A tag of 4 octets stands before the ethertype: TPID 8100, then priority 5 and VLAN 100 = 0xA064. The packet is a bare SYN of 40 octets, and the 6 octets after it are Ethernet padding, so bytes is 40 x 1024 and not a function of the frame length. Header 18 + 40 + 6 = 64; sample 32 + 8 + 16 + 64 = 120.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 2 [00000002]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 1 [00000001]\n  -- flow_sample\n  28: sample type = enterprise 0 format 1 [00000001]\n  32: sample length = 120 [00000078]\n  36: sequence = 2 [00000002]\n  40: source id = type 0 index 5 [00000005]\n  44: sampling rate = 1024 [00000400]\n  48: sample pool = 2048 [00000800]\n  52: drops = 0 [00000000]\n  56: input = 0x00000005 [00000005]\n  60: output = 0x00000006 [00000006]\n  64: number of records = 1 [00000001]\n  -- sampled_header\n  68: record format = enterprise 0 format 1 [00000001]\n  72: record length = 80 [00000050]\n  76: header protocol = 1 Ethernet [00000001]\n  80: frame length = 68 [00000044]\n  84: stripped = 4, the FCS [00000004]\n  88: header length = 64 [00000040]\n  92: destination MAC [00005e005301]\n  98: source MAC [00005e005302]\n  104: TPID [8100]\n  106: TCI = priority 5, VLAN 100 [a064]\n  108: ethertype [0800]\n  110: IPv4 version and header length = 4, 5 words [45]\n  111: tos = 0 [00]\n  112: total length = 40 [0028]\n  114: identification = 2 [0002]\n  116: flags and fragment offset = 0x0000 [0000]\n  118: ttl = 64 [40]\n  119: protocol = 6 [06]\n  120: header checksum [8d08]\n  122: source = 192.0.2.201 [c00002c9]\n  126: destination = 198.51.100.201 [c63364c9]\n  130: source port = 50101 [c3b5]\n  132: destination port = 8080 [1f90]\n  134: sequence = 1 [00000001]\n  138: acknowledgment = 0 [00000000]\n  142: data offset = 5 words [50]\n  143: tcp flags = 2 [02]\n  144: window = 65535 [ffff]\n  146: checksum = 0, not computed [0000]\n  148: urgent = 0 [0000]\n  150: Ethernet padding = 6 zero octets [000000000000]\n  156 octets in all."
+  },
+  {
+    "name": "sflow5-expanded-ipv6-udp",
+    "spec": "sFlow version 5 (sflow.org, July 2004), flow_sample_expanded and interface_expanded; IPv6 header from RFC 8200 section 3 (from memory)",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000003 05265c00 00000001 00000003 00000084 00000003 00000000 01000054 00000800 00001800 00000000 00000000 01000054 00000000 01000055 00000001 00000001 00000050 00000001 000000e6 00000004 0000003e 00005e005301 00005e005302 86dd 6b812345 00ac 11 40 20010db8000a00000000000000000001 20010db8000b00000000000000000002 4000 4002 00ac 0000 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "2001:db8:a::1",
+        "dst": "2001:db8:b::2",
+        "sport": 16384,
+        "dport": 16386,
+        "proto": 17,
+        "tos": 184,
+        "tcp_flags": 0,
+        "in_if": 16777300,
+        "out_if": 16777301,
+        "bytes": 434176,
+        "packets": 2048,
+        "sampling": 2048,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". In the expanded sample the source id and both interfaces take two words each (type or format, then value), so ifIndex can be above 2^24: 16777300 and 16777301. IPv6: payload length 172 + 40 = 212, x 2048 = 434176. The first word 6B812345 is version 6, traffic class 0xB8, flow label 0x12345. Header 14 + 40 + 8 = 62 octets, which XDR fills up to 64. Sample 44 + 8 + 16 + 64 = 132.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 3 [00000003]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 1 [00000001]\n  -- flow_sample_expanded\n  28: sample type = enterprise 0 format 3 [00000003]\n  32: sample length = 132 [00000084]\n  36: sequence = 3 [00000003]\n  40: source id type = 0 [00000000]\n  44: source id index = 16777300 [01000054]\n  48: sampling rate = 2048 [00000800]\n  52: sample pool = 6144 [00001800]\n  56: drops = 0 [00000000]\n  60: input format = 0 [00000000]\n  64: input value = 16777300 [01000054]\n  68: output format = 0 [00000000]\n  72: output value = 16777301 [01000055]\n  76: number of records = 1 [00000001]\n  -- sampled_header\n  80: record format = enterprise 0 format 1 [00000001]\n  84: record length = 80 [00000050]\n  88: header protocol = 1 Ethernet [00000001]\n  92: frame length = 230 [000000e6]\n  96: stripped = 4, the FCS [00000004]\n  100: header length = 62 [0000003e]\n  104: destination MAC [00005e005301]\n  110: source MAC [00005e005302]\n  116: ethertype [86dd]\n  118: version, traffic class, flow label [6b812345]\n  122: payload length = 172 [00ac]\n  124: next header = 17 [11]\n  125: hop limit = 64 [40]\n  126: source = 2001:db8:a::1 [20010db8000a00000000000000000001]\n  142: destination = 2001:db8:b::2 [20010db8000b00000000000000000002]\n  158: source port = 16384 [4000]\n  160: destination port = 16386 [4002]\n  162: udp length = 172 [00ac]\n  164: checksum = 0, not computed [0000]\n  166: XDR fill = 2 zero octets [0000]\n  168 octets in all."
+  },
+  {
+    "name": "sflow5-ipv4-fragments",
+    "spec": "sFlow version 5 (sflow.org, July 2004), sampled_header; fragment offset from RFC 791 section 3.1 (from memory)",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000004 05265c00 00000002 00000001 00000064 00000004 00000007 00000064 00000190 00000000 00000007 00000008 00000001 00000001 0000003c 00000001 000005ee 00000004 0000002a 00005e005301 00005e005302 0800 45 00 05dc 1234 2000 40 11 5515 c00002ca c63364ca 0801 03ff 07d8 0000 0000 00000001 00000064 00000005 00000007 00000064 000001f4 00000000 00000007 00000008 00000001 00000001 0000003c 00000001 00000236 00000004 0000002a 00005e005301 00005e005302 0800 45 00 0224 1234 00b9 40 11 7814 c00002ca c63364ca 1f90005000000000 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.202",
+        "dst": "198.51.100.202",
+        "sport": 2049,
+        "dport": 1023,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 7,
+        "out_if": 8,
+        "bytes": 150000,
+        "packets": 100,
+        "sampling": 100,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.202",
+        "dst": "198.51.100.202",
+        "sport": 0,
+        "dport": 0,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 7,
+        "out_if": 8,
+        "bytes": 54800,
+        "packets": 100,
+        "sampling": 100,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". Two fragments of one UDP datagram. The first (more fragments, offset 0) has the UDP header, so it has ports. The second (offset 185 x 8 = 1480) starts with payload: its octets 1F90 0050 look like ports 8080 and 80 and must not be read as such. Bytes 1500 x 100 and 548 x 100. Header 14 + 20 + 8 = 42 octets, filled up to 44; each sample 32 + 8 + 16 + 44 = 100.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 4 [00000004]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 2 [00000002]\n  -- flow_sample\n  28: sample type = enterprise 0 format 1 [00000001]\n  32: sample length = 100 [00000064]\n  36: sequence = 4 [00000004]\n  40: source id = type 0 index 7 [00000007]\n  44: sampling rate = 100 [00000064]\n  48: sample pool = 400 [00000190]\n  52: drops = 0 [00000000]\n  56: input = 0x00000007 [00000007]\n  60: output = 0x00000008 [00000008]\n  64: number of records = 1 [00000001]\n  -- sampled_header\n  68: record format = enterprise 0 format 1 [00000001]\n  72: record length = 60 [0000003c]\n  76: header protocol = 1 Ethernet [00000001]\n  80: frame length = 1518 [000005ee]\n  84: stripped = 4, the FCS [00000004]\n  88: header length = 42 [0000002a]\n  92: destination MAC [00005e005301]\n  98: source MAC [00005e005302]\n  104: ethertype [0800]\n  106: IPv4 version and header length = 4, 5 words [45]\n  107: tos = 0 [00]\n  108: total length = 1500 [05dc]\n  110: identification = 4660 [1234]\n  112: flags and fragment offset = more fragments, offset 0 [2000]\n  114: ttl = 64 [40]\n  115: protocol = 17 [11]\n  116: header checksum [5515]\n  118: source = 192.0.2.202 [c00002ca]\n  122: destination = 198.51.100.202 [c63364ca]\n  126: source port = 2049 [0801]\n  128: destination port = 1023 [03ff]\n  130: udp length = 2008 [07d8]\n  132: checksum = 0, not computed [0000]\n  134: XDR fill = 2 zero octets [0000]\n  -- flow_sample\n  136: sample type = enterprise 0 format 1 [00000001]\n  140: sample length = 100 [00000064]\n  144: sequence = 5 [00000005]\n  148: source id = type 0 index 7 [00000007]\n  152: sampling rate = 100 [00000064]\n  156: sample pool = 500 [000001f4]\n  160: drops = 0 [00000000]\n  164: input = 0x00000007 [00000007]\n  168: output = 0x00000008 [00000008]\n  172: number of records = 1 [00000001]\n  -- sampled_header\n  176: record format = enterprise 0 format 1 [00000001]\n  180: record length = 60 [0000003c]\n  184: header protocol = 1 Ethernet [00000001]\n  188: frame length = 566 [00000236]\n  192: stripped = 4, the FCS [00000004]\n  196: header length = 42 [0000002a]\n  200: destination MAC [00005e005301]\n  206: source MAC [00005e005302]\n  212: ethertype [0800]\n  214: IPv4 version and header length = 4, 5 words [45]\n  215: tos = 0 [00]\n  216: total length = 548 [0224]\n  218: identification = 4660 [1234]\n  220: flags and fragment offset = last fragment, offset 185 [00b9]\n  222: ttl = 64 [40]\n  223: protocol = 17 [11]\n  224: header checksum [7814]\n  226: source = 192.0.2.202 [c00002ca]\n  230: destination = 198.51.100.202 [c63364ca]\n  234: payload [1f90005000000000]\n  242: XDR fill = 2 zero octets [0000]\n  244 octets in all."
+  },
+  {
+    "name": "sflow5-ipv6-fragment",
+    "spec": "sFlow version 5 (sflow.org, July 2004), sampled_header; IPv6 fragment header from RFC 8200 section 4.5 (from memory); IANA element 4 for the protocol of a packet with extension headers",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000005 05265c00 00000001 00000001 00000080 00000006 00000007 00000100 00000600 00000000 00000007 00000008 00000001 00000001 00000058 00000001 00000272 00000004 00000046 00005e005301 00005e005302 86dd 60000000 0238 2c 40 20010db8000a00000000000000000003 20010db8000b00000000000000000004 11 00 04d0 00000063 1f90005000000000 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "2001:db8:a::3",
+        "dst": "2001:db8:b::4",
+        "sport": 0,
+        "dport": 0,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 7,
+        "out_if": 8,
+        "bytes": 155648,
+        "packets": 256,
+        "sampling": 256,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". The next header of the IPv6 header is 44, a fragment header of 8 octets, whose own next header is 17. The protocol of a flow is the next header of the LAST extension header (IANA, protocolIdentifier), so 17 and not 44. The offset is 154 x 8 = 1232, so what follows is payload and there are no ports. Payload length 568 counts the fragment header: (568 + 40) x 256 = 155648. Header 14 + 40 + 8 + 8 = 70, filled up to 72; sample 32 + 8 + 16 + 72 = 128.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 5 [00000005]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 1 [00000001]\n  -- flow_sample\n  28: sample type = enterprise 0 format 1 [00000001]\n  32: sample length = 128 [00000080]\n  36: sequence = 6 [00000006]\n  40: source id = type 0 index 7 [00000007]\n  44: sampling rate = 256 [00000100]\n  48: sample pool = 1536 [00000600]\n  52: drops = 0 [00000000]\n  56: input = 0x00000007 [00000007]\n  60: output = 0x00000008 [00000008]\n  64: number of records = 1 [00000001]\n  -- sampled_header\n  68: record format = enterprise 0 format 1 [00000001]\n  72: record length = 88 [00000058]\n  76: header protocol = 1 Ethernet [00000001]\n  80: frame length = 626 [00000272]\n  84: stripped = 4, the FCS [00000004]\n  88: header length = 70 [00000046]\n  92: destination MAC [00005e005301]\n  98: source MAC [00005e005302]\n  104: ethertype [86dd]\n  106: version, traffic class, flow label [60000000]\n  110: payload length = 568 [0238]\n  112: next header = 44 fragment [2c]\n  113: hop limit = 64 [40]\n  114: source = 2001:db8:a::3 [20010db8000a00000000000000000003]\n  130: destination = 2001:db8:b::4 [20010db8000b00000000000000000004]\n  146: next header = 17 [11]\n  147: reserved = 0 [00]\n  148: fragment offset and M = offset 154, last [04d0]\n  150: identification = 99 [00000063]\n  154: payload [1f90005000000000]\n  162: XDR fill = 2 zero octets [0000]\n  164 octets in all."
+  },
+  {
+    "name": "sflow5-counter-sample-skipped",
+    "spec": "sFlow version 5 (sflow.org, July 2004), counters_sample and if_counters (88 octets)",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000006 05265c00 00000002 00000002 0000006c 00000001 00000003 00000001 00000001 00000058 00000003 00000006 000000003b9aca00 00000001 00000003 00000000075bcd15 000003e8 0000000a 0000000b 00000000 00000000 00000000 000000003ade68b1 000007d0 00000014 00000015 00000000 00000000 00000000 00000001 00000070 00000007 00000003 00000080 00000380 00000000 00000003 00000009 00000001 00000001 00000048 00000001 00000252 00000004 00000036 00005e005301 00005e005302 0800 45 00 0240 0007 0000 40 06 8ae7 c00002cb c63364cb c3b7 0019 00000001 00000000 50 18 ffff 0000 0000 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.203",
+        "dst": "198.51.100.203",
+        "sport": 50103,
+        "dport": 25,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 24,
+        "in_if": 3,
+        "out_if": 9,
+        "bytes": 73728,
+        "packets": 128,
+        "sampling": 128,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". The datagram begins with a counter sample (format 2), which is no flow and is passed over by its length: 12 + 8 + 88 = 108. Flow sample: header 54 octets filled up to 56, 32 + 8 + 16 + 56 = 112. 576 x 128 = 73728.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 6 [00000006]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 2 [00000002]\n  -- counters_sample\n  28: sample type = enterprise 0 format 2 [00000002]\n  32: sample length = 108 [0000006c]\n  36: sequence = 1 [00000001]\n  40: source id = 3 [00000003]\n  44: number of records = 1 [00000001]\n  48: record format = if_counters [00000001]\n  52: record length = 88 [00000058]\n  56: ifIndex = 3 [00000003]\n  60: ifType = 6 [00000006]\n  64: ifSpeed = 1000000000 [000000003b9aca00]\n  72: ifDirection = 1 [00000001]\n  76: ifStatus = 3 [00000003]\n  80: ifInOctets = 123456789 [00000000075bcd15]\n  88: ifInUcastPkts = 1000 [000003e8]\n  92: ifInMulticastPkts = 10 [0000000a]\n  96: ifInBroadcastPkts = 11 [0000000b]\n  100: ifInDiscards = 0 [00000000]\n  104: ifInErrors = 0 [00000000]\n  108: ifInUnknownProtos = 0 [00000000]\n  112: ifOutOctets = 987654321 [000000003ade68b1]\n  120: ifOutUcastPkts = 2000 [000007d0]\n  124: ifOutMulticastPkts = 20 [00000014]\n  128: ifOutBroadcastPkts = 21 [00000015]\n  132: ifOutDiscards = 0 [00000000]\n  136: ifOutErrors = 0 [00000000]\n  140: ifPromiscuousMode = 0 [00000000]\n  -- flow_sample\n  144: sample type = enterprise 0 format 1 [00000001]\n  148: sample length = 112 [00000070]\n  152: sequence = 7 [00000007]\n  156: source id = type 0 index 3 [00000003]\n  160: sampling rate = 128 [00000080]\n  164: sample pool = 896 [00000380]\n  168: drops = 0 [00000000]\n  172: input = 0x00000003 [00000003]\n  176: output = 0x00000009 [00000009]\n  180: number of records = 1 [00000001]\n  -- sampled_header\n  184: record format = enterprise 0 format 1 [00000001]\n  188: record length = 72 [00000048]\n  192: header protocol = 1 Ethernet [00000001]\n  196: frame length = 594 [00000252]\n  200: stripped = 4, the FCS [00000004]\n  204: header length = 54 [00000036]\n  208: destination MAC [00005e005301]\n  214: source MAC [00005e005302]\n  220: ethertype [0800]\n  222: IPv4 version and header length = 4, 5 words [45]\n  223: tos = 0 [00]\n  224: total length = 576 [0240]\n  226: identification = 7 [0007]\n  228: flags and fragment offset = 0x0000 [0000]\n  230: ttl = 64 [40]\n  231: protocol = 6 [06]\n  232: header checksum [8ae7]\n  234: source = 192.0.2.203 [c00002cb]\n  238: destination = 198.51.100.203 [c63364cb]\n  242: source port = 50103 [c3b7]\n  244: destination port = 25 [0019]\n  246: sequence = 1 [00000001]\n  250: acknowledgment = 0 [00000000]\n  254: data offset = 5 words [50]\n  255: tcp flags = 24 [18]\n  256: window = 65535 [ffff]\n  258: checksum = 0, not computed [0000]\n  260: urgent = 0 [0000]\n  262: XDR fill = 2 zero octets [0000]\n  264 octets in all."
+  },
+  {
+    "name": "sflow5-unknown-enterprise-skipped",
+    "spec": "sFlow version 5 (sflow.org, July 2004), data_format (20 bits enterprise, 12 bits format), sample_record, flow_record; opaque data is filled up to 4 octets (XDR, RFC 4506 section 4.10, from memory)",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000007 05265c00 00000002 07ed9001 0000000c ffffffffffffffffffffffff 00000001 00000098 00000008 00000002 00000040 00000200 00000000 00000002 00000003 00000003 07ed9001 00000005 0102030405 000000 000003e9 00000010 0000000a 00000000 00000014 00000000 00000001 00000048 00000001 000003fa 00000004 00000036 00005e005301 00005e005302 0800 45 00 03e8 0008 0000 40 06 893c c00002cc c63364cc c3b8 01bb 00000001 00000000 50 11 ffff 0000 0000 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.204",
+        "dst": "198.51.100.204",
+        "sport": 50104,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 17,
+        "in_if": 2,
+        "out_if": 3,
+        "bytes": 64000,
+        "packets": 64,
+        "sampling": 64,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". Enterprise 32473 (for documentation): 32473 x 4096 + 1 = 0x07ED9001. First a whole sample of that enterprise with format 1, which is not a flow_sample. Then a flow sample with three records: one of that enterprise, also format 1, with 5 octets filled up to 8 (its length says 5, but the next record starts after 8); the standard extended_switch (1001); and only then the packet header. 1000 x 64 = 64000. Sample: 32 + (8 + 8) + (8 + 16) + (8 + 72) = 152.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 7 [00000007]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 2 [00000002]\n  -- sample of an unknown enterprise\n  28: sample type = enterprise 32473 format 1 [07ed9001]\n  32: sample length = 12 [0000000c]\n  36: data [ffffffffffffffffffffffff]\n  -- flow_sample\n  48: sample type = enterprise 0 format 1 [00000001]\n  52: sample length = 152 [00000098]\n  56: sequence = 8 [00000008]\n  60: source id = type 0 index 2 [00000002]\n  64: sampling rate = 64 [00000040]\n  68: sample pool = 512 [00000200]\n  72: drops = 0 [00000000]\n  76: input = 0x00000002 [00000002]\n  80: output = 0x00000003 [00000003]\n  84: number of records = 3 [00000003]\n  -- record of an unknown enterprise\n  88: record format = enterprise 32473 format 1 [07ed9001]\n  92: record length = 5 [00000005]\n  96: data [0102030405]\n  101: XDR fill = 3 zero octets [000000]\n  -- extended_switch\n  104: record format = 1001 [000003e9]\n  108: record length = 16 [00000010]\n  112: src_vlan = 10 [0000000a]\n  116: src_priority = 0 [00000000]\n  120: dst_vlan = 20 [00000014]\n  124: dst_priority = 0 [00000000]\n  -- sampled_header\n  128: record format = enterprise 0 format 1 [00000001]\n  132: record length = 72 [00000048]\n  136: header protocol = 1 Ethernet [00000001]\n  140: frame length = 1018 [000003fa]\n  144: stripped = 4, the FCS [00000004]\n  148: header length = 54 [00000036]\n  152: destination MAC [00005e005301]\n  158: source MAC [00005e005302]\n  164: ethertype [0800]\n  166: IPv4 version and header length = 4, 5 words [45]\n  167: tos = 0 [00]\n  168: total length = 1000 [03e8]\n  170: identification = 8 [0008]\n  172: flags and fragment offset = 0x0000 [0000]\n  174: ttl = 64 [40]\n  175: protocol = 6 [06]\n  176: header checksum [893c]\n  178: source = 192.0.2.204 [c00002cc]\n  182: destination = 198.51.100.204 [c63364cc]\n  186: source port = 50104 [c3b8]\n  188: destination port = 443 [01bb]\n  190: sequence = 1 [00000001]\n  194: acknowledgment = 0 [00000000]\n  198: data offset = 5 words [50]\n  199: tcp flags = 17 [11]\n  200: window = 65535 [ffff]\n  202: checksum = 0, not computed [0000]\n  204: urgent = 0 [0000]\n  206: XDR fill = 2 zero octets [0000]\n  208 octets in all."
+  },
+  {
+    "name": "sflow5-sampled-ipv4-record",
+    "spec": "sFlow version 5 (sflow.org, July 2004), sampled_ipv4 (enterprise 0, format 3)",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000008 05265c00 00000001 00000001 00000048 00000009 00000001 00000190 00000e10 00000000 00000001 00000002 00000001 00000003 00000020 00000578 00000006 c00002cd c63364cd 0000c3b9 00000cea 00000018 00000010"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.205",
+        "dst": "198.51.100.205",
+        "sport": 50105,
+        "dport": 3306,
+        "proto": 6,
+        "tos": 16,
+        "tcp_flags": 24,
+        "in_if": 1,
+        "out_if": 2,
+        "bytes": 560000,
+        "packets": 400,
+        "sampling": 400,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". No raw header: the fields come one per word. \"length\" is that of the IP packet without lower layers, 1400 x 400 = 560000. Record 32 octets, sample 32 + 8 + 32 = 72.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 8 [00000008]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 1 [00000001]\n  -- flow_sample\n  28: sample type = enterprise 0 format 1 [00000001]\n  32: sample length = 72 [00000048]\n  36: sequence = 9 [00000009]\n  40: source id = type 0 index 1 [00000001]\n  44: sampling rate = 400 [00000190]\n  48: sample pool = 3600 [00000e10]\n  52: drops = 0 [00000000]\n  56: input = 0x00000001 [00000001]\n  60: output = 0x00000002 [00000002]\n  64: number of records = 1 [00000001]\n  -- sampled_ipv4\n  68: record format = enterprise 0 format 3 [00000003]\n  72: record length = 32 [00000020]\n  76: length = 1400 [00000578]\n  80: protocol = 6 [00000006]\n  84: src_ip = 192.0.2.205 [c00002cd]\n  88: dst_ip = 198.51.100.205 [c63364cd]\n  92: src_port = 50105 [0000c3b9]\n  96: dst_port = 3306 [00000cea]\n  100: tcp_flags = 24 [00000018]\n  104: tos = 16 [00000010]\n  108 octets in all."
+  },
+  {
+    "name": "sflow5-sampled-ipv6-record",
+    "spec": "sFlow version 5 (sflow.org, July 2004), sampled_ipv6 (enterprise 0, format 4)",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 00000009 05265c00 00000001 00000001 00000060 0000000a 00000001 00000190 00000fa0 00000000 00000001 00000002 00000001 00000004 00000038 00000500 00000011 20010db8000c00000000000000000005 20010db8000d00000000000000000006 0000c3ba 000001bb 00000000 00000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "2001:db8:c::5",
+        "dst": "2001:db8:d::6",
+        "sport": 50106,
+        "dport": 443,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 1,
+        "out_if": 2,
+        "bytes": 512000,
+        "packets": 400,
+        "sampling": 400,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". \"length\" here is that of the whole IP packet, so nothing is added to it: 1280 x 400 = 512000. Record 4+4+16+16+4+4+4+4 = 56 octets, sample 32 + 8 + 56 = 96.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 9 [00000009]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 1 [00000001]\n  -- flow_sample\n  28: sample type = enterprise 0 format 1 [00000001]\n  32: sample length = 96 [00000060]\n  36: sequence = 10 [0000000a]\n  40: source id = type 0 index 1 [00000001]\n  44: sampling rate = 400 [00000190]\n  48: sample pool = 4000 [00000fa0]\n  52: drops = 0 [00000000]\n  56: input = 0x00000001 [00000001]\n  60: output = 0x00000002 [00000002]\n  64: number of records = 1 [00000001]\n  -- sampled_ipv6\n  68: record format = enterprise 0 format 4 [00000004]\n  72: record length = 56 [00000038]\n  76: length = 1280 [00000500]\n  80: protocol = 17 [00000011]\n  84: src_ip = 2001:db8:c::5 [20010db8000c00000000000000000005]\n  100: dst_ip = 2001:db8:d::6 [20010db8000d00000000000000000006]\n  116: src_port = 50106 [0000c3ba]\n  120: dst_port = 443 [000001bb]\n  124: tcp_flags = 0 [00000000]\n  128: priority = 0 [00000000]\n  132 octets in all."
+  },
+  {
+    "name": "sflow5-two-samples",
+    "spec": "sFlow version 5 (sflow.org, July 2004), sample_datagram_v5 (samples<>), flow_sample",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 0000000a 05265c00 00000002 00000001 00000070 0000000b 00000001 00000100 00000b00 00000000 00000001 00000002 00000001 00000001 00000048 00000001 000003fa 00000004 00000036 00005e005301 00005e005302 0800 45 00 03e8 000a 0000 40 06 8936 c00002ce c63364ce c3bb 01bb 00000001 00000000 50 18 ffff 0000 0000 0000 00000001 00000064 00000005 00000002 00001000 00005000 00000000 00000002 00000001 00000001 00000001 0000003c 00000001 0000008a 00000004 0000002a 00005e005301 00005e005302 0800 45 b8 0078 000b 0000 40 11 8be0 c63364cf c00002cf 0035 c3bc 0064 0000 0000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.206",
+        "dst": "198.51.100.206",
+        "sport": 50107,
+        "dport": 443,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 24,
+        "in_if": 1,
+        "out_if": 2,
+        "bytes": 256000,
+        "packets": 256,
+        "sampling": 256,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "198.51.100.207",
+        "dst": "192.0.2.207",
+        "sport": 53,
+        "dport": 50108,
+        "proto": 17,
+        "tos": 184,
+        "tcp_flags": 0,
+        "in_if": 2,
+        "out_if": 1,
+        "bytes": 491520,
+        "packets": 4096,
+        "sampling": 4096,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". Two flow samples from two sources, each with its own rate and interfaces: 1000 x 256 = 256000 and 120 x 4096 = 491520. Samples of 112 and 100 octets.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 10 [0000000a]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 2 [00000002]\n  -- flow_sample\n  28: sample type = enterprise 0 format 1 [00000001]\n  32: sample length = 112 [00000070]\n  36: sequence = 11 [0000000b]\n  40: source id = type 0 index 1 [00000001]\n  44: sampling rate = 256 [00000100]\n  48: sample pool = 2816 [00000b00]\n  52: drops = 0 [00000000]\n  56: input = 0x00000001 [00000001]\n  60: output = 0x00000002 [00000002]\n  64: number of records = 1 [00000001]\n  -- sampled_header\n  68: record format = enterprise 0 format 1 [00000001]\n  72: record length = 72 [00000048]\n  76: header protocol = 1 Ethernet [00000001]\n  80: frame length = 1018 [000003fa]\n  84: stripped = 4, the FCS [00000004]\n  88: header length = 54 [00000036]\n  92: destination MAC [00005e005301]\n  98: source MAC [00005e005302]\n  104: ethertype [0800]\n  106: IPv4 version and header length = 4, 5 words [45]\n  107: tos = 0 [00]\n  108: total length = 1000 [03e8]\n  110: identification = 10 [000a]\n  112: flags and fragment offset = 0x0000 [0000]\n  114: ttl = 64 [40]\n  115: protocol = 6 [06]\n  116: header checksum [8936]\n  118: source = 192.0.2.206 [c00002ce]\n  122: destination = 198.51.100.206 [c63364ce]\n  126: source port = 50107 [c3bb]\n  128: destination port = 443 [01bb]\n  130: sequence = 1 [00000001]\n  134: acknowledgment = 0 [00000000]\n  138: data offset = 5 words [50]\n  139: tcp flags = 24 [18]\n  140: window = 65535 [ffff]\n  142: checksum = 0, not computed [0000]\n  144: urgent = 0 [0000]\n  146: XDR fill = 2 zero octets [0000]\n  -- flow_sample\n  148: sample type = enterprise 0 format 1 [00000001]\n  152: sample length = 100 [00000064]\n  156: sequence = 5 [00000005]\n  160: source id = type 0 index 2 [00000002]\n  164: sampling rate = 4096 [00001000]\n  168: sample pool = 20480 [00005000]\n  172: drops = 0 [00000000]\n  176: input = 0x00000002 [00000002]\n  180: output = 0x00000001 [00000001]\n  184: number of records = 1 [00000001]\n  -- sampled_header\n  188: record format = enterprise 0 format 1 [00000001]\n  192: record length = 60 [0000003c]\n  196: header protocol = 1 Ethernet [00000001]\n  200: frame length = 138 [0000008a]\n  204: stripped = 4, the FCS [00000004]\n  208: header length = 42 [0000002a]\n  212: destination MAC [00005e005301]\n  218: source MAC [00005e005302]\n  224: ethertype [0800]\n  226: IPv4 version and header length = 4, 5 words [45]\n  227: tos = 184 [b8]\n  228: total length = 120 [0078]\n  230: identification = 11 [000b]\n  232: flags and fragment offset = 0x0000 [0000]\n  234: ttl = 64 [40]\n  235: protocol = 17 [11]\n  236: header checksum [8be0]\n  238: source = 198.51.100.207 [c63364cf]\n  242: destination = 192.0.2.207 [c00002cf]\n  246: source port = 53 [0035]\n  248: destination port = 50108 [c3bc]\n  250: udp length = 100 [0064]\n  252: checksum = 0, not computed [0000]\n  254: XDR fill = 2 zero octets [0000]\n  256 octets in all."
+  },
+  {
+    "name": "sflow5-interface-formats",
+    "spec": "sFlow version 5 (sflow.org, July 2004), the comment on \"interface\": the top 2 bits are a format, and only format 0 holds an ifIndex",
+    "datagrams": [
+      "00000005 00000001 c00002fa 00000000 0000000b 05265c00 00000003 00000001 00000048 0000000c 00000005 0000000a 00000078 00000000 00000005 40000102 00000001 00000003 00000020 00000064 00000006 c00002d0 c63364d0 0000c3bd 00000016 00000002 00000000 00000001 00000048 0000000d 00000005 0000000a 00000082 00000000 00000005 80000003 00000001 00000003 00000020 00000064 00000011 c00002d1 ef010101 0000c3be 0000138c 00000000 00000000 00000001 00000048 0000000e 00000005 0000000a 0000008c 00000000 3fffffff 00000005 00000001 00000003 00000020 00000064 00000006 c00002fa c63364d2 00000016 0000c3bf 00000010 00000000"
+    ],
+    "received": "2026-03-14T09:26:53.500Z",
+    "expect": [
+      {
+        "src": "192.0.2.208",
+        "dst": "198.51.100.208",
+        "sport": 50109,
+        "dport": 22,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 2,
+        "in_if": 5,
+        "out_if": 0,
+        "bytes": 1000,
+        "packets": 10,
+        "sampling": 10,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.209",
+        "dst": "239.1.1.1",
+        "sport": 50110,
+        "dport": 5004,
+        "proto": 17,
+        "tos": 0,
+        "tcp_flags": 0,
+        "in_if": 5,
+        "out_if": 0,
+        "bytes": 1000,
+        "packets": 10,
+        "sampling": 10,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      },
+      {
+        "src": "192.0.2.250",
+        "dst": "198.51.100.210",
+        "sport": 22,
+        "dport": 50111,
+        "proto": 6,
+        "tos": 0,
+        "tcp_flags": 16,
+        "in_if": 0,
+        "out_if": 5,
+        "bytes": 1000,
+        "packets": 10,
+        "sampling": 10,
+        "direction": "unknown",
+        "src_as": 0,
+        "dst_as": 0,
+        "start": "2026-03-14T09:26:53.500Z",
+        "end": "2026-03-14T09:26:53.500Z"
+      }
+    ],
+    "notes": "Bytes = IP length x sampling rate, packets = sampling rate, start = end = received. Direction is not stated by the format, so it is \"unknown\". Output 0x40000102 is format 1, a packet discarded for reason 258 (ACL). Output 0x80000003 is format 2, sent to 3 interfaces. Input 0x3FFFFFFF is format 0 with the value reserved for \"no interface\", a packet from the device itself. None is an ifIndex. The expected 0, \"not known\", is a choice made here; the specification only says that these are not interface numbers. 100 x 10 = 1000 bytes each.\n\nDatagram 1 (offset: field = value [octets]):\n  -- datagram header\n  0: version = 5 [00000005]\n  4: agent address type = 1 IPv4 [00000001]\n  8: agent address = 192.0.2.250 [c00002fa]\n  12: sub agent id = 0 [00000000]\n  16: sequence = 11 [0000000b]\n  20: uptime ms = 86400000 [05265c00]\n  24: number of samples = 3 [00000003]\n  -- flow_sample\n  28: sample type = enterprise 0 format 1 [00000001]\n  32: sample length = 72 [00000048]\n  36: sequence = 12 [0000000c]\n  40: source id = type 0 index 5 [00000005]\n  44: sampling rate = 10 [0000000a]\n  48: sample pool = 120 [00000078]\n  52: drops = 0 [00000000]\n  56: input = 0x00000005 [00000005]\n  60: output = 0x40000102 [40000102]\n  64: number of records = 1 [00000001]\n  -- sampled_ipv4\n  68: record format = enterprise 0 format 3 [00000003]\n  72: record length = 32 [00000020]\n  76: length = 100 [00000064]\n  80: protocol = 6 [00000006]\n  84: src_ip = 192.0.2.208 [c00002d0]\n  88: dst_ip = 198.51.100.208 [c63364d0]\n  92: src_port = 50109 [0000c3bd]\n  96: dst_port = 22 [00000016]\n  100: tcp_flags = 2 [00000002]\n  104: tos = 0 [00000000]\n  -- flow_sample\n  108: sample type = enterprise 0 format 1 [00000001]\n  112: sample length = 72 [00000048]\n  116: sequence = 13 [0000000d]\n  120: source id = type 0 index 5 [00000005]\n  124: sampling rate = 10 [0000000a]\n  128: sample pool = 130 [00000082]\n  132: drops = 0 [00000000]\n  136: input = 0x00000005 [00000005]\n  140: output = 0x80000003 [80000003]\n  144: number of records = 1 [00000001]\n  -- sampled_ipv4\n  148: record format = enterprise 0 format 3 [00000003]\n  152: record length = 32 [00000020]\n  156: length = 100 [00000064]\n  160: protocol = 17 [00000011]\n  164: src_ip = 192.0.2.209 [c00002d1]\n  168: dst_ip = 239.1.1.1 [ef010101]\n  172: src_port = 50110 [0000c3be]\n  176: dst_port = 5004 [0000138c]\n  180: tcp_flags = 0 [00000000]\n  184: tos = 0 [00000000]\n  -- flow_sample\n  188: sample type = enterprise 0 format 1 [00000001]\n  192: sample length = 72 [00000048]\n  196: sequence = 14 [0000000e]\n  200: source id = type 0 index 5 [00000005]\n  204: sampling rate = 10 [0000000a]\n  208: sample pool = 140 [0000008c]\n  212: drops = 0 [00000000]\n  216: input = 0x3fffffff [3fffffff]\n  220: output = 0x00000005 [00000005]\n  224: number of records = 1 [00000001]\n  -- sampled_ipv4\n  228: record format = enterprise 0 format 3 [00000003]\n  232: record length = 32 [00000020]\n  236: length = 100 [00000064]\n  240: protocol = 6 [00000006]\n  244: src_ip = 192.0.2.250 [c00002fa]\n  248: dst_ip = 198.51.100.210 [c63364d2]\n  252: src_port = 22 [00000016]\n  256: dst_port = 50111 [0000c3bf]\n  260: tcp_flags = 16 [00000010]\n  264: tos = 0 [00000000]\n  268 octets in all."
+  }
+]

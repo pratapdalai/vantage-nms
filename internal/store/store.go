@@ -28,6 +28,9 @@ type Store struct {
 	// depend on it being true; it only unlocks compression and continuous aggregates.
 	timescale bool
 
+	// flowReading has a place for each question about traffic that may be worked on.
+	flowReading chan struct{}
+
 	// masking identifies the masking patterns this process loaded, and when. See
 	// SetMaskingRules.
 	masking struct {
@@ -62,11 +65,14 @@ func Open(ctx context.Context, dsn string, log *slog.Logger) (*Store, error) {
 		return nil, fmt.Errorf("ping: %w", err)
 	}
 
-	return &Store{pool: pool, log: log}, nil
+	return &Store{pool: pool, log: log, flowReading: make(chan struct{}, flowReaders)}, nil
 }
 
 // Close releases the pool.
 func (s *Store) Close() { s.pool.Close() }
+
+// Ping asks whether the database answers at all.
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
 // Pool exposes the underlying pool for the rare caller that needs it.
 func (s *Store) Pool() *pgxpool.Pool { return s.pool }

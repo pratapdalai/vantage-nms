@@ -22,7 +22,7 @@ func TestAuditCatalogIsComplete(t *testing.T) {
 		AuditSLASave, AuditSLADelete, AuditSLAEvaluate, AuditSLAExport,
 		AuditCompliancePolicySave, AuditCompliancePolicyDelete, AuditComplianceEvaluate,
 		AuditComplianceWaiverGrant, AuditComplianceWaiverRevoke, AuditComplianceExport,
-		AuditComplianceProbe,
+		AuditComplianceProbe, AuditFlowExporterDecide,
 	}
 	for _, c := range codes {
 		info, ok := LookupAuditAction(c)
