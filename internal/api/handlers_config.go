@@ -141,7 +141,7 @@ func (s *Server) handleConfigSummary(w http.ResponseWriter, r *http.Request) {
 		// redaction baseline exists rather than taking it on trust.
 		"redaction_baseline_rules": devconf.BaselineRuleCount(),
 		"secret_classes":           model.AllSecretClasses(),
-		"scheduler_enabled":        s.d.Backup != nil && s.d.Backup.ScheduleEnabled(),
+		"scheduler_enabled":        s.servers(r).do(model.WorkBackup),
 	})
 }
 

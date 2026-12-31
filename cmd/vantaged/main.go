@@ -1,9 +1,9 @@
 // Command vantaged is the Vantage server: API, UI, poller, discovery and alerting.
 //
 // Everything runs in one process by default so a first install is one binary plus a
-// PostgreSQL connection string. The subsystems can each be disabled by configuration,
-// which is how a deployment scales out later: API-only replicas behind a load
-// balancer, with polling concentrated on dedicated collectors.
+// PostgreSQL connection string. More of them on the same database share the work and take
+// over from each other, see internal/cluster. The subsystems can each be disabled by
+// configuration, for servers that are to answer requests only or to poll only.
 package main
 
 import (
@@ -12,17 +12,21 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/alerting"
 	"github.com/pratapdalai/vantage-nms/internal/api"
 	"github.com/pratapdalai/vantage-nms/internal/auth"
+	"github.com/pratapdalai/vantage-nms/internal/clientip"
+	"github.com/pratapdalai/vantage-nms/internal/cluster"
 	"github.com/pratapdalai/vantage-nms/internal/config"
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/discovery"
@@ -34,16 +38,37 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
 	"github.com/pratapdalai/vantage-nms/internal/poller"
 	"github.com/pratapdalai/vantage-nms/internal/reporting"
+	"github.com/pratapdalai/vantage-nms/internal/sso"
 	"github.com/pratapdalai/vantage-nms/internal/store"
 	"github.com/pratapdalai/vantage-nms/internal/syslogd"
 	"github.com/pratapdalai/vantage-nms/internal/topology"
 	"github.com/pratapdalai/vantage-nms/internal/trapd"
-	"github.com/pratapdalai/vantage-nms/internal/vault"
 	"github.com/pratapdalai/vantage-nms/web"
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
 var version = "0.1.0-dev"
+
+// Two builds that call themselves the same cannot be told apart on the page that says whether
+// all servers have been upgraded. Without a version of its own, a build says what it was made from.
+func init() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok || !strings.HasSuffix(version, "-dev") {
+		return
+	}
+	var rev, dirty string
+	for _, s := range info.Settings {
+		switch {
+		case s.Key == "vcs.revision":
+			rev = s.Value[:min(len(s.Value), 12)]
+		case s.Key == "vcs.modified" && s.Value == "true":
+			dirty = ".modified"
+		}
+	}
+	if rev != "" {
+		version += "+" + rev + dirty
+	}
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -78,6 +103,9 @@ func run() error {
 	slog.SetDefault(log)
 	startedAt := time.Now()
 	log.Info("starting", "version", version, "pid", os.Getpid())
+	for _, w := range cfg.Warnings {
+		log.Warn("configuration", "problem", w)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(),
 		os.Interrupt, syscall.SIGTERM)
@@ -99,14 +127,8 @@ func run() error {
 		log.Info("running on native PostgreSQL partitioning (TimescaleDB not present)")
 	}
 
-	if err := st.EnsureMetricPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
-		return fmt.Errorf("create metric partitions: %w", err)
-	}
-	if err := st.EnsureEventPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
-		return fmt.Errorf("create event partitions: %w", err)
-	}
-	if err := st.EnsureFlowPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
-		return fmt.Errorf("create flow partitions: %w", err)
+	if err := st.WithSetupLock(ctx, func() error { return ensurePartitions(ctx, st, cfg) }); err != nil {
+		return err
 	}
 	if *migrateOnly {
 		log.Info("migrations applied; exiting as requested")
@@ -118,38 +140,13 @@ func run() error {
 		return fmt.Errorf("resolve default tenant: %w", err)
 	}
 
-	// --- Credential vault ----------------------------------------------------
-	kek, created, err := vault.LoadOrCreateLocalKEK(cfg.KeyFile)
+	// --- Keys ------------------------------------------------------------------
+	secrets, err := cluster.Unlock(ctx, st, cfg.KeyFile, cfg.SessionSecret, cfg.NewKey, log)
 	if err != nil {
-		return fmt.Errorf("credential key: %w", err)
+		return err
 	}
-	if created {
-		abs, _ := filepath.Abs(cfg.KeyFile)
-		log.Warn("generated a new credential encryption key",
-			"path", abs,
-			"action_required", "back this file up; without it every stored credential is unreadable")
-	}
-	vlt := vault.New(kek)
-
-	// --- Sessions ------------------------------------------------------------
-	secret := cfg.SessionSecret
-	if secret == "" {
-		secretPath := cfg.KeyFile + ".session"
-		if b, err := os.ReadFile(secretPath); err == nil {
-			secret = strings.TrimSpace(string(b))
-		} else {
-			generated, err := auth.GenerateSecret()
-			if err != nil {
-				return fmt.Errorf("generate session secret: %w", err)
-			}
-			if err := os.WriteFile(secretPath, []byte(generated), 0o600); err != nil {
-				return fmt.Errorf("write session secret: %w", err)
-			}
-			secret = generated
-			log.Info("generated a session signing secret", "path", secretPath)
-		}
-	}
-	signer, err := auth.NewSigner([]byte(secret))
+	vlt := secrets.Vault
+	signer, err := auth.NewSigner([]byte(secrets.Session))
 	if err != nil {
 		return fmt.Errorf("session signer: %w", err)
 	}
@@ -178,28 +175,76 @@ func run() error {
 
 	// --- Subsystems ----------------------------------------------------------
 	ping := icmpx.New(icmpx.DefaultOptions())
+	// Known from the first heartbeat on: whoever approves a change on another server is held to it.
+	status := nodeStatus{always: map[string]any{}}
+	if cfg.Push.Enabled {
+		status.always["push"] = devconf.PushRules{FourEyes: cfg.Push.FourEyes, MaxDevices: cfg.Push.MaxDevices}
+	}
 	topoBuilder := topology.New(st, reg, log.With("subsystem", "topology"))
 	tracer := pathtrace.New(st)
+
+	// --- The other servers ---------------------------------------------------
+	//
+	// Joined before anything is started, because everything below claims its work under this
+	// server's id. One server on its own does the same and simply holds every lease.
+	prints, err := cfg.Fingerprints()
+	if err != nil {
+		return err
+	}
+	if prints["drivers"], err = reg.Fingerprint(); err != nil {
+		return err
+	}
+	node, err := cluster.Join(ctx, st, cfg.Cluster, cluster.Info{
+		Version: version, Listen: cfg.Listen, Roles: roles(cfg),
+		KeyID: secrets.KeyID, SessionID: signer.Fingerprint(),
+		Fingerprints: prints, Status: status.get,
+	}, log.With("subsystem", "cluster"))
+	if err != nil {
+		return err
+	}
+	// The heartbeat goes on while the rest is being stopped: until this server says that it
+	// has stopped, the others are to leave what it is finishing alone.
+	beating, stopBeating := context.WithCancel(context.Background())
+	beaten := make(chan struct{})
+	go func() { defer close(beaten); node.Run(beating) }()
+	defer func() {
+		stopBeating()
+		<-beaten
+		node.Leave()
+	}()
+	log.Info("joined", "node", node.ID(), "dead_after", cfg.Cluster.DeadAfter)
+
+	// What one server at a time does. Waited for on the way out, so that a lease is handed
+	// over and not left to run out.
+	var leading sync.WaitGroup
+	defer func() {
+		stop()
+		leading.Wait()
+	}()
+	lead := func(name string, fn func(context.Context)) {
+		leading.Add(1)
+		go func() { defer leading.Done(); node.Lead(ctx, name, fn) }()
+	}
+
 	pollerSvc := poller.New(st, vlt, reg, ping, cfg.Poller, log.With("subsystem", "poller"))
 	alertSvc := alerting.New(st, cfg.Alerting, log.With("subsystem", "alerting"))
 	discoverySvc := discovery.New(st, vlt, reg, topoBuilder, cfg.Discovery,
 		log.With("subsystem", "discovery"))
 
+	pollerSvc.SetNode(node.ID())
 	if cfg.Poller.Enabled {
 		go pollerSvc.Run(ctx)
 	} else {
 		log.Warn("poller is disabled; no metrics will be collected")
 	}
 	if cfg.Alerting.Enabled {
-		go alertSvc.Run(ctx)
+		lead(cluster.LeaseAlerting, alertSvc.Run)
 	} else {
 		log.Warn("alerting is disabled; no alerts will be raised")
 	}
 	if cfg.Discovery.Enabled {
-		go runDiscoveryWorker(ctx, st, discoverySvc, log.With("subsystem", "discovery"))
+		go runDiscoveryWorker(ctx, st, discoverySvc, node.ID(), log.With("subsystem", "discovery"))
 	}
-	go runMaintenanceWorker(ctx, st, cfg, log.With("subsystem", "maintenance"))
-
 	// --- Configuration backup -----------------------------------------------
 	//
 	// What is already stored is brought up to date with the masking rules first, on every
@@ -211,6 +256,7 @@ func run() error {
 	backupSvc := devconf.New(st, vlt, reg, tenantID, cfg.Backup,
 		log.With("subsystem", "backup"))
 	backupSvc.SetRemasker(masks)
+	backupSvc.SetNode(node.ID())
 	if cfg.Backup.Enabled {
 		go backupSvc.Run(ctx)
 	} else {
@@ -227,11 +273,19 @@ func run() error {
 	notifyEnq := notify.NewEnqueuer(st, cfg.Notify, log.With("subsystem", "notify"))
 	notifySvc := notify.NewDispatcher(st, vlt, notifyEnq, tenantID, cfg.Notify,
 		log.With("subsystem", "notify"))
+	notifySvc.SetNode(node.ID())
 	alertSvc.SetNotifier(notifyEnq)
 	var notifyForAPI *notify.Dispatcher
 	if cfg.Notify.Enabled {
 		notifyForAPI = notifySvc
-		go notifySvc.Run(ctx)
+		// Waited for before this server says that it has stopped, which is what makes the
+		// others take over the messages it was in the middle of sending.
+		var delivering sync.WaitGroup
+		delivering.Go(func() { notifySvc.Run(ctx) })
+		defer func() {
+			stop()
+			delivering.Wait()
+		}()
 	} else {
 		log.Info("notification delivery is off",
 			"enable", "set notify.enabled, then add a channel and a route",
@@ -245,17 +299,22 @@ func run() error {
 	// The announcer is attached whether or not delivery is on, for the same reason it
 	// is attached to alerting: with delivery off the obligation is still recorded.
 	reportSvc := reporting.New(st, cfg.Reporting, log.With("subsystem", "reporting"))
+	reportSvc.SetNode(node.ID())
 	reportSvc.SetAnnouncer(notifyEnq)
 	reportSvc.SetSLAAnnouncer(notifyEnq)
 	if cfg.Reporting.Enabled {
-		go reportSvc.Run(ctx)
 		// Service level objectives evaluate on their own loop, at their own much
 		// shorter cadence. They share the reporting service because they share its
 		// measurement -- an objective and an availability report over one scope must
 		// not be able to produce two numbers -- but they do not share its schedule: a
 		// report is evidence and runs monthly, while an error budget is only useful
 		// while there is still some of it left.
-		go reportSvc.RunSLA(ctx)
+		lead(cluster.LeaseReporting, func(ctx context.Context) {
+			var both sync.WaitGroup
+			both.Go(func() { reportSvc.Run(ctx) })
+			both.Go(func() { reportSvc.RunSLA(ctx) })
+			both.Wait()
+		})
 	} else {
 		log.Info("scheduled reports are off",
 			"enable", "set reporting.enabled",
@@ -279,10 +338,10 @@ func run() error {
 	// the write path would be a second place to leave host-key checking off.
 	pushSvc := devconf.NewPush(st, vlt, reg, backupSvc, cfg.Push, cfg.Backup.SSH,
 		log.With("subsystem", "push"))
+	pushSvc.SetNode(node.ID())
 	pushSvc.SetAnnouncer(notifyEnq)
-	if cfg.Push.Enabled {
-		go pushSvc.Run(ctx)
-	} else {
+	go pushSvc.Run(ctx)
+	if !cfg.Push.Enabled {
 		log.Info("configuration push is off",
 			"enable", "set push.enabled",
 			"note", "changes can still be planned and reviewed; applying one is refused")
@@ -313,6 +372,24 @@ func run() error {
 			"note", "policies can still be saved, previewed and evaluated by hand")
 	}
 
+	// --- Housekeeping --------------------------------------------------------
+	keeper := &cluster.Keeper{
+		Store: st, Channel: cfg.Cluster.AnnounceChannel, Announce: notifyEnq,
+		Every: 2 * cfg.Cluster.Heartbeat, Settle: cfg.Cluster.DeadAfter + 2*cfg.Cluster.Heartbeat, Log: log.With("subsystem", "cluster"),
+		Options: store.RecoverOptions{
+			Push:   orDefault(cfg.Push.Timeout, 10*time.Minute),
+			Notify: time.Minute,
+			Backup: 2*cfg.Backup.SSH.CommandTimeout + 5*time.Minute,
+			Report: max(time.Hour, 2*cfg.Reporting.Timeout),
+		},
+	}
+	lead(cluster.LeaseHousekeeping, func(ctx context.Context) {
+		var both sync.WaitGroup
+		both.Go(func() { keeper.Run(ctx) })
+		both.Go(func() { runMaintenanceWorker(ctx, st, cfg, log.With("subsystem", "maintenance")) })
+		both.Wait()
+	})
+
 	// --- Event ingestion ---------------------------------------------------
 	pipeline := startEventIngestion(ctx, st, tenantID, cfg, log)
 
@@ -339,18 +416,57 @@ func run() error {
 	// Whether or not it is on: what was stored last still has to be added up.
 	go flow.SumHours(ctx, st, tenantID, cfg.Flow.KeepPerHour, log.With("subsystem", "flow"))
 
+	// What the other servers show of this one, see api.statsOfAll.
+	status.set(func() map[string]any {
+		s := map[string]any{}
+		if cfg.Poller.Enabled {
+			s["poller"] = pollerSvc.Stats()
+		}
+		if node.Leading(cluster.LeaseAlerting) {
+			s["alerting"] = alertSvc.LastReport()
+		}
+		if notifyForAPI != nil {
+			s["notify"] = notifySvc.LastReport()
+		}
+		if pipeline != nil {
+			s["events"] = api.EventQueue(pipeline)
+		}
+		if flows != nil {
+			s["flow"] = api.FlowReceiver(flows)
+		}
+		return s
+	})
+
 	// --- HTTP ----------------------------------------------------------------
 	if cfg.WebRoot == "" && !web.Built() {
 		log.Warn("the UI bundle is not built; only the API is available",
 			"fix", "run: cd web && npm install && npm run build, then rebuild the binary")
 	}
 
+	ssoClient, err := sso.New(cfg.SSO)
+	if err != nil {
+		return err
+	}
+
+	proxies, err := clientip.Parse(cfg.Server.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	if proxies.Any() {
+		log.Info("taking the word of these proxies about who sent a request", "trusted_proxies", cfg.Server.TrustedProxies)
+	}
+
 	srv := api.NewServer(api.Deps{
+		TrustedProxies: proxies,
+
+		SSO:   ssoClient,
+		Node:  node,
 		Store: st, Vault: vlt, Drivers: reg, Topology: topoBuilder,
 		Tracer: tracer, Poller: pollerSvc, Alerting: alertSvc, Signer: signer,
 		Ingest:                 pipeline,
 		Backup:                 backupSvc,
 		Notify:                 notifyForAPI,
+		Enqueuer:               notifyEnq,
 		Reports:                reportSvc,
 		Push:                   pushSvc,
 		Compliance:             complianceSvc,
@@ -386,6 +502,17 @@ func run() error {
 	case <-ctx.Done():
 		log.Info("shutting down")
 	}
+	stop() // asked a second time, end at once
+	node.Drain()
+	if d := cfg.Cluster.ShutdownDelay; d > 0 {
+		log.Info("answering requests for a little longer, so that a load balancer can notice", "for", d)
+		time.Sleep(d)
+	}
+
+	// A change that is on its way to a device comes before everything else.
+	pushCtx, cancelPush := context.WithTimeout(context.Background(), orDefault(cfg.Push.Timeout, 10*time.Minute))
+	defer cancelPush()
+	pushSvc.Stop(pushCtx)
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -550,12 +677,7 @@ func runListenerStatsFlusher(ctx context.Context, st *store.Store, tenantID int6
 }
 
 // runDiscoveryWorker claims and executes queued discovery jobs.
-func runDiscoveryWorker(ctx context.Context, st *store.Store, eng *discovery.Engine, log *slog.Logger) {
-	// A job left running by a crashed server would otherwise never be retried.
-	if n, err := st.RequeueStaleDiscoveryJobs(ctx, 1*time.Hour); err == nil && n > 0 {
-		log.Warn("requeued discovery jobs orphaned by a restart", "count", n)
-	}
-
+func runDiscoveryWorker(ctx context.Context, st *store.Store, eng *discovery.Engine, node string, log *slog.Logger) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
@@ -564,7 +686,13 @@ func runDiscoveryWorker(ctx context.Context, st *store.Store, eng *discovery.Eng
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			job, err := st.ClaimNextDiscoveryJob(ctx)
+			// One at a time, so whatever is still claimed here has ended without the
+			// database hearing of it.
+			if err := st.ReleaseOwnDiscovery(ctx, node); err != nil {
+				log.Error("cannot look for unfinished discovery jobs", "error", err)
+				continue
+			}
+			job, err := st.ClaimNextDiscoveryJob(ctx, node)
 			if err == store.ErrNotFound {
 				continue
 			}
@@ -582,9 +710,9 @@ func runDiscoveryWorker(ctx context.Context, st *store.Store, eng *discovery.Eng
 
 // runMaintenanceWorker keeps partitions and retention in order.
 func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Config, log *slog.Logger) {
-	// Partitions must exist before writes land in them, so do this on startup and
-	// then hourly rather than waiting for a daily boundary to pass.
-	tick := time.NewTicker(1 * time.Hour)
+	// Hourly, whichever server it falls to, and however often that changes. Partitions must
+	// exist before writes land in them, which is why it does not wait for a day to end.
+	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 
 	for {
@@ -592,20 +720,25 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if err := st.EnsureMetricPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
-				log.Error("cannot create metric partitions", "error", err)
+			if due, err := st.ChoreDue(ctx, "housekeeping", time.Hour); err != nil {
+				log.Error("cannot ask whether housekeeping is due", "error", err)
+				continue
+			} else if !due {
+				continue
 			}
-			if err := st.EnsureEventPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
-				log.Error("cannot create event partitions", "error", err)
-			}
-			if err := st.EnsureFlowPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
-				log.Error("cannot create flow partitions", "error", err)
+			if err := st.WithSetupLock(ctx, func() error { return ensurePartitions(ctx, st, cfg) }); err != nil {
+				log.Error("cannot create partitions", "error", err)
 			}
 			if n, err := st.DropFlowPartitionsBefore(ctx, daysAgo(cfg.Retention.FlowDays), daysAgo(cfg.Retention.FlowHourDays),
 				store.FlowKeep{PerDevice: cfg.Flow.KeepPerHour}); err != nil {
 				log.Error("flow retention cleanup failed", "error", err)
 			} else if n > 0 {
 				log.Info("dropped expired flow partitions", "count", n)
+			}
+			if n, err := st.PruneSignInLimits(ctx); err != nil {
+				log.Error("cleanup of the counts of failed sign-ins failed", "error", err)
+			} else if n > 0 {
+				log.Debug("removed counts of failed sign-ins that have run out", "count", n)
 			}
 			if cfg.Retention.RawDays > 0 {
 				cutoff := time.Now().AddDate(0, 0, -cfg.Retention.RawDays)
@@ -681,6 +814,73 @@ func runMaintenanceWorker(ctx context.Context, st *store.Store, cfg config.Confi
 			}
 		}
 	}
+}
+
+// ensurePartitions creates the partitions for today and the days to come.
+func ensurePartitions(ctx context.Context, st *store.Store, cfg config.Config) error {
+	if err := st.EnsureMetricPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
+		return fmt.Errorf("create metric partitions: %w", err)
+	}
+	if err := st.EnsureEventPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
+		return fmt.Errorf("create event partitions: %w", err)
+	}
+	if err := st.EnsureFlowPartitions(ctx, cfg.Retention.PartitionsAhead); err != nil {
+		return fmt.Errorf("create flow partitions: %w", err)
+	}
+	return nil
+}
+
+// roles is what this server has been allowed to do.
+func roles(cfg config.Config) []string {
+	out := []string{}
+	for _, r := range []struct {
+		name string
+		on   bool
+	}{
+		{"poller", cfg.Poller.Enabled}, {"alerting", cfg.Alerting.Enabled}, {"discovery", cfg.Discovery.Enabled},
+		{"notify", cfg.Notify.Enabled}, {"reporting", cfg.Reporting.Enabled}, {"backup", cfg.Backup.Enabled},
+		{"push", cfg.Push.Enabled}, {"compliance", cfg.Compliance.Enabled}, {"syslog", cfg.Syslog.Enabled},
+		{"trap", cfg.Trap.Enabled}, {"flow", cfg.Flow.Enabled},
+	} {
+		if r.on {
+			out = append(out, r.name)
+		}
+	}
+	return out
+}
+
+// nodeStatus is what this server reports about itself, once there is something to report.
+type nodeStatus struct {
+	// always is reported from the start.
+	always map[string]any
+
+	mu sync.Mutex
+	fn func() map[string]any
+}
+
+func (s *nodeStatus) set(fn func() map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fn = fn
+}
+
+func (s *nodeStatus) get() map[string]any {
+	s.mu.Lock()
+	fn := s.fn
+	s.mu.Unlock()
+	out := map[string]any{}
+	if fn != nil {
+		out = fn()
+	}
+	maps.Copy(out, s.always)
+	return out
+}
+
+func orDefault(d, otherwise time.Duration) time.Duration {
+	if d <= 0 {
+		return otherwise
+	}
+	return d
 }
 
 // daysAgo is a retention cutoff, zero for one that keeps everything.

@@ -285,16 +285,57 @@ func (s *Store) ListDevices(ctx context.Context, tenantID int64, f DeviceFilter)
 	return out, total, rows.Err()
 }
 
-// ListPollableDevices returns monitored devices whose poll interval has elapsed.
-func (s *Store) ListPollableDevices(ctx context.Context, limit int) ([]model.Device, error) {
+// ListPollableDevices returns monitored devices whose poll interval has elapsed. With a
+// node, only its share of them.
+//
+// The servers that poll divide the devices without talking to each other: each device goes to
+// the server whose name makes the highest hash with it. All of them come to the same answer,
+// and one that comes or goes moves only the devices it takes or leaves. The name is used and
+// not the id, so that a server keeps its devices, and with them the last counters it read,
+// over a restart.
+func (s *Store) ListPollableDevices(ctx context.Context, limit int, node string) ([]model.Device, error) {
 	rows, err := s.pool.Query(ctx, `
+		WITH alive AS (
+			SELECT id, polling_off_until > now() AS off,
+			       hashtextextended(CASE WHEN count(*) OVER (PARTITION BY name) = 1 THEN name ELSE id END, 0) AS key
+			  FROM cluster_nodes WHERE `+nodeAlive+` AND 'poller' = ANY(roles)
+		), pollers AS (
+			SELECT id, key FROM alive
+			 WHERE off IS NOT TRUE OR NOT EXISTS (SELECT 1 FROM alive WHERE off IS NOT TRUE)
+		)
 		SELECT `+deviceCols+` FROM devices
-		WHERE monitored
+		WHERE ($2 = '' OR $2 = (SELECT p.id FROM pollers p
+		                         ORDER BY hashint8extended(devices.id, p.key) DESC, p.id LIMIT 1))
+		  AND monitored
 		  AND status <> 'maintenance'
 		  AND (last_polled IS NULL
 		       OR last_polled < now() - make_interval(secs => poll_interval_sec))
 		ORDER BY last_polled NULLS FIRST
-		LIMIT $1`, limit)
+		LIMIT $1`, limit, node)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.Device
+	for rows.Next() {
+		d, err := scanDevice(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// RecentlySeenDevices returns a few devices that some server has seen a moment ago, chosen at
+// random, for a server that wants to know whether it sees anything at all.
+func (s *Store) RecentlySeenDevices(ctx context.Context, except []int64, limit int) ([]model.Device, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+deviceCols+` FROM devices
+		 WHERE monitored AND status IN ('up', 'degraded') AND id <> ALL($1::bigint[])
+		   AND last_seen > now() - GREATEST(interval '5 minutes', make_interval(secs => 3 * poll_interval_sec))
+		 ORDER BY random() LIMIT $2`, except, limit)
 	if err != nil {
 		return nil, err
 	}

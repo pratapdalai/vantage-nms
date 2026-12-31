@@ -30,6 +30,8 @@ import { SLAPage } from './pages/SLA'
 import { SLAObjectivePage } from './pages/SLAObjective'
 import { AuditPage } from './pages/Audit'
 import { UsersPage } from './pages/Users'
+import { ServersPage } from './pages/Servers'
+import { SignOnPage } from './pages/SignOn'
 
 type Theme = 'dark' | 'light'
 
@@ -39,6 +41,7 @@ export function App() {
   const [openAlerts, setOpenAlerts] = useState(0)
   const [criticalAlerts, setCriticalAlerts] = useState(0)
   const [openIncidents, setOpenIncidents] = useState(0)
+  const [trouble, setTrouble] = useState<string[]>([])
   const [theme, setTheme] = useState<Theme>(
     () => (localStorage.getItem('vantage-theme') as Theme) ?? 'dark',
   )
@@ -94,6 +97,18 @@ export function App() {
     return () => clearInterval(t)
   }, [user])
 
+  // What is wrong with the servers themselves has to be seen on whatever page is open: a
+  // monitoring product that is limping looks like one that has nothing to report.
+  useEffect(() => {
+    if (!user) return
+    const poll = () => api.nodes()
+      .then((r) => setTrouble(r.problems.filter((p) => p.level === 'error').map((p) => p.text)))
+      .catch(() => {})
+    poll()
+    const t = setInterval(poll, 20_000)
+    return () => clearInterval(t)
+  }, [user])
+
   const logout = async () => {
     try {
       await api.logout()
@@ -116,6 +131,7 @@ export function App() {
       openAlerts={openAlerts}
       criticalAlerts={criticalAlerts}
       openIncidents={openIncidents}
+      trouble={trouble}
       onLogout={logout}
       onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
       theme={theme}
@@ -145,7 +161,9 @@ export function App() {
         <Route path="/sla" element={<SLAPage user={user} />} />
         <Route path="/sla/:id" element={<SLAObjectivePage user={user} />} />
         <Route path="/accounts" element={<UsersPage me={user} />} />
+        <Route path="/sign-on" element={<SignOnPage me={user} />} />
         <Route path="/audit" element={<AuditPage user={user} />} />
+        <Route path="/servers" element={<ServersPage />} />
         <Route path="/settings" element={<SettingsPage user={user} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

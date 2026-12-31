@@ -59,11 +59,9 @@ func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 	// acknowledged in this product keeps being paged by PagerDuty, and the two systems
 	// disagree about whether anyone is on it. Routes default to not wanting these for a
 	// chat room, where the person acknowledging is usually the person reading.
-	if s.d.Notify != nil {
-		if subj, err := s.d.Store.AlertForNotify(r.Context(), tenantOf(r), id); err == nil {
-			s.d.Notify.Enqueuer().NotifyAlert(r.Context(), model.NotifyAlertAck,
-				subj.Alert, subj.Device, subj.Interface, subj.RuleName, actorOf(r))
-		}
+	if subj, err := s.d.Store.AlertForNotify(r.Context(), tenantOf(r), id); err == nil {
+		s.d.Enqueuer.NotifyAlert(r.Context(), model.NotifyAlertAck,
+			subj.Alert, subj.Device, subj.Interface, subj.RuleName, actorOf(r))
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "acknowledged"})
 }
@@ -107,12 +105,12 @@ func (s *Server) handleCloseAlert(w http.ResponseWriter, r *http.Request) {
 	// alert would hold its incident open for ever, because nothing else will ever close
 	// an alert whose rule clears manually -- somebody pressing this button is the only
 	// event there is going to be.
-	if announced && s.d.Notify != nil {
+	if announced {
 		resolved := subj.Alert
 		resolved.State = model.AlertResolved
 		now := time.Now().UTC()
 		resolved.ResolvedAt = &now
-		s.d.Notify.Enqueuer().NotifyAlert(r.Context(), model.NotifyAlertResolve,
+		s.d.Enqueuer.NotifyAlert(r.Context(), model.NotifyAlertResolve,
 			resolved, subj.Device, subj.Interface, subj.RuleName, actorOf(r))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"closed": id})

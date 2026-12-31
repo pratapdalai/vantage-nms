@@ -44,15 +44,16 @@ func (s *Server) handleNotifySummary(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	servers := s.servers(r)
 	resp := map[string]any{
 		"summary": sum,
-		// Whether the dispatcher is actually running. Without it the page cannot tell
+		// Whether a dispatcher is actually running, on any server. Without it the page cannot tell
 		// "nothing to send" from "nothing is being sent", and those look identical: an
 		// empty queue and a stopped worker both show zero pending.
-		"dispatcher_running": s.d.Notify != nil,
+		"dispatcher_running": servers.do(model.WorkNotify),
 	}
-	if s.d.Notify != nil {
-		resp["last_cycle"] = s.d.Notify.LastReport()
+	if last := servers.lastDispatch(); last != nil {
+		resp["last_cycle"] = last
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -194,16 +195,22 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request) {
 	// Validated with the same sender that will later deliver. A form that accepts a
 	// configuration the dispatcher then refuses is worse than no validation, because
 	// the refusal arrives during an incident instead of during setup.
+	target := notify.Target{
+		ID: id, Name: ch.Name, Kind: kind, Config: ch.Config, Secret: secret,
+	}
+	var err error
 	if s.d.Notify != nil {
 		if sender, ok := s.d.Notify.SenderFor(kind); ok {
-			target := notify.Target{
-				ID: id, Name: ch.Name, Kind: kind, Config: ch.Config, Secret: secret,
-			}
-			if err := sender.Validate(r.Context(), target); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
+			err = sender.Validate(r.Context(), target)
 		}
+	} else {
+		// Which addresses are allowed is known to the servers that deliver, and a test
+		// message says it. Everything else is as wrong here as it is there.
+		err = notify.CheckChannel(r.Context(), target)
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	saved, err := s.d.Store.SaveChannel(r.Context(), ch, req.Secret, s.d.Vault)
@@ -374,9 +381,10 @@ func (s *Server) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid channel id")
 		return
 	}
-	if s.d.Notify == nil {
+	if s.d.Enqueuer == nil || !s.servers(r).do(model.WorkNotify) {
 		writeError(w, http.StatusServiceUnavailable,
-			"notification delivery is turned off, so a test would be queued and never sent")
+			"no running server delivers notifications, so a test would be queued and not sent. "+
+				"Set notify.enabled on at least one")
 		return
 	}
 	ch, err := s.d.Store.GetChannel(r.Context(), tenantOf(r), id)
@@ -400,7 +408,7 @@ func (s *Server) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outboxID, err := s.d.Notify.Enqueuer().EnqueueTest(r.Context(), tenantOf(r), id, actorOf(r))
+	outboxID, err := s.d.Enqueuer.EnqueueTest(r.Context(), tenantOf(r), id, actorOf(r))
 	if err != nil {
 		writeStoreError(w, err)
 		return

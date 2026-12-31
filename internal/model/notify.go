@@ -184,7 +184,7 @@ func (r NotifyRoute) WantsKind(kind NotifyKind) bool {
 	case NotifyIncidentOpen, NotifyIncidentResolve:
 		return r.OnIncident
 	case NotifyTest, NotifyReportReady, NotifyPushFinished, NotifySLABreach, NotifySLARisk,
-		NotifyComplianceViolation:
+		NotifyComplianceViolation, NotifyNodeLost, NotifyNodeBack:
 		// Addressed, not matched. A test is sent to a channel by a person who just
 		// asked for it, and refusing it because the route filters on severity would
 		// teach the operator that the button is broken; a report is sent to the
@@ -250,7 +250,13 @@ const (
 	// store.AnnounceComplianceViolations for how that is made true with more than one
 	// collector.
 	NotifyComplianceViolation NotifyKind = "compliance.violation"
-	NotifyTest                NotifyKind = "test"
+	// NotifyNodeLost says that one of the servers this product runs on has gone, and
+	// NotifyNodeBack that it has returned. Addressed to the channel in the configuration file,
+	// and kept off paging channels: by the time it is sent another server has taken the
+	// work over, and what is missing is the spare.
+	NotifyNodeLost NotifyKind = "node.lost"
+	NotifyNodeBack NotifyKind = "node.back"
+	NotifyTest     NotifyKind = "test"
 )
 
 // Addressed reports whether this kind goes to a channel somebody named rather than to
@@ -259,7 +265,8 @@ const (
 // faults.
 func (k NotifyKind) Addressed() bool {
 	return k == NotifyTest || k == NotifyReportReady || k == NotifyPushFinished ||
-		k == NotifySLABreach || k == NotifySLARisk || k == NotifyComplianceViolation
+		k == NotifySLABreach || k == NotifySLARisk || k == NotifyComplianceViolation ||
+		k == NotifyNodeLost || k == NotifyNodeBack
 }
 
 // Pages reports whether a kind may be delivered to a channel that wakes somebody. The
@@ -369,6 +376,9 @@ type Notification struct {
 	ComplianceDevices  []string `json:"compliance_devices,omitempty"`
 	ComplianceCount    int      `json:"compliance_count,omitempty"`
 
+	// ServerName is the server that was lost or is back.
+	ServerName string `json:"server_name,omitempty"`
+
 	// URL is a deep link back into this product, so the message is a starting point
 	// rather than a dead end.
 	URL string `json:"url,omitempty"`
@@ -395,9 +405,11 @@ type OutboxItem struct {
 	PushJobID   *int64 `json:"push_job_id,omitempty"`
 	SLAPeriodID *int64 `json:"sla_period_id,omitempty"`
 	// CompliancePolicyID is the subject of a compliance violation.
-	CompliancePolicyID *int64   `json:"compliance_policy_id,omitempty"`
-	DeviceID           *int64   `json:"device_id,omitempty"`
-	Severity           Severity `json:"severity"`
+	CompliancePolicyID *int64 `json:"compliance_policy_id,omitempty"`
+	// NodeID is the server that was lost or is back, and on which occasion.
+	NodeID   *string  `json:"node_id,omitempty"`
+	DeviceID *int64   `json:"device_id,omitempty"`
+	Severity Severity `json:"severity"`
 
 	Payload Notification `json:"payload"`
 

@@ -1,10 +1,14 @@
 package model
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestAuditCatalogIsComplete(t *testing.T) {
 	codes := []string{
-		AuditLogin, AuditLoginFailed, AuditAlertAck, AuditRuleSave, AuditRuleDelete,
+		AuditLogin, AuditLoginFailed, AuditLoginLimited, AuditLogout, AuditNewKey, AuditLoginBreakGlass, AuditSSOProviderSave,
+		AuditSSOProviderDelete, AuditSSOSettings, AuditUserSSOLink, AuditAlertAck, AuditRuleSave, AuditRuleDelete,
 		AuditMaintCreate, AuditMaintUpdate, AuditMaintEnd, AuditMaintDelete,
 		AuditDeviceUpdate, AuditDeviceDelete, AuditTopoRebuild, AuditTopoSetRoots,
 		AuditDiscoveryStart, AuditCredCreate, AuditCredDelete,
@@ -23,6 +27,7 @@ func TestAuditCatalogIsComplete(t *testing.T) {
 		AuditCompliancePolicySave, AuditCompliancePolicyDelete, AuditComplianceEvaluate,
 		AuditComplianceWaiverGrant, AuditComplianceWaiverRevoke, AuditComplianceExport,
 		AuditComplianceProbe, AuditFlowExporterDecide,
+		AuditServerStart, AuditServerLost, AuditServerBack,
 	}
 	for _, c := range codes {
 		info, ok := LookupAuditAction(c)
@@ -110,7 +115,9 @@ func TestSecurityActionsAreMarked(t *testing.T) {
 	for _, c := range []string{
 		AuditLogin, AuditLoginFailed, AuditCredCreate, AuditCredDelete,
 		AuditUserCreate, AuditUserUpdate, AuditUserDisable, AuditUserEnable,
-		AuditUserDelete, AuditUserPwReset, AuditUserPwChange,
+		AuditUserDelete, AuditUserPwReset, AuditUserPwChange, AuditLoginBreakGlass,
+		AuditSSOProviderSave, AuditSSOProviderDelete, AuditSSOSettings, AuditUserSSOLink,
+		AuditLoginLimited, AuditLogout, AuditNewKey,
 	} {
 		info, _ := LookupAuditAction(c)
 		if !info.Security {
@@ -121,10 +128,10 @@ func TestSecurityActionsAreMarked(t *testing.T) {
 
 func TestAuditActionsIn(t *testing.T) {
 	access := AuditActionsIn(AuditCatAccess)
-	if len(access) != 2 {
-		t.Fatalf("access category has %d actions, want 2: %v", len(access), access)
+	if len(access) != 5 {
+		t.Fatalf("access category has %d actions, want 5: %v", len(access), access)
 	}
-	if access[0] != AuditLogin || access[1] != AuditLoginFailed {
+	if !slices.IsSorted(access) {
 		t.Errorf("access actions not sorted: %v", access)
 	}
 	if got := AuditActionsIn("nonsense"); got != nil {

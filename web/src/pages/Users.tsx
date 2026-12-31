@@ -29,6 +29,10 @@ function isDormant(u: User): boolean {
   return d === null || d > DORMANT_DAYS
 }
 
+// The server's rule for an administrator who counts: one made for single sign-on has no
+// password, and is of no use once its provider is turned off or deleted.
+const canSignIn = (u: User) => !u.disabled && (u.has_password || Boolean(u.identities?.some((i) => i.enabled)))
+
 // Generated rather than invented. There is no mail delivery here, so an administrator
 // creating an account chooses the first password, and a person choosing a password for
 // somebody else reliably chooses a weak one or reuses one. 160 bits from the platform
@@ -45,7 +49,15 @@ function generatePassword(length = 24): string {
 
 function StatusBadge({ u }: { u: User }) {
   if (u.disabled) return <span className="badge badge-critical">✕ disabled</span>
-  if (!u.has_password) return <span className="badge badge-warning">▲ cannot sign in</span>
+  if (!u.has_password && !u.identities?.length && u.last_login_at) {
+    return <span className="badge badge-warning" title="It has no password, and its provider has been deleted">▲ cannot sign in</span>
+  }
+  if (!u.has_password && !u.identities?.length) {
+    return <span className="badge badge-warning" title="It has no password, and nobody has signed in to it through a provider yet">▲ waiting for a first sign-in</span>
+  }
+  if (!u.has_password && !u.identities?.some((i) => i.enabled)) {
+    return <span className="badge badge-warning" title="It has no password, and its provider is turned off">▲ cannot sign in</span>
+  }
   if (isDormant(u)) return <span className="badge badge-warning">▲ dormant</span>
   return <span className="badge badge-good">● active</span>
 }
@@ -59,7 +71,7 @@ function SecretHandoff({ email, secret, onDone }: { email: string; secret: strin
     <div className="secret-handoff">
       <div className="row row-wrap" style={{ gap: 8 }}>
         <strong>Password for {email}</strong>
-        <span className="incident-note">Shown once — this product cannot send it.</span>
+        <span className="incident-note">Shown once. This product cannot send it.</span>
       </div>
       <div className="row" style={{ gap: 8, marginTop: 8 }}>
         <code className="secret-value">{secret}</code>
@@ -94,13 +106,14 @@ function SecretHandoff({ email, secret, onDone }: { email: string; secret: strin
 export function UsersPage({ me }: { me: User }) {
   const [users, setUsers] = useState<User[]>([])
   const [enabledAdmins, setEnabledAdmins] = useState(0)
+  const [requireSSO, setRequireSSO] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState<number | null>(null)
 
   const [adding, setAdding] = useState(false)
-  const [draft, setDraft] = useState({ email: '', display_name: '', role: 'viewer' as Role, password: '' })
+  const [draft, setDraft] = useState({ email: '', display_name: '', role: 'viewer' as Role, password: '', sso: false })
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null)
   const [resetting, setResetting] = useState<number | null>(null)
   const [resetSecret, setResetSecret] = useState('')
@@ -110,7 +123,7 @@ export function UsersPage({ me }: { me: User }) {
 
   const load = useCallback(() => {
     api.users()
-      .then((r) => { setUsers(r.users ?? []); setEnabledAdmins(r.enabled_admins ?? 0); setError('') })
+      .then((r) => { setUsers(r.users ?? []); setEnabledAdmins(r.enabled_admins ?? 0); setRequireSSO(r.require_sso); setError('') })
       .catch((e) => setError(e instanceof ApiError && e.status === 403
         ? 'Account management is restricted to administrators.'
         : e.message))
@@ -159,11 +172,12 @@ export function UsersPage({ me }: { me: User }) {
         email: draft.email.trim(),
         display_name: draft.display_name.trim() || draft.email.trim(),
         role: draft.role,
-        password: draft.password,
+        ...(draft.sso ? { sso: true } : { password: draft.password }),
       })
-      setHandoff({ email: r.user.email, secret: draft.password })
+      if (draft.sso) setNotice(`${r.user.email} can sign in through the identity provider now.`)
+      else setHandoff({ email: r.user.email, secret: draft.password })
       setAdding(false)
-      setDraft({ email: '', display_name: '', role: 'viewer', password: '' })
+      setDraft({ email: '', display_name: '', role: 'viewer', password: '', sso: false })
       load()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -174,8 +188,8 @@ export function UsersPage({ me }: { me: User }) {
     const active = users.filter((u) => !u.disabled)
     return {
       total: users.length,
-      admins: active.filter((u) => u.role === 'admin').length,
-      dormant: users.filter(isDormant).length,
+      admins: active.filter((u) => u.role === 'admin' && canSignIn(u)).length,
+      dormant: active.filter((u) => isDormant(u) || !canSignIn(u)).length,
       disabled: users.filter((u) => u.disabled).length,
     }
   }, [users])
@@ -198,9 +212,9 @@ export function UsersPage({ me }: { me: User }) {
   // reason rather than a boolean means the same rule writes the tooltip.
   const blockedReason = (u: User, action: 'disable' | 'delete' | 'demote'): string => {
     if (u.id === me.id && action !== 'demote') {
-      return `You cannot ${action} your own account — ask another administrator.`
+      return `You cannot ${action} your own account. Ask another administrator.`
     }
-    if (soleAdmin && u.role === 'admin' && !u.disabled) {
+    if (soleAdmin && u.role === 'admin' && canSignIn(u)) {
       return 'This is the only administrator who can sign in. Promote another account first.'
     }
     return ''
@@ -218,10 +232,10 @@ export function UsersPage({ me }: { me: User }) {
       </div>
 
       <div className="grid grid-4">
-        <Stat label="Accounts" value={stats.total} sub="Across this tenant" glyph="▤" />
+        <Stat label="Accounts" value={stats.total} sub="Including disabled ones" glyph="▤" />
         <Stat
           label="Administrators" value={stats.admins}
-          sub={stats.admins === 1 ? 'Only one — nothing can remove it' : 'Can manage accounts and credentials'}
+          sub={stats.admins === 1 ? 'Only one can sign in, so it cannot be removed' : 'Can manage accounts and credentials'}
           tone={stats.admins === 1 ? 'warning' : 'neutral'}
           glyph="◈"
         />
@@ -229,7 +243,7 @@ export function UsersPage({ me }: { me: User }) {
           label="Dormant or unusable" value={stats.dormant}
           sub={stats.dormant === 0
             ? 'Everyone has signed in recently'
-            : `No sign-in in ${DORMANT_DAYS} days, or never`}
+            : `Not used in ${DORMANT_DAYS} days, or cannot sign in`}
           tone={stats.dormant > 0 ? 'warning' : 'good'}
           glyph="▲"
         />
@@ -254,8 +268,8 @@ export function UsersPage({ me }: { me: User }) {
 
       {stats.admins === 1 && (
         <Banner tone="warn">
-          There is one administrator. If that account is lost, nothing in this UI can
-          restore administrative access — it would take a database change. Consider a
+          Only one administrator can sign in. If that account is lost, nothing on this page can
+          restore administrative access: it would take a database change. Consider a
           second administrator before you need one.
         </Banner>
       )}
@@ -263,9 +277,9 @@ export function UsersPage({ me }: { me: User }) {
       <Card
         title="People"
         actions={
-          <button className="btn btn-sm btn-primary" onClick={() => {
+          <button className={`btn btn-sm${adding ? '' : ' btn-primary'}`} onClick={() => {
             setAdding((v) => !v)
-            if (!adding) setDraft((d) => ({ ...d, password: generatePassword() }))
+            if (!adding) setDraft((d) => ({ ...d, password: generatePassword(), sso: requireSSO }))
           }}>
             {adding ? 'Cancel' : 'Add account'}
           </button>
@@ -282,7 +296,7 @@ export function UsersPage({ me }: { me: User }) {
                   onChange={(e) => setDraft({ ...draft, email: e.target.value })}
                 />
               </Field>
-              <Field label="Display name" hint="Optional — the address is used if blank.">
+              <Field label="Display name" hint="Optional. The address is used if this is empty.">
                 <input
                   type="text" autoComplete="off" placeholder="Priya Chandra"
                   value={draft.display_name}
@@ -297,13 +311,19 @@ export function UsersPage({ me }: { me: User }) {
                   {ROLES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
                 </select>
               </Field>
-              <Field
+              <Field label="They sign in" hint={draft.sso ? 'The first person to sign in at the provider with this address gets the account.' : undefined}>
+                <select value={draft.sso ? 'sso' : 'password'} onChange={(e) => setDraft({ ...draft, sso: e.target.value === 'sso' })}>
+                  <option value="password">With a password</option>
+                  <option value="sso">Through the identity provider</option>
+                </select>
+              </Field>
+              {!draft.sso && <Field
                 label="First password"
                 hint="Generated, 24 characters. You will see it once after saving, to pass on yourself."
               >
                 <div className="row" style={{ gap: 7 }}>
                   <input
-                    type="text" className="mono" autoComplete="new-password"
+                    type="text" className="mono" autoComplete="new-password" aria-label="First password"
                     value={draft.password}
                     onChange={(e) => setDraft({ ...draft, password: e.target.value })}
                   />
@@ -314,18 +334,18 @@ export function UsersPage({ me }: { me: User }) {
                     Regenerate
                   </button>
                 </div>
-              </Field>
+              </Field>}
             </div>
             <div className="row" style={{ gap: 8, marginTop: 4 }}>
               <button
                 className="btn btn-primary"
-                disabled={!draft.email.trim() || draft.password.length < 12}
+                disabled={!draft.email.trim() || (!draft.sso && draft.password.length < 12)}
                 onClick={create}
               >
                 Create account
               </button>
               <span className="incident-note">
-                {draft.password.length < 12 ? 'The password must be at least 12 characters.' : ''}
+                {!draft.sso && draft.password.length < 12 ? 'The password must be at least 12 characters.' : ''}
               </span>
             </div>
           </div>
@@ -357,11 +377,11 @@ export function UsersPage({ me }: { me: User }) {
                   return (
                     <tr key={u.id} className={u.disabled ? 'suppressed-row' : undefined}>
                       <td>
-                        <div style={{ fontWeight: 600 }}>
+                        <div className="row row-wrap" style={{ fontWeight: 600, gap: '2px 7px' }}>
                           {u.display_name || u.email}
-                          {mine && <span className="tag" style={{ marginLeft: 7 }}>you</span>}
+                          {mine && <span className="tag">you</span>}
                           {u.break_glass && (
-                            <span className="tag" style={{ marginLeft: 7 }} title="Kept usable when an identity provider is unreachable">
+                            <span className="tag" title="Kept usable when an identity provider is unreachable">
                               break-glass
                             </span>
                           )}
@@ -369,9 +389,16 @@ export function UsersPage({ me }: { me: User }) {
                         {u.display_name && u.display_name !== u.email && (
                           <div style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>{u.email}</div>
                         )}
+                        {u.identities?.map((i) => (
+                          <div key={i.provider_id} style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>
+                            Signs in with {i.provider}{i.enabled ? '' : ' (turned off)'}
+                            {u.has_password && !requireSSO ? ', or a password' : ''}
+                          </div>
+                        ))}
                       </td>
                       <td>
                         <select
+                          aria-label={`Role of ${u.email}`}
                           value={u.role}
                           disabled={busy === u.id || Boolean(demoteBlock)}
                           title={demoteBlock || undefined}
@@ -384,6 +411,11 @@ export function UsersPage({ me }: { me: User }) {
                         >
                           {ROLES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
                         </select>
+                        {!u.break_glass && u.identities?.filter((i) => i.enabled && i.decides_role).map((i) => (
+                          <div key={i.provider_id} style={{ color: 'var(--text-secondary)', fontSize: 12, marginTop: 3, maxWidth: 200 }}>
+                            Set by the groups of {i.provider} at the next sign-in
+                          </div>
+                        ))}
                       </td>
                       <td><StatusBadge u={u} /></td>
                       <td className="num" style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
@@ -395,13 +427,31 @@ export function UsersPage({ me }: { me: User }) {
                         {formatDateTime(u.created_at)}
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div className="row" style={{ gap: 6, justifyContent: 'flex-end' }}>
+                        <div className="row row-wrap" style={{ gap: 6, justifyContent: 'flex-end' }}>
+                          {(u.break_glass || (u.role === 'admin' && u.has_password && !u.identities?.length)) && (
+                            <button
+                              className="btn btn-sm"
+                              disabled={busy === u.id}
+                              title={u.break_glass
+                                ? 'Its password will no longer be accepted while single sign-on is required'
+                                : 'Its password keeps working while single sign-on is required, for when the provider does not'}
+                              onClick={() => act(
+                                u.id,
+                                () => api.updateUser(u.id, { break_glass: !u.break_glass }),
+                                u.break_glass
+                                  ? `${u.email} is no longer a break-glass account.`
+                                  : `${u.email} is a break-glass account now: its password works even when single sign-on is required.`,
+                              )}
+                            >
+                              {u.break_glass ? 'Unmark break-glass' : 'Mark break-glass'}
+                            </button>
+                          )}
                           <button
                             className="btn btn-sm"
                             disabled={busy === u.id}
                             onClick={() => { setResetting(u.id); setResetSecret(generatePassword()) }}
                           >
-                            Reset password
+                            {u.has_password ? 'Reset password' : 'Give a password'}
                           </button>
                           <button
                             className="btn btn-sm"
@@ -433,9 +483,10 @@ export function UsersPage({ me }: { me: User }) {
                               Set a new password for <strong>{u.email}</strong>. Every
                               session they have will end.
                             </div>
-                            <div className="row" style={{ gap: 7, marginTop: 8 }}>
+                            <div className="row row-wrap" style={{ gap: 7, marginTop: 8 }}>
                               <input
-                                type="text" className="mono" value={resetSecret}
+                                type="text" className="mono" aria-label="New password" value={resetSecret}
+                                style={{ flex: '1 1 240px' }}
                                 onChange={(e) => setResetSecret(e.target.value)}
                               />
                               <button className="btn btn-sm" onClick={() => setResetSecret(generatePassword())}>

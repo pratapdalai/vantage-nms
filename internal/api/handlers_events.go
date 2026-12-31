@@ -384,20 +384,27 @@ func (s *Server) handleIngestHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	servers := s.servers(r)
 	out := map[string]any{
 		"listeners": stats,
-		"enabled":   s.d.Ingest != nil,
+		"enabled":   servers.do(model.WorkSyslog, model.WorkTrap),
 	}
-	if s.d.Ingest != nil {
-		depth, capacity := s.d.Ingest.Depth()
-		out["queue_depth"] = depth
-		out["queue_capacity"] = capacity
+	var all Queue
+	used := 0
+	servers.status(func(_ string, st serverStatus) {
+		if q := st.Events; q != nil && q.Capacity > 0 {
+			all.Depth, all.Capacity = all.Depth+q.Depth, all.Capacity+q.Capacity
+			used = max(used, q.Depth*100/q.Capacity)
+		}
+	})
+	if all.Capacity > 0 {
+		out["queue_depth"] = all.Depth
+		out["queue_capacity"] = all.Capacity
 		// The leading indicator: a queue that is persistently non-empty means the
 		// writer is losing a race with the listeners, and the next thing to happen
-		// is dropped events.
-		if capacity > 0 {
-			out["queue_used_pct"] = depth * 100 / capacity
-		}
+		// is dropped events. Of several servers the worst one, because room in the
+		// queue of another is of no use to it.
+		out["queue_used_pct"] = used
 	}
 	writeJSON(w, http.StatusOK, out)
 }

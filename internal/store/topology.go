@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/pratapdalai/vantage-nms/internal/model"
 )
@@ -136,11 +138,55 @@ type Dependency struct {
 	DownstreamCount int    `json:"downstream_count"`
 }
 
-// ReplaceDependencies atomically swaps the dependency tree for a tenant.
-func (s *Store) ReplaceDependencies(ctx context.Context, tenantID int64, deps []Dependency) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+// TopologyLock is the right to rebuild one tenant's topology.
+type TopologyLock struct {
+	conn     *pgxpool.Conn
+	tenantID int64
+}
+
+// WithTopologyLock runs fn while nobody else rebuilds the tenant's topology, on this server or
+// on another. A rebuild reads the inventory first and replaces the whole tree last, so of two
+// at once the one that read earlier could be the one that writes later, and what was discovered
+// in between would be left without a parent.
+//
+// The lock is held on a connection of its own while fn uses others. Rebuilds on this server
+// queue before they ask for one, or enough of them would hold every connection of the pool
+// while waiting for the one that has the lock, and that one would wait for a connection.
+func (s *Store) WithTopologyLock(ctx context.Context, tenantID int64, fn func(*TopologyLock) error) error {
+	select {
+	case s.rebuilding <- struct{}{}:
+		defer func() { <-s.rebuilding }()
+	case <-ctx.Done():
+		return fmt.Errorf("wait for another rebuild of the topology: %w", ctx.Err())
+	}
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	const key = `hashtextextended('topology', $1)`
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(`+key+`)`, tenantID); err != nil {
+		// Whether it was granted is not known, and a pooled connection must not keep it.
+		_ = conn.Conn().Close(context.WithoutCancel(ctx))
+		return fmt.Errorf("wait for another rebuild of the topology: %w", err)
+	}
+	defer func() {
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(c, `SELECT pg_advisory_unlock(`+key+`)`, tenantID); err != nil {
+			_ = conn.Conn().Close(c)
+		}
+	}()
+	return fn(&TopologyLock{conn: conn, tenantID: tenantID})
+}
+
+// ReplaceDependencies atomically swaps the dependency tree for the tenant. It uses the
+// connection that holds the lock: if that has been lost, so has the lock, and the tree must
+// not be written by somebody who may no longer be the only one.
+func (l *TopologyLock) ReplaceDependencies(ctx context.Context, deps []Dependency) error {
+	return pgx.BeginFunc(ctx, l.conn, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx,
-			`DELETE FROM device_dependencies WHERE tenant_id = $1`, tenantID); err != nil {
+			`DELETE FROM device_dependencies WHERE tenant_id = $1`, l.tenantID); err != nil {
 			return err
 		}
 		for _, d := range deps {
@@ -149,7 +195,7 @@ func (s *Store) ReplaceDependencies(ctx context.Context, tenantID int64, deps []
 					(tenant_id, device_id, parent_device_id, root_device_id,
 					 depth, downstream_count, computed_at)
 				VALUES ($1,$2,$3,$4,$5,$6, now())`,
-				tenantID, d.DeviceID, d.ParentDeviceID, d.RootDeviceID,
+				l.tenantID, d.DeviceID, d.ParentDeviceID, d.RootDeviceID,
 				d.Depth, d.DownstreamCount); err != nil {
 				return err
 			}

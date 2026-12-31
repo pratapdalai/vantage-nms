@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/model"
+	"github.com/pratapdalai/vantage-nms/internal/store"
 )
 
 // Rendering happens once, at enqueue, and the result is stored. Every channel then
@@ -647,6 +648,31 @@ func countNeedingAttention(tasks []model.PushTask) int {
 			t.State != model.PushTaskCancelled {
 			n++
 		}
+	}
+	return n
+}
+
+// renderNode tells of a server that was lost, or that is back.
+func renderNode(node store.NodeNotice, baseURL string, now timeNow) model.Notification {
+	n := model.Notification{ServerName: node.Name, At: now()}
+	if node.Back {
+		n.Kind, n.Severity = model.NotifyNodeBack, model.SevInfo
+		n.Title = fmt.Sprintf("The monitoring server %s is back", node.Name)
+		n.Body = "It does its share of the work again."
+	} else {
+		n.Kind, n.Severity = model.NotifyNodeLost, model.SevMajor
+		n.Title = fmt.Sprintf("The monitoring server %s has been lost", node.Name)
+		n.Body = fmt.Sprintf("It was last heard from at %s.", node.LastSeen.UTC().Format("2006-01-02 15:04:05 UTC"))
+		left := node.Left()
+		if s := left.String(); s != "" {
+			n.Body += " " + s
+		}
+		if len(left.Undone) == 0 {
+			n.Body += " Until it is back there is one server fewer to take over if another is lost."
+		}
+	}
+	if baseURL != "" {
+		n.URL = strings.TrimRight(baseURL, "/") + "/servers"
 	}
 	return n
 }

@@ -412,6 +412,38 @@ func (p *Pipeline) Run(ctx context.Context) {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		n, err := p.st.WriteEvents(wctx, batch)
 		cancel()
+		// A database that is failing over is back in a minute, and until then the queue
+		// holds what arrives. Whether the first attempt was stored is not always known, and
+		// an event told twice is better than one that is lost.
+		for deadline := time.Now().Add(2 * time.Minute); (store.Broken(err) || store.Refusing(err)) && time.Now().Before(deadline); {
+			if ctx.Err() != nil {
+				break
+			}
+			// One that answers that it takes nothing just now, a standby say, is as good as away.
+			refusing := store.Refusing(err)
+			if !p.st.Reachable(ctx) {
+				p.log.Warn("the database does not answer; keeping events until it does", "waiting", len(batch)+len(p.queue))
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+				}
+				continue
+			}
+			if refusing {
+				p.log.Warn("the database takes no events at the moment; keeping them until it does",
+					"waiting", len(batch)+len(p.queue), "error", err)
+				select {
+				case <-ctx.Done():
+					continue
+				case <-time.After(2 * time.Second):
+				}
+			} else {
+				deadline = time.Time{} // the last attempt
+			}
+			wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			n, err = p.st.WriteEvents(wctx, batch)
+			cancel()
+		}
 		if err != nil {
 			p.log.Error("could not write events", "count", len(batch), "error", err)
 		} else {

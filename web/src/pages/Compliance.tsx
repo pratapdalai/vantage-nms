@@ -116,9 +116,8 @@ export function CompliancePage({ user }: { user: User }) {
 
       {!overview.sweep_running && policies.length > 0 && (
         <Banner tone="warn">
-          This server does not evaluate policies on a schedule. Unless another one does, the
-          figures below are only as fresh as the last time somebody asked, and a device
-          misconfigured since then still reads as it did. Set <code>compliance.enabled</code> to have each change judged when
+          No running server evaluates policies on a schedule, so the figures below are only as fresh as the last time somebody asked, and a device
+          misconfigured since then still reads as it did. Set <code>compliance.enabled</code> on at least one to have each change judged when
           it is captured.
         </Banner>
       )}

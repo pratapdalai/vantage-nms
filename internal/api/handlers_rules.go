@@ -217,7 +217,7 @@ func (s *Server) previewEventRule(w http.ResponseWriter, r *http.Request, rule m
 		Impact:      scope,
 		EventImpact: &impact,
 		Overlaps:    []overlapView{},
-		Warnings:    eventRuleWarnings(rule, impact, scope, s.d.Ingest != nil),
+		Warnings:    eventRuleWarnings(rule, impact, scope, s.servers(r).do(model.WorkSyslog, model.WorkTrap)),
 	})
 }
 

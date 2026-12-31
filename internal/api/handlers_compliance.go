@@ -48,8 +48,9 @@ import (
 // every waiver there is.
 const waiverWarningWindow = 14 * 24 * time.Hour
 
-func (s *Server) complianceSweeping() bool {
-	return s.d.Compliance != nil && s.d.Compliance.Enabled()
+// complianceSweeping says whether any server evaluates policies without being asked.
+func (s *Server) complianceSweeping(r *http.Request) bool {
+	return s.servers(r).do(model.WorkCompliance)
 }
 
 // compliancePolicyView is a policy as a page needs it: the stored fields, the warnings
@@ -212,7 +213,7 @@ func (s *Server) handleComplianceCatalog(w http.ResponseWriter, r *http.Request)
 			"waiver_min_reason":   model.MinWaiverReason,
 			"preview_max_devices": devconf.CompliancePreviewLimit,
 		},
-		"sweep_running": s.complianceSweeping(),
+		"sweep_running": s.complianceSweeping(r),
 	})
 }
 
@@ -297,7 +298,7 @@ func (s *Server) handleComplianceOverview(w http.ResponseWriter, r *http.Request
 		"devices":             devices,
 		"pending":             pending,
 		"waiver_warning_days": int(waiverWarningWindow / (24 * time.Hour)),
-		"sweep_running":       s.complianceSweeping(),
+		"sweep_running":       s.complianceSweeping(r),
 	})
 }
 
@@ -317,7 +318,7 @@ func (s *Server) handleListCompliancePolicies(w http.ResponseWriter, r *http.Req
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"policies":      views,
-		"sweep_running": s.complianceSweeping(),
+		"sweep_running": s.complianceSweeping(r),
 	})
 }
 
@@ -355,7 +356,7 @@ func (s *Server) handleGetCompliancePolicy(w http.ResponseWriter, r *http.Reques
 		"history":       history,
 		"waivers":       waivers,
 		"waivers_total": waiversTotal,
-		"sweep_running": s.complianceSweeping(),
+		"sweep_running": s.complianceSweeping(r),
 	})
 }
 
@@ -601,7 +602,7 @@ func (s *Server) handleSaveCompliancePolicy(w http.ResponseWriter, r *http.Reque
 	s.complianceKick(r, model.ComplianceOnSave)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"policy":        view,
-		"sweep_running": s.complianceSweeping(),
+		"sweep_running": s.complianceSweeping(r),
 	})
 }
 
@@ -1163,7 +1164,7 @@ func (s *Server) handleListComplianceRuns(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"runs":          runs,
-		"sweep_running": s.complianceSweeping(),
+		"sweep_running": s.complianceSweeping(r),
 	})
 }
 

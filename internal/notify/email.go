@@ -107,6 +107,11 @@ func (s emailSender) Send(ctx context.Context, ch Target, ns []model.Notificatio
 		return Result{Outcome: model.DeliveryFailed, Err: err, Retryable: false}
 	}
 
+	// The mail library knows nothing of contexts. Closing the connection is what ends a
+	// conversation that is to be over, and it is closed when this returns in any case.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	client, err := s.dial(ctx, ch, addr)
 	if err != nil {
 		if errors.Is(err, ErrBlocked) {
@@ -189,6 +194,38 @@ func (s emailSender) Send(ctx context.Context, ch Target, ns []model.Notificatio
 	return res
 }
 
+// connect opens a connection that closes with ctx, and on which a server that falls silent is
+// given up after the timeout. Without that, a mail server that accepts the connection and
+// never says anything would hold up every notification there is, for ever.
+func (s emailSender) connect(ctx context.Context, dialer *net.Dialer, addr string) (net.Conn, error) {
+	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	context.AfterFunc(ctx, func() { _ = raw.Close() })
+	return &impatientConn{Conn: raw, timeout: s.timeout}, nil
+}
+
+// impatientConn gives every read and every write its own time limit.
+type impatientConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *impatientConn) Read(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.SetReadDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *impatientConn) Write(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Write(b)
+}
+
 // dial opens the connection in the configured TLS mode.
 func (s emailSender) dial(ctx context.Context, ch Target, addr string) (*smtp.Client, error) {
 	c := ch.Config
@@ -199,7 +236,7 @@ func (s emailSender) dial(ctx context.Context, ch Target, addr string) (*smtp.Cl
 	dialer := s.guard.SMTPDialer(s.timeout, c.SMTPHost)
 
 	if mode == tlsImplicit {
-		raw, err := dialer.DialContext(ctx, "tcp", addr)
+		raw, err := s.connect(ctx, dialer, addr)
 		if err != nil {
 			return nil, err
 		}
@@ -211,7 +248,7 @@ func (s emailSender) dial(ctx context.Context, ch Target, addr string) (*smtp.Cl
 		return smtp.NewClient(conn, c.SMTPHost)
 	}
 
-	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	raw, err := s.connect(ctx, dialer, addr)
 	if err != nil {
 		return nil, err
 	}

@@ -41,7 +41,7 @@ func (s *Store) RedactionKey(ctx context.Context, tenantID int64, vlt *vault.Vau
 	if err == nil {
 		sec, err := vlt.Open(blob)
 		if err != nil {
-			return nil, fmt.Errorf("open redaction key: %w", err)
+			return nil, fmt.Errorf("the key that secrets are masked with was sealed with a credential key that is not here; %s: %w", LostKeyRemedy, err)
 		}
 		return []byte(sec.Token), nil
 	}
@@ -79,6 +79,49 @@ func (s *Store) RedactionKey(ctx context.Context, tenantID int64, vlt *vault.Vau
 		return nil, fmt.Errorf("open redaction key: %w", err)
 	}
 	return []byte(sec.Token), nil
+}
+
+// LostKeyRemedy is what to do about something that has to be sealed with the key in use and
+// is not.
+const LostKeyRemedy = "if that key is lost, start this server once with VANTAGE_NEW_KEY=true"
+
+// ForeignRedactionKeys counts the masking keys that are sealed with another key than this one.
+func (s *Store) ForeignRedactionKeys(ctx context.Context, keyID string) (n int, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT count(*) FROM config_redaction_keys WHERE key_id <> $1`, keyID).Scan(&n)
+	return n, err
+}
+
+// ReplaceRedactionKeys gives every tenant a new masking key, sealed with the key that vlt
+// has, for when the one that the present ones are sealed with is lost. Every secret in a
+// configuration then looks changed, once.
+func (s *Store) ReplaceRedactionKeys(ctx context.Context, vlt *vault.Vault) error {
+	return s.InTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id FROM tenants ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		tenants, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil {
+			return err
+		}
+		for _, id := range tenants {
+			raw := make([]byte, 32)
+			if _, err := io.ReadFull(rand.Reader, raw); err != nil {
+				return err
+			}
+			sealed, keyID, err := vlt.Seal(vault.Secret{Token: string(raw)})
+			if err != nil {
+				return fmt.Errorf("seal redaction key: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO config_redaction_keys (tenant_id, key_enc, key_id) VALUES ($1, $2, $3)
+				ON CONFLICT (tenant_id) DO UPDATE SET key_enc = $2, key_id = $3
+				 WHERE config_redaction_keys.key_id <> $3`, id, sealed, keyID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // opensSomething returns an error if there are things sealed for a tenant and this node
@@ -229,17 +272,14 @@ func (s *Store) EnsureConfigState(ctx context.Context, tenantID int64, defaultIn
 	return tag.RowsAffected(), nil
 }
 
-// ReleaseStaleConfigClaims requeues work claimed by a collector that died mid-backup.
-func (s *Store) ReleaseStaleConfigClaims(ctx context.Context, olderThan time.Duration) (int64, error) {
+// ReleaseOwnConfigClaims gives up what this worker still has claimed. It is asked for between
+// two rounds, when there is nothing it can still be working on: the database was away when
+// it had finished. What a server that is gone had claimed is dealt with by Recover.
+func (s *Store) ReleaseOwnConfigClaims(ctx context.Context, worker string) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE config_state
-		   SET claimed_at = NULL, claimed_by = ''
-		 WHERE claimed_at IS NOT NULL
-		   AND claimed_at < now() - $1::interval`, olderThan.String())
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+		UPDATE config_state SET claimed_at = NULL, claimed_by = ''
+		 WHERE claimed_at IS NOT NULL AND claimed_by = $1`, worker)
+	return tag.RowsAffected(), err
 }
 
 // ClaimConfigBackups takes up to limit due devices for this worker.

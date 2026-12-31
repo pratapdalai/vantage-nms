@@ -266,11 +266,11 @@ export function ReportsPage({ user }: { user: User }) {
             {scheduledDefs.length} report{scheduledDefs.length === 1 ? ' has' : 's have'} a
             schedule, and nothing is running it.
           </strong>{' '}
-          The scheduler is off on this node, so these will not run by themselves and no
+          No running server has the scheduler on, so these will not run by themselves and no
           missed window is caught up afterwards — a monthly report whose night was missed
           is simply not produced. Running one by hand works regardless. Set{' '}
           <code>reporting.enabled</code> (or <code>VANTAGE_REPORTING_ENABLED=true</code>)
-          on exactly one node and restart.
+          on at least one server and restart it. With several, one at a time does this.
         </Banner>
       )}
 

@@ -19,8 +19,10 @@ reported over a period and exportable, and held against a service level with an 
 budget, a configuration can be written back — planned against the live device, reviewed
 command by command, applied by a second person, and proved by reading the device again
 afterwards — and every stored configuration can be checked against a policy, with a
-report that says how much of the estate it could not read. Phase 3 has begun: flow data
-from NetFlow, IPFIX and sFlow now says what a link is used for, and by whom.**
+report that says how much of the estate it could not read. People sign in with a company
+account, and several servers on one database share the work and take over from each other.
+Phase 3 has begun: flow data from NetFlow, IPFIX and sFlow now says what a link is used for,
+and by whom.**
 Discovery → topology → polling → alerting with dependency suppression → path trace,
 across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
@@ -52,11 +54,13 @@ export VANTAGE_BOOTSTRAP_PASSWORD="choose-something"
 
 Then open <http://localhost:8080>. Full instructions: [docs/01-RUNNING.md](docs/01-RUNNING.md).
 
-Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
+Container deployment: [`deploy/docker-compose.yml`](deploy/docker-compose.yml), and
+[`deploy/docker-compose.ha.yml`](deploy/docker-compose.ha.yml) for two servers behind a load
+balancer. The second has not been run yet: it was written on a computer without Docker.
 
 ## Verification
 
-Fifteen harnesses, all against a real database — none of them mocks anything, and five of
+Seventeen harnesses, all against a real database — none of them mocks anything, and seven of
 them do not mock what is on the other end of the wire either:
 
 ```bash
@@ -77,6 +81,8 @@ PSQL=psql scripts/verify-push.sh          # 169 checks: writing to a network, an
 PSQL=psql scripts/verify-sla.sh           # 126 checks: the promise, and whether it can still be kept
 PSQL=psql scripts/verify-compliance.sh    # 245 checks: whether "compliant" can be believed
 PSQL=psql scripts/verify-flow.sh          # 141 checks: traffic by application and address, to the byte
+PSQL=psql scripts/verify-sso.sh           # 59 checks: signing in through a provider, and one that lies
+PSQL=psql scripts/verify-ha.sh            # 33 checks: three servers, killed at the worst moments
 ```
 
 Point them at a scratch database, not a live one: each takes the inventory exclusively
@@ -447,6 +453,17 @@ It found that looking up the names of addresses failed for every question that h
 a test against a database in India's time zone found that no hour was ever added up there.
 Neither showed in anything run before.
 
+`verify-sso.sh` signs in through a small OpenID Connect provider written for it, which can also
+be told to lie: a token signed with another key, for somebody else, already expired, or for
+another product. It requires that a person is recognised by the provider's identifier and not
+by an address that may since belong to somebody else, that leaving a group takes the role
+away, and that requiring single sign-on is refused as long as nobody could get in without it.
+
+`verify-ha.sh` runs three servers on one database and kills them without warning: the one that
+evaluates alerts in the middle of an outage, and the one that is changing devices. It counts at
+the receiving end what arrived twice, asks the simulated devices what was typed into them, and
+requires that a report due while all three look at it is made once.
+
 The devices harness is where most of the real bugs were found, because they were the kind
 that only appear end to end and over time: role inference that rooted the dependency tree on
 an access switch and left the core a leaf, OSPF routes reported as BGP from the wrong
@@ -459,7 +476,7 @@ in the repository and where it is weaker than hardware.
 
 | Document | What it covers |
 |---|---|
-| [docs/01-RUNNING.md](docs/01-RUNNING.md) | Install, configure, first five minutes, scaling out |
+| [docs/01-RUNNING.md](docs/01-RUNNING.md) | Install, configure, first five minutes, signing in with a company account, running several servers |
 | [docs/02-ARCHITECTURE.md](docs/02-ARCHITECTURE.md) | How each architectural rule shows up in the code |
 
 ## Research
@@ -504,6 +521,11 @@ internal/flowsim/      simulated flow exporters, for the harness
 internal/ingest/       sender resolution, per-source flood control, batched writes
 internal/vault/        envelope encryption for device credentials
 internal/auth/         Argon2id passwords, pinned-algorithm JWT sessions
+internal/sso/          OpenID Connect: discovery, keys, token checks
+internal/oidcsim/      a simulated identity provider that can lie, for the harness
+internal/clientip/     who sent a request, when there are proxies in between
+internal/cluster/      several servers on one database: who is alive, who does what, takeover
+internal/dbfault/      a database connection that fails on demand, for tests
 internal/api/          the HTTP surface — the UI's only interface
 web/                   React UI, embedded into the binary at build time
 deploy/                Dockerfile, compose, example configuration
@@ -528,7 +550,12 @@ network, what-if simulation, gNMI streaming and controller APIs. Besides those:
 4. Flow data against real routers. The decoders were checked against the published formats
    and against two independent implementations, and never against a device. Sampling is
    where platforms differ most.
-5. Re-quote competitor pricing before committing to the pricing wedge.
+5. API tokens and service accounts. A script signs in with a password today, and once single
+   sign-on is required only the emergency administrator can do that.
+6. Single sign-on against real providers, and several servers on real machines. Both have been
+   tested against a simulated provider and with processes on one computer. SAML and SCIM are
+   not built.
+7. Re-quote competitor pricing before committing to the pricing wedge.
 
 Done since the first draft of this list: SNMP collection, driver identification and
 neighbour discovery are now proven against live agents rather than by unit test alone
@@ -549,7 +576,9 @@ again over a new connection (`verify-push.sh`, 169 checks); availability is held
 against an objective with an error budget (`verify-sla.sh`, 126 checks); every stored
 configuration is checked against policies that say what they could not assess, with
 exceptions that expire (`verify-compliance.sh`, 245 checks); traffic is broken down by who and what, counted
-once however many devices report it (`verify-flow.sh`, 141 checks); and the module path is
+once however many devices report it (`verify-flow.sh`, 141 checks); people sign in through an
+identity provider (`verify-sso.sh`, 59 checks); several servers share one database and take
+over from each other (`verify-ha.sh`, 33 checks); and the module path is
 settled at `github.com/pratapdalai/vantage-nms`.
 
 ## Licence

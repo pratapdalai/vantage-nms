@@ -80,10 +80,56 @@ export interface User {
   // False for an account that cannot sign in locally. It looks identical to a working
   // account in a list, so the UI has to say so.
   has_password: boolean
+  // The identity providers the account has signed in through.
+  identities?: { provider_id: number; provider: string; enabled: boolean; email: string; decides_role: boolean }[]
+}
+
+export interface AuthMethods {
+  providers: { key: string; name: string }[]
+  require_sso: boolean
+}
+
+export interface SSOProvider {
+  id: number
+  key: string
+  name: string
+  issuer: string
+  client_id: string
+  has_secret: boolean
+  enabled: boolean
+  scopes: string[]
+  email_claim: string
+  groups_claim: string
+  role_map: { group: string; role: Role }[]
+  default_role: '' | Role
+  allowed_domains: string[]
+  trust_email: boolean
+  create_accounts: boolean
+  session_hours: number
+  updated_at: string
+  updated_by: string
+  people: number
+  last_login_at?: string
+}
+
+export type SSOProviderInput = Omit<SSOProvider,
+  'id' | 'has_secret' | 'updated_at' | 'updated_by' | 'people' | 'last_login_at'> & { client_secret?: string }
+
+export interface SSOOverview {
+  providers: SSOProvider[]
+  settings: { require_sso: boolean; public_url: string }
+  available: boolean
+  signed_in_by_sso: boolean
+}
+
+export interface SSOCheck {
+  issuer: string
+  notes: string[]
 }
 
 export interface UserList {
   users: User[]
+  require_sso: boolean
   // How many administrators can currently sign in. The UI needs it to explain a
   // disabled control before it is pressed, rather than letting the press fail.
   enabled_admins: number
@@ -623,7 +669,34 @@ export interface PollerStats {
   running: boolean
 }
 
+export interface ClusterNode {
+  id: string
+  name: string
+  hostname: string
+  listen: string
+  version: string
+  roles: string[]
+  leads: string[]
+  started_at: string
+  last_seen_at: string
+  stopped_at?: string
+  seen_ago_sec: number
+  dead_after_sec: number
+  clock_offset_ms: number
+  polling_off_until?: string
+  polling_off_reason?: string
+  alive: boolean
+  this: boolean
+  status: { poller?: PollerStats; draining?: boolean }
+}
+
+export interface ClusterOverview {
+  nodes: ClusterNode[]
+  problems: { level: 'error' | 'warning' | 'info'; text: string; node?: string }[]
+}
+
 export interface SystemStats {
+  servers?: number
   version: string
   uptime_seconds: number
   drivers_loaded: number
@@ -856,7 +929,7 @@ export type NotifyKind =
   | 'alert.fire' | 'alert.resolve' | 'alert.ack'
   | 'incident.open' | 'incident.resolve'
   | 'report.ready' | 'push.finished' | 'sla.breach' | 'sla.at_risk'
-  | 'compliance.violation' | 'test'
+  | 'compliance.violation' | 'node.lost' | 'node.back' | 'test'
 
 export interface ChannelConfig {
   url?: string
@@ -1998,10 +2071,18 @@ export const api = {
       '/auth/password', { current_password, new_password },
     ),
 
+  authMethods: () => get<AuthMethods>('/auth/methods'),
+  sso: () => get<SSOOverview>('/sso'),
+  createSSOProvider: (body: SSOProviderInput) => post<{ provider: SSOProvider }>('/sso/providers', body),
+  updateSSOProvider: (id: number, body: SSOProviderInput) => put<{ provider: SSOProvider }>(`/sso/providers/${id}`, body),
+  deleteSSOProvider: (id: number) => del<{ status: string }>(`/sso/providers/${id}`),
+  checkSSOProvider: (body: SSOProviderInput) => post<SSOCheck>('/sso/providers/check', body),
+  saveAuthSettings: (body: { require_sso: boolean; public_url: string }) =>
+    put<{ settings: SSOOverview['settings'] }>('/sso/settings', body),
   users: () => get<UserList>('/users'),
-  createUser: (body: { email: string; display_name: string; role: Role; password: string }) =>
+  createUser: (body: { email: string; display_name: string; role: Role; password?: string; sso?: boolean }) =>
     post<{ user: User }>('/users', body),
-  updateUser: (id: number, body: { display_name?: string; role?: Role; disabled?: boolean }) =>
+  updateUser: (id: number, body: { display_name?: string; role?: Role; disabled?: boolean; break_glass?: boolean }) =>
     patch<{ user: User }>(`/users/${id}`, body),
   deleteUser: (id: number) => del<{ status: string }>(`/users/${id}`),
   resetPassword: (id: number, new_password: string) =>
@@ -2009,6 +2090,7 @@ export const api = {
 
   health: () => get<{ status: string; version: string; uptime_seconds: number }>('/health'),
   systemStats: () => get<SystemStats>('/system/stats'),
+  nodes: () => get<ClusterOverview>('/system/nodes'),
   dashboard: () => get<DashboardSummary>('/dashboard/summary'),
   drivers: () => get<{ drivers: Driver[] }>('/drivers'),
   audit: (f: AuditFilters = {}) => get<AuditPage>(`/audit${auditQuery(f)}`),

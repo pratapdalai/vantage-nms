@@ -222,7 +222,7 @@ func TestANewerNodesWorkIsNotSignedOffByThisOne(t *testing.T) {
 		VALUES ($1, $2, $3, 'sw', 'cisco_iosxe', 1, 'applying') RETURNING id`, job, l.tenant, dev)
 	const newer = model.RedactRev + 1
 	ahead := func() {
-		l.exec(`UPDATE config_push_tasks SET redact_rev = $2, redact_seq = redact_seq + 1 WHERE id = $1`, task, newer)
+		l.exec(`UPDATE config_push_tasks SET state = 'applying', redact_rev = $2, redact_seq = redact_seq + 1 WHERE id = $1`, task, newer)
 		l.exec(`UPDATE config_push_jobs SET redact_rev = $2, redact_seq = redact_seq + 1 WHERE id = $1`, job, newer)
 	}
 	rev := func(table string, id int64) string {

@@ -88,23 +88,17 @@ func (s *Server) handlePushCapabilities(w http.ResponseWriter, r *http.Request) 
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].DisplayName < out[j].DisplayName })
 
-	enabled := s.d.Push != nil && s.d.Push.Enabled()
+	servers := s.servers(r)
+	rules := servers.pushRules()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"platforms":   out,
-		"enabled":     enabled,
-		"four_eyes":   s.d.Push != nil && s.d.Push.FourEyes(),
-		"max_devices": pushMaxDevices(s),
+		"enabled":     servers.do(model.WorkPush),
+		"four_eyes":   rules.FourEyes,
+		"max_devices": rules.MaxDevices,
 		"risks":       pushRiskCatalog(),
 		"defaults":    model.DefaultPushOptions(),
 		"variables":   model.BuiltinPushVariables,
 	})
-}
-
-func pushMaxDevices(s *Server) int {
-	if s.d.Push == nil {
-		return 0
-	}
-	return s.d.Push.MaxDevices()
 }
 
 func pushRiskCatalog() []map[string]string {
@@ -144,11 +138,12 @@ func (s *Server) handlePushOverview(w http.ResponseWriter, r *http.Request) {
 			TaskID: t.ID, JobID: t.JobID, Hostname: t.Hostname, Since: t.ConfirmArmedAt,
 		})
 	}
+	servers := s.servers(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"summary":   sum,
 		"armed":     list,
-		"enabled":   s.d.Push != nil && s.d.Push.Enabled(),
-		"four_eyes": s.d.Push != nil && s.d.Push.FourEyes(),
+		"enabled":   servers.do(model.WorkPush),
+		"four_eyes": servers.pushRules().FourEyes,
 	})
 }
 
@@ -413,9 +408,9 @@ func (s *Server) handleCreatePushJob(w http.ResponseWriter, r *http.Request) {
 			"no monitored device matches that scope")
 		return
 	}
-	if max := s.d.Push.MaxDevices(); len(devices) > max {
+	if max := s.servers(r).pushRules().MaxDevices; len(devices) > max {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf(
-			"that scope matches %d devices and this node's limit is %d. Narrow the scope, "+
+			"that scope matches %d devices and the limit is %d. Narrow the scope, "+
 				"or raise push.max_devices if an estate this size really is meant to change at once.",
 			len(devices), max))
 		return
@@ -633,7 +628,7 @@ func (s *Server) handleGetPushJob(w http.ResponseWriter, r *http.Request) {
 		"job":       job,
 		"tasks":     tasks,
 		"can_apply": job.Pending(),
-		"four_eyes": s.d.Push != nil && s.d.Push.FourEyes(),
+		"four_eyes": s.servers(r).pushRules().FourEyes,
 	})
 }
 
@@ -661,12 +656,13 @@ func (s *Server) handleApplyPushJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "this node does not write to devices")
 		return
 	}
-	if !s.d.Push.Enabled() {
+	servers := s.servers(r)
+	if !servers.do(model.WorkPush) {
 		// A plan can be made on a node with push switched off -- it reads devices and
 		// changes nothing -- but applying needs the subsystem the operator chose to
 		// turn on. Said in those words rather than as a generic refusal.
 		writeError(w, http.StatusServiceUnavailable,
-			"configuration push is switched off on this node: set push.enabled to apply changes")
+			"configuration push is switched off on every running server: set push.enabled on at least one to apply changes")
 		return
 	}
 	id, ok := pathID(w, r, "invalid job id")
@@ -697,7 +693,7 @@ func (s *Server) handleApplyPushJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	actor := actorOf(r)
-	if s.d.Push.FourEyes() && actor != "" && actor == job.RequestedBy {
+	if servers.pushRules().FourEyes && actor != "" && actor == job.RequestedBy {
 		// The strongest control in the subsystem, and the message says what to do about
 		// it rather than only that it was refused.
 		writeError(w, http.StatusForbidden, fmt.Sprintf(
@@ -706,7 +702,13 @@ func (s *Server) handleApplyPushJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.d.Store.ApprovePushJob(r.Context(), tenantID, id, actor, s.d.Push.Who()); err != nil {
+	// Approved here and applied by a server that may. This one, if it is one of them, and
+	// otherwise the next one that looks for work.
+	here, worker := s.d.Push.Enabled(), ""
+	if here {
+		worker = s.d.Push.Who()
+	}
+	if err := s.d.Store.ApprovePushJob(r.Context(), tenantID, id, actor, worker); err != nil {
 		if errors.Is(err, store.ErrJobNotPending) {
 			writeError(w, http.StatusConflict, "somebody else applied this job a moment ago")
 			return
@@ -730,7 +732,9 @@ func (s *Server) handleApplyPushJob(w http.ResponseWriter, r *http.Request) {
 
 	job.State = model.PushJobApplying
 	job.ApprovedBy = actor
-	go s.d.Push.Apply(contextWithoutCancel(r), job)
+	if here {
+		go s.d.Push.Apply(contextWithoutCancel(r), job)
+	}
 
 	writeJSON(w, http.StatusAccepted, job)
 }
@@ -761,7 +765,7 @@ func (s *Server) handleCancelPushJob(w http.ResponseWriter, r *http.Request) {
 	// in the response, because "cancelled" on its own invites the reading that nothing
 	// happened, and that reading is wrong exactly when it matters.
 	msg := "cancelled before anything was sent"
-	if prev == model.PushJobApplying {
+	if prev == model.PushJobApplying || prev == model.PushJobPaused {
 		msg = "cancelled, but devices already changed stay changed: open the job to see which"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cancelled": true, "was": prev, "note": msg})
@@ -785,8 +789,12 @@ func (s *Server) handleDeletePushJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !gone {
-		writeError(w, http.StatusConflict,
-			"a job that is being planned or applied cannot be deleted")
+		msg := "a job that is being planned or applied cannot be deleted"
+		if job.State == model.PushJobCancelled {
+			msg = "this job was cancelled while a device was being changed, and what became of that device " +
+				"has not been recorded yet. Try again in a few minutes."
+		}
+		writeError(w, http.StatusConflict, msg)
 		return
 	}
 	_ = s.d.Store.Audit(r.Context(), store.AuditEntry{

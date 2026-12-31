@@ -62,8 +62,8 @@ time, because a tree that reshuffles between rebuilds flips suppression decision
 
 `cmd/vantaged` is the whole product: migrations, vault, drivers, poller, alerting,
 discovery worker, maintenance worker, API and embedded UI. No message bus, no search
-cluster, no sidecars. Replicas coordinate through the database alone —
-`ClaimNextDiscoveryJob` uses `FOR UPDATE SKIP LOCKED`.
+cluster, no sidecars. Several of them coordinate through the database alone, which is the
+subject of *Several servers, one database* below.
 
 ## Rule 5 — everything the UI does, the API does
 
@@ -541,13 +541,80 @@ insert, and addresses are normalised before comparison, since sign-in matches th
 case-insensitively and two rows differing only in case would make it arbitrary which
 one a sign-in reached.
 
+## Somebody else says who they are
+
+With single sign-on, an identity provider answers the question of who somebody is, and
+`internal/sso` is only as good as what it refuses to take from it. The flow is OpenID
+Connect's authorization code with PKCE. The token's signature, issuer, audience, nonce and
+times are checked against the provider's published keys, and only asymmetric algorithms are
+accepted, so the client secret can never double as a signing key. It is written with the
+standard library and the JWT package that sessions already use.
+
+Three decisions deserve a reason:
+
+- **An account is tied to the provider's identifier (`iss` and `sub`), and an address is
+  used once.** Matching by address each time is common and makes whoever controls an
+  address the owner of the account. It happens once, for an address that the provider says
+  is verified, and never for an account that is already tied to somebody at that provider.
+- **Requiring single sign-on needs a break-glass account**, and the rule holds under the
+  same lock as the one for the last administrator. A product that monitors the network has to be
+  reachable on the day that the network has taken the provider with it.
+- **The provider is not asked again until the session ends.** That is the gap in which
+  somebody who has left still gets in, so sessions from a provider are 8 hours by default
+  and the page says what the number means.
+
+## Several servers, one database
+
+Any number of servers can run on one database, and `internal/cluster` is what makes that
+safe. There is nothing between them but the database: no quorum and no second opinion about
+who is alive. A server that cannot reach the database can neither poll usefully nor evaluate
+anything, so losing the database is the same as being dead.
+
+Finding out that a server is gone is the easy half. The hard half is a server that is not
+gone: one whose machine was suspended for a minute wakes up in the middle of a function,
+convinced that it is still the one to evaluate alerts. A lease with an expiry time does not
+help, because it checked that before. So the writes themselves carry the proof. Each
+statement of the alerting engine calls `require_lease` in the same transaction, and a server
+whose lease has passed to another gets an error instead of a second alert. A lease has a
+number that grows with each holder, and time is the database's and never a server's.
+
+Work is divided in three ways, each where it fits:
+
+- **Queues** are claimed row by row with `FOR UPDATE SKIP LOCKED`, under the name of the run of
+  the server that claims. Somebody else's claim is given back once that run is known to
+  be gone, and finishing something checks that it is still one's own.
+- **Polling** is divided by rendezvous hashing over the servers that are alive. When one goes, only
+  its devices move. A server that has lost its own network is the awkward case: it is alive,
+  and half the devices are down as far as it can tell. So before
+  a server says that a device went down, it tries a few devices that were seen a moment ago. If
+  most of them are silent too, it takes its own network for the cause, stores nothing and
+  leaves polling to the others for five minutes.
+- **One at a time** (alerts, scheduled reports, housekeeping) is done by whoever holds the lease.
+
+The case that decided the design of the rest is a configuration change cut off halfway. To
+resume it would send commands to a device whose state nobody knows. To give up on it would
+leave the remaining devices in a state nobody chose. So the device in question is
+marked unverified, for a person to look at. The others are skipped if the change was to stop
+at the first failure, which is the default, and finished if not; in both cases only after the
+longest time that the lost server could still have been typing.
+
+Two mistakes that a set-up of several servers invites are better prevented than explained.
+A server with another credential key would report every device as unreachable, so it is refused
+at the start; the key is recognised by its fingerprint. One with another session secret would
+sign everybody out at every second click, so the secret lives in the database, sealed, and
+there is nothing to copy. Whoever still sets `session_secret` has to set the same value
+everywhere: a difference is not refused, but shown as an error on every page.
+
+`scripts/verify-ha.sh` runs three servers against simulated devices, kills them
+outright, and counts at the receiving end what arrived twice.
+
 ## The trail
 
 Three of the five mechanisms above exist to stop the product telling you something, and
 a fourth — removing a device — stops it watching at all. That is the right design, and
 it is also the design that cannot defend itself after an outage unless every use of it
-is attributable. `internal/model/audit.go` holds the whole vocabulary: sixteen action
-codes, each with a human label, an area, and two flags. `Security` marks actions
+is attributable. `internal/model/audit.go` holds the whole vocabulary: every action
+code with a human label, an area, and two flags. `Security` marks actions
 concerning who may get in or the secrets that let the product in. `Silences` marks
 actions that reduce what gets reported — opening or changing a maintenance window,
 deleting an alert rule, removing a device — which is what lets the audit view answer
@@ -1322,6 +1389,9 @@ gNMI streaming, cloud flow logs, and putting a compliance violation right automa
 policy reports and says how to fix it; the change itself goes through a push, which
 somebody reads and approves. Flow data does not raise alerts yet, and is not used by path
 trace or by the capacity report.
+
+SAML and SCIM are not here either, nor is replication of the database, which PostgreSQL and
+the tools around it do better than a monitoring product would.
 
 Eight things that were on that list have since been built and have moved into the sections
 above: syslog and SNMP trap ingestion, an event rule that can raise, group and clear an

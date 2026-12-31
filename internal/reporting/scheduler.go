@@ -68,15 +68,15 @@ func (s *Service) Run(ctx context.Context) {
 // when every monthly report in the estate is due at the same hour -- would compete with
 // the polling it is reporting on. Reports are not urgent to the minute; polling is.
 func (s *Service) RunDue(ctx context.Context) int {
-	defs, err := s.st.DueReportDefs(ctx, time.Now().UTC(), 20)
-	if err != nil {
-		s.log.Warn("could not claim due reports", "subsystem", "reporting", "error", err)
-		return 0
-	}
-
 	ran := 0
-	for _, def := range defs {
-		if ctx.Err() != nil {
+	for ctx.Err() == nil {
+		// Taken one at a time: a report that has been taken is no longer due for anybody else.
+		def, run, found, err := s.st.StartDueReport(ctx, time.Now().UTC(), s.node)
+		if err != nil {
+			s.log.Warn("could not claim due reports", "subsystem", "reporting", "error", err)
+			return ran
+		}
+		if !found {
 			return ran
 		}
 		// A definition whose previous run is still going is skipped rather than
@@ -84,19 +84,14 @@ func (s *Service) RunDue(ctx context.Context) int {
 		// be tried again at the next occurrence -- which is the right answer for a
 		// report that takes longer than its own cadence, because the alternative is a
 		// queue of identical reports that can never drain.
-		busy, err := s.st.ReportRunning(ctx, def.TenantID, def.ID)
-		if err == nil && busy {
+		if run == nil {
 			s.log.Warn("skipping a scheduled report whose previous run has not finished",
 				"subsystem", "reporting", "report", def.Name)
 			continue
 		}
-
-		if _, err := s.RunNow(ctx, RunRequest{
-			TenantID: def.TenantID,
-			Def:      def,
-			Trigger:  "schedule",
-			Actor:    "scheduler",
-		}); err != nil {
+		if err := s.execute(ctx, RunRequest{
+			TenantID: def.TenantID, Def: def, Trigger: run.Trigger, Actor: run.CreatedBy,
+		}, *run); err != nil {
 			s.log.Warn("a scheduled report failed",
 				"subsystem", "reporting", "report", def.Name, "error", err)
 			// Not returned: one report failing must not stop the rest of the schedule,

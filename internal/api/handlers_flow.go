@@ -140,21 +140,34 @@ func (s *Server) handleFlowStatus(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	servers := s.servers(r)
 	out := map[string]any{
-		"enabled": s.d.Flows != nil, "exporters": views, "dimensions": model.FlowDimensions,
+		"enabled": servers.do(model.WorkFlow), "exporters": views, "dimensions": model.FlowDimensions,
 		"minute_days": s.d.FlowDays, "hour_days": s.d.FlowHourDays, "window_sec": int(window / time.Second),
 	}
 	if !minutesFrom.IsZero() {
 		// Before that there is traffic that is only known by the hour.
 		out["minutes_from"] = minutesFrom.Format(time.RFC3339)
 	}
-	if s.d.Flows != nil {
-		listening := []string{}
-		for _, a := range s.d.Flows.Addrs() {
-			listening = append(listening, a.String())
+	var all *Queue
+	servers.status(func(name string, st serverStatus) {
+		q := st.Flow
+		if q == nil {
+			return
 		}
-		depth, capacity := s.d.Flows.Depth()
-		out["listening"], out["queue_depth"], out["queue_capacity"] = listening, depth, capacity
+		if all == nil {
+			all = &Queue{Listening: []string{}}
+		}
+		all.Depth, all.Capacity = all.Depth+q.Depth, all.Capacity+q.Capacity
+		for _, a := range q.Listening {
+			if servers.others {
+				a = name + " " + a
+			}
+			all.Listening = append(all.Listening, a)
+		}
+	})
+	if all != nil {
+		out["listening"], out["queue_depth"], out["queue_capacity"] = all.Listening, all.Depth, all.Capacity
 	}
 	writeJSON(w, http.StatusOK, out)
 }

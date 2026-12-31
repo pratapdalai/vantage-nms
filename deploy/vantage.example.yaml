@@ -1,7 +1,9 @@
 # Vantage server configuration.
 #
 # Every key here has a VANTAGE_* environment override, and environment always wins,
-# so a container deployment needs no file at all. This file exists so an on-prem
+# so a container deployment needs no file at all. The name follows from the key:
+# poller.batch_size is VANTAGE_POLLER_BATCH_SIZE, and a list has commas between its
+# entries. Only trap.v3_users cannot be written that way. This file exists so an on-prem
 # install can be read, reviewed and version-controlled.
 
 listen: ":8080"
@@ -18,6 +20,9 @@ log_format: text     # text|json — use json when shipping to a log pipeline
 #
 #   BACK THIS FILE UP. Without it every stored credential is unrecoverable and
 #   every device has to be re-credentialled by hand.
+#
+# With several servers on one database, every one of them needs a copy of the same file. A
+# server that has none, or another one, refuses to start.
 key_file: /var/lib/vantage/vantage-kek.key
 
 # Leave empty in production: the UI is embedded in the binary. Point it at
@@ -27,6 +32,30 @@ web_root: ""
 # Created only when the users table is empty. Remove both lines after first login.
 bootstrap_email: admin@example.com
 bootstrap_password: "change-this-immediately"
+
+# Behind a load balancer or a reverse proxy, name its address here, or a range such as
+# 10.0.0.0/24. Its X-Forwarded-For and X-Forwarded-Proto headers then say who sent a request,
+# for the audit log and for the limits on failed sign-ins, and whether that was over HTTPS.
+# Name nobody else: whoever is named can have any address recorded. From everybody else the
+# headers are ignored, and the log says so when one arrives.
+server:
+  trusted_proxies: []
+
+# Several servers may run on the same database, and then share the work and take over from
+# each other. One needs none of this. docs/01-RUNNING.md, section 14, has the rest.
+cluster:
+  node_name: ""        # what this server is called; the host's name if empty
+  heartbeat: 5s        # how often it says that it is alive
+  dead_after: 20s      # how long it may be silent before the others take its work over
+  shutdown_delay: 0s   # how long it still answers after being told to stop, while
+                       # /api/v1/ready already says no; for a load balancer to notice
+  announce_channel: "" # the notification channel that is told when a server is lost
+
+# Single sign-on is set up in the UI, on a page of its own. These two are only for whoever runs
+# the server to decide.
+sso:
+  ca_file: ""          # PEM file with your own certificate authority, if the provider needs it
+  allow_hosts: []      # providers that may use plain HTTP or be on this machine; for a trial
 
 poller:
   enabled: true
@@ -177,6 +206,8 @@ notify:
   # How far back the reconciling sweep looks for alerts that are firing and have never
   # been notified. The common case it covers is not a crash: it is somebody enabling a
   # channel during an incident, which is exactly when somebody enables one.
+  # The same limit holds for alerts and incidents that ended without the channel that
+  # announced them being told, because a server stopped at that moment.
   reconcile_window: 2h
   stale_claim_after: 5m     # a batch claimed by a worker that died is released after this
   #
@@ -200,8 +231,8 @@ notify:
 #
 # This switch is narrower than the ones above: reports can ALWAYS be run by hand from
 # the UI or the API, whatever it says. It decides only whether a report with a schedule
-# runs itself. Turn it off on an API replica and on it for exactly one node, or two
-# nodes will compute the same monthly report and announce it twice.
+# runs itself. With several servers it can be on everywhere: one of them at a time looks
+# for what is due.
 #
 # A scheduled report is addressed to one notification channel, chosen in the report's
 # own definition — no route is consulted, because a report is a document sent to the
@@ -261,9 +292,12 @@ push:
   enabled: false
   tick: 10s                 # how often the worker looks for an approved change
   jobs: 2                   # changes running at once; devices WITHIN one are set per change
-  # One change's budget, over every device in it. A push still running after this is
-  # abandoned, and the devices holding an unconfirmed revert timer will put their own
-  # configurations back — which is the correct outcome, and the reason the timer exists.
+  # The time for ONE device: read it, send, reconnect, read it again, confirm, save. A device
+  # that takes longer is given up, and if it holds an unconfirmed revert timer it puts its own
+  # configuration back — which is the correct outcome, and the reason the timer exists. A
+  # change with many devices takes as long as it takes: do not raise this to fit a whole one.
+  # A server that is told to stop finishes the device in hand first, so whatever stops it has
+  # to wait this long and a minute more. The same on every server.
   timeout: 10m
   # The most devices one change may cover. The real limit is how many plans a person
   # will read before approving, which is well under a hundred.

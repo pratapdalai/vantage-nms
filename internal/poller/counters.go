@@ -14,6 +14,7 @@ type counterKey struct {
 type counterSample struct {
 	value uint64
 	at    time.Time
+	until time.Time // after which it says nothing about the present
 }
 
 // counterCache remembers the previous reading of each interface counter so rates can
@@ -26,6 +27,8 @@ type counterSample struct {
 type counterCache struct {
 	mu   sync.RWMutex
 	data map[counterKey]counterSample
+	// pruned is when old readings were last dropped.
+	pruned time.Time
 }
 
 func newCounterCache() *counterCache {
@@ -42,15 +45,18 @@ func newCounterCache() *counterCache {
 // last case matters: a device reload resets counters to zero, and reporting the
 // difference as traffic would spike every interface on the box and trip every
 // threshold rule at once.
-func (c *counterCache) rate(ifID int64, metric string, value uint64, at time.Time, is64bit bool, maxBytesPerSec float64) (float64, bool) {
+//
+// A reading is good for as long as keep. An average over the weeks in which another server
+// polled the device is not the rate of now, and a 32-bit counter has wrapped since.
+func (c *counterCache) rate(keep time.Duration, ifID int64, metric string, value uint64, at time.Time, is64bit bool, maxBytesPerSec float64) (float64, bool) {
 	key := counterKey{ifID: ifID, metric: metric}
 
 	c.mu.Lock()
 	prev, had := c.data[key]
-	c.data[key] = counterSample{value: value, at: at}
+	c.data[key] = counterSample{value: value, at: at, until: at.Add(keep)}
 	c.mu.Unlock()
 
-	if !had {
+	if !had || at.After(prev.until) {
 		return 0, false
 	}
 	elapsed := at.Sub(prev.at).Seconds()
@@ -107,6 +113,21 @@ func (c *counterCache) forget(ifID int64) {
 	defer c.mu.Unlock()
 	for k := range c.data {
 		if k.ifID == ifID {
+			delete(c.data, k)
+		}
+	}
+}
+
+// prune drops readings that are of no use any more, now and then.
+func (c *counterCache) prune(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if now.Sub(c.pruned) < 10*time.Minute {
+		return
+	}
+	c.pruned = now
+	for k, s := range c.data {
+		if now.After(s.until) {
 			delete(c.data, k)
 		}
 	}

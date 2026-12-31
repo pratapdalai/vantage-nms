@@ -47,6 +47,8 @@ type userView struct {
 	// matters because such an account looks identical to a working one in a list, and
 	// an administrator who created it expects somebody to be able to use it.
 	HasPassword bool `json:"has_password"`
+	// Identities are the providers the account has signed in through.
+	Identities []store.UserIdentity `json:"identities,omitempty"`
 }
 
 func viewOf(u store.User) userView {
@@ -65,13 +67,26 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	identities, err := s.d.Store.ListIdentities(r.Context(), tenantOf(r))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	admins, err := s.d.Store.CountEnabledAdmins(r.Context(), tenantOf(r))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	set, err := s.d.Store.GetAuthSettings(r.Context(), tenantOf(r))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
 	out := make([]userView, 0, len(users))
-	admins := 0
 	for _, u := range users {
-		out = append(out, viewOf(u))
-		if u.Role == store.RoleAdmin && !u.Disabled {
-			admins++
-		}
+		v := viewOf(u)
+		v.Identities = identities[u.ID]
+		out = append(out, v)
 	}
 	// enabled_admins lets the UI explain why a control is unavailable before it is
 	// pressed. A button that is present, enabled, and always fails is worse than one
@@ -79,6 +94,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"users":          out,
 		"enabled_admins": admins,
+		"require_sso":    set.RequireSSO,
 	})
 }
 
@@ -91,8 +107,10 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 // work on it.
 const MinPasswordLength = 12
 
+const maxEmailLength = 320
+
 func validEmail(addr string) bool {
-	if addr == "" || len(addr) > 320 || strings.ContainsAny(addr, " \t\r\n") {
+	if addr == "" || len(addr) > maxEmailLength || strings.ContainsAny(addr, " \t\r\n") {
 		return false
 	}
 	parsed, err := mail.ParseAddress(addr)
@@ -105,6 +123,9 @@ type createUserRequest struct {
 	DisplayName string `json:"display_name"`
 	Role        string `json:"role"`
 	Password    string `json:"password"`
+	// SSO makes an account without a password, for somebody who will sign in through a
+	// provider. It is claimed by whoever first does so with this address.
+	SSO bool `json:"sso"`
 }
 
 func (req *createUserRequest) validate() error {
@@ -123,7 +144,13 @@ func (req *createUserRequest) validate() error {
 	}
 	// A password is required at creation. The alternative -- an account with no
 	// password -- is an account that silently cannot sign in, and the administrator
-	// who made it finds out when the person does.
+	// who made it finds out when the person does. Unless they say that it is meant.
+	if req.SSO {
+		if req.Password != "" {
+			return errors.New("an account for single sign-on has no password")
+		}
+		return nil
+	}
 	if len(req.Password) < MinPasswordLength {
 		return errors.New("password must be at least 12 characters")
 	}
@@ -134,6 +161,7 @@ type updateUserRequest struct {
 	DisplayName *string `json:"display_name"`
 	Role        *string `json:"role"`
 	Disabled    *bool   `json:"disabled"`
+	BreakGlass  *bool   `json:"break_glass"`
 }
 
 type passwordRequest struct {
@@ -156,10 +184,19 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash, err := auth.HashPassword(req.Password)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	hash := ""
+	if !req.SSO {
+		turn, err := s.passwordTurn(r)
+		if err != nil {
+			s.writePasswordError(w, err)
+			return
+		}
+		hash, err = turn.Hash(req.Password)
+		turn.Done()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	name := req.DisplayName
@@ -176,7 +213,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.auditUser(r, model.AuditUserCreate, created, map[string]any{
-		"email": created.Email, "role": string(created.Role),
+		"email": created.Email, "role": string(created.Role), "sso": req.SSO,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{"user": viewOf(created)})
 }
@@ -193,7 +230,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	up := store.UserUpdate{Disabled: req.Disabled}
+	up := store.UserUpdate{Disabled: req.Disabled, BreakGlass: req.BreakGlass}
 	if req.DisplayName != nil {
 		name := strings.TrimSpace(*req.DisplayName)
 		if name == "" {
@@ -214,7 +251,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		up.Role = &role
 	}
-	if up.DisplayName == nil && up.Role == nil && up.Disabled == nil {
+	if up.DisplayName == nil && up.Role == nil && up.Disabled == nil && up.BreakGlass == nil {
 		writeError(w, http.StatusBadRequest, "nothing to change")
 		return
 	}
@@ -249,8 +286,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	case !before.Disabled && updated.Disabled:
 		s.auditUser(r, model.AuditUserDisable, updated, map[string]any{"email": updated.Email})
 	}
-	if before.Role != updated.Role || before.DisplayName != updated.DisplayName {
+	if before.Role != updated.Role || before.DisplayName != updated.DisplayName ||
+		before.BreakGlass != updated.BreakGlass {
 		s.auditUser(r, model.AuditUserUpdate, updated, map[string]any{
+			"break_glass":   updated.BreakGlass,
 			"email":         updated.Email,
 			"role":          string(updated.Role),
 			"previous_role": string(before.Role),
@@ -311,7 +350,13 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	hash, err := auth.HashPassword(req.NewPassword)
+	turn, err := s.passwordTurn(r)
+	if err != nil {
+		s.writePasswordError(w, err)
+		return
+	}
+	hash, err := turn.Hash(req.NewPassword)
+	turn.Done()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -319,6 +364,9 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.d.Store.SetUserPassword(r.Context(), tenantOf(r), id, hash); err != nil {
 		writeStoreError(w, err)
 		return
+	}
+	if err := s.d.Store.ForgetSignIns(r.Context(), tenantOf(r), target.Email); err != nil {
+		s.d.Log.Error("cannot clear the count of failed sign-ins", "who", target.Email, "error", err)
 	}
 
 	s.auditUser(r, model.AuditUserPwReset, target, map[string]any{
@@ -365,12 +413,28 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		writeStoreError(w, err)
 		return
 	}
-	if me.PasswordHash() == "" || !auth.VerifyPassword(req.CurrentPassword, me.PasswordHash()) {
+	// Read before anything is changed, since the new session needs it.
+	settings, err := s.d.Store.GetAuthSettings(r.Context(), c.TenantID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	// Counted with the failed sign-ins: a session that somebody left open is no better place
+	// to guess the password from.
+	p, err := s.checkPassword(r, store.SignInTry{TenantID: c.TenantID, Account: me.Email, From: clientOf(r).Addr},
+		req.CurrentPassword, me.PasswordHash(), true, map[string]any{"while": "changing the password"})
+	if err != nil {
+		s.writePasswordError(w, err)
+		return
+	}
+	defer p.turn.Done()
+	if !p.right {
 		writeError(w, http.StatusForbidden, "the current password is not correct")
 		return
 	}
 
-	hash, err := auth.HashPassword(req.NewPassword)
+	hash, err := p.turn.Hash(req.NewPassword)
+	p.turn.Done()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -380,20 +444,27 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		writeStoreError(w, err)
 		return
 	}
+	if err := s.d.Store.ForgetSignIns(r.Context(), c.TenantID, me.Email); err != nil {
+		s.d.Log.Error("cannot clear the count of failed sign-ins", "who", me.Email, "error", err)
+	}
 
 	// Every session is now stale, including this one. Minting a replacement under the
 	// new version keeps the person who just changed their own password signed in,
 	// while every other session on the old password is ended -- which is what someone
 	// changing a password they think is known to somebody else is asking for.
-	token, expires, err := s.d.Signer.Issue(me.ID, me.TenantID, me.Email, string(me.Role), version)
+	//
+	// It is the same session in every other respect: begun in the same way, and ending when
+	// it would have ended. A provider's limit on it would otherwise be a password change long.
+	ends := time.Now().Add(auth.SessionTTL)
+	if c.Method == auth.MethodSSO && c.ExpiresAt != nil {
+		ends = c.ExpiresAt.Time
+	}
+	token, expires, err := s.d.Signer.IssueUntil(ends, c.Method, me.ID, me.TenantID, me.Email, string(me.Role), version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "password changed, but the session could not be renewed")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: token, Path: "/", Expires: expires,
-		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: r.TLS != nil,
-	})
+	s.setSession(w, r, settings.PublicURL, token, expires)
 
 	s.auditUser(r, model.AuditUserPwChange, me, map[string]any{
 		"email": me.Email, "other_sessions_ended": true,
@@ -420,7 +491,18 @@ func callerID(r *http.Request) int64 {
 func writeUserError(w http.ResponseWriter, err error) {
 	if errors.Is(err, store.ErrLastAdmin) {
 		writeError(w, http.StatusConflict,
-			"this is the only administrator who can sign in — promote another account first")
+			"this is the only administrator who can sign in — promote another account first. If the list "+
+				"shows others, the groups or mail domains set for the identity provider turn them away")
+		return
+	}
+	if errors.Is(err, store.ErrNoBreakGlass) {
+		writeError(w, http.StatusConflict,
+			"single sign-on is required, and this is the only administrator who could still get in "+
+				"without the provider — mark another one as break-glass first")
+		return
+	}
+	if errors.Is(err, store.ErrNotBreakGlass) {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	writeStoreError(w, err)

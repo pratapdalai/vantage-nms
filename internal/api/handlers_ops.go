@@ -325,7 +325,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if _, err := s.d.Store.DefaultTenantID(ctx); err != nil {
 		status = "degraded"
-		checks["database"] = map[string]any{"ok": false, "error": err.Error()}
+		// The reason names hosts and users, and anybody at all can ask this. Whoever asked and
+		// did not wait for the answer says nothing about the database.
+		if r.Context().Err() == nil {
+			s.d.Log.Warn("the database does not answer", "error", err)
+		}
+		checks["database"] = map[string]any{"ok": false, "error": "the database does not answer; the server log has the reason"}
 	} else {
 		checks["database"] = map[string]any{"ok": true, "timescale": s.d.Store.HasTimescale()}
 	}
@@ -355,6 +360,7 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 	if s.d.Alerting != nil {
 		resp["alerting"] = s.d.Alerting.LastReport()
 	}
+	s.statsOfAll(r, resp)
 	if mh, err := s.d.Store.MetricsHealth(r.Context(), tenantOf(r)); err == nil {
 		resp["metrics"] = mh
 	}

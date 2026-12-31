@@ -3,8 +3,11 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // TestTheShippedExampleActuallyLoads reads deploy/vantage.example.yaml through the
@@ -505,5 +508,62 @@ func TestAComplianceIntervalBelowTheFloorRefusesToStart(t *testing.T) {
 				t.Fatalf("%s was accepted", tc.name)
 			}
 		})
+	}
+}
+
+func TestTrustedProxies(t *testing.T) {
+	t.Setenv("VANTAGE_DATABASE_URL", "postgres://localhost/test")
+	load := func(yaml string) (Config, error) {
+		path := filepath.Join(t.TempDir(), "c.yaml")
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	if cfg, err := load(""); err != nil || len(cfg.Server.TrustedProxies) != 0 {
+		t.Errorf("by default %q are trusted, %v", cfg.Server.TrustedProxies, err)
+	}
+	cfg, err := load("server:\n  trusted_proxies: [10.0.0.4, 2001:db8::/64]\n")
+	if err != nil || len(cfg.Server.TrustedProxies) != 2 {
+		t.Errorf("got %q, %v", cfg.Server.TrustedProxies, err)
+	}
+	for _, bad := range []string{"[haproxy]", "[10.0.0.4, 0.0.0.0/0]", `[""]`, "10.0.0.4/99"} {
+		if _, err := load("server:\n  trusted_proxies: " + bad + "\n"); err == nil {
+			t.Errorf("%s: the server starts with it", bad)
+		}
+	}
+	t.Setenv("VANTAGE_SERVER_TRUSTED_PROXIES", "10.0.0.5, 10.0.0.6")
+	if cfg, err = load("server:\n  trusted_proxies: [10.0.0.4]\n"); err != nil || strings.Join(cfg.Server.TrustedProxies, " ") != "10.0.0.5 10.0.0.6" {
+		t.Errorf("got %q, %v", cfg.Server.TrustedProxies, err)
+	}
+	t.Setenv("VANTAGE_SERVER_TRUSTED_PROXIES", "proxy.example.com")
+	if _, err = load(""); err == nil || !strings.Contains(err.Error(), "server.trusted_proxies") || !strings.Contains(err.Error(), "proxy.example.com") {
+		t.Errorf("the message does not say what is wrong where: %v", err)
+	}
+}
+
+// The sample for several servers trusts its own proxy, at the address that it gives it.
+func TestTheSampleForSeveralServersTrustsItsProxy(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("..", "..", "deploy", "docker-compose.ha.yml"))
+	if err != nil {
+		t.Skip(err)
+	}
+	type service struct {
+		Environment map[string]string `yaml:"environment"`
+		Networks    map[string]struct {
+			Address string `yaml:"ipv4_address"`
+		} `yaml:"networks"`
+	}
+	var file struct {
+		Services map[string]service `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(body, &file); err != nil {
+		t.Fatal(err)
+	}
+	proxy := file.Services["proxy"].Networks["default"].Address
+	for _, name := range []string{"vantage-a", "vantage-b"} {
+		if got := file.Services[name].Environment["VANTAGE_SERVER_TRUSTED_PROXIES"]; proxy == "" || got != proxy {
+			t.Errorf("%s trusts %q, and the proxy is at %q", name, got, proxy)
+		}
 	}
 }

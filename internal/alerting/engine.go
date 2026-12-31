@@ -27,6 +27,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/config"
@@ -63,6 +64,7 @@ type Engine struct {
 	// alert; see notifier.go for why the dependency points this way.
 	notifier Notifier
 
+	mu         sync.Mutex
 	lastReport Report
 }
 
@@ -72,7 +74,11 @@ func New(st *store.Store, cfg config.AlertingConfig, log *slog.Logger) *Engine {
 }
 
 // LastReport returns the most recent cycle summary.
-func (e *Engine) LastReport() Report { return e.lastReport }
+func (e *Engine) LastReport() Report {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastReport
+}
 
 // Run evaluates rules on a timer until the context is cancelled.
 func (e *Engine) Run(ctx context.Context) {
@@ -99,7 +105,9 @@ func (e *Engine) Run(ctx context.Context) {
 				e.log.Error("alert evaluation failed", "error", err)
 				continue
 			}
+			e.mu.Lock()
 			e.lastReport = rep
+			e.mu.Unlock()
 			if rep.Fired > 0 || rep.Resolved > 0 || rep.Suppressed > 0 {
 				e.log.Info("alert cycle",
 					"fired", rep.Fired, "suppressed", rep.Suppressed,
@@ -689,11 +697,38 @@ func (e *Engine) evaluateEventRule(ctx context.Context, ec *evalContext, rule mo
 			if seen[fp] {
 				continue
 			}
-			if err := e.st.ResolveAlert(ctx, a.ID); err != nil {
+			var iface *model.Interface
+			if a.IfID != nil {
+				if i, ok := ec.interfaces[*a.IfID]; ok {
+					iface = &i
+				}
+			}
+			if err := e.resolve(ctx, ec, rule, ec.devices[a.DeviceID], iface, a, rep); err != nil {
 				return err
 			}
-			rep.Resolved++
 		}
+	}
+	return nil
+}
+
+// resolve closes an alert because its condition is over, and tells those who were told of it.
+func (e *Engine) resolve(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device,
+	iface *model.Interface, a model.Alert, rep *Report) error {
+
+	if err := e.st.ResolveAlert(ctx, a.ID); err != nil {
+		return err
+	}
+	rep.Resolved++
+	// Told only if the fire was. An alert that was suppressed throughout its life
+	// was never announced, so announcing its recovery would be the first anyone
+	// heard of it -- a "resolved" message about a fault the reader was never told
+	// about, which reads as the product having hidden something. One that was announced
+	// and is withheld by now is left to store.UntoldEndings, which knows who was told.
+	if dev.ID != 0 && (a.State == model.AlertFiring || a.State == model.AlertAcknowledged) {
+		a.State = model.AlertResolved
+		at := ec.now
+		a.ResolvedAt = &at
+		e.notify().NotifyAlert(ctx, model.NotifyAlertResolve, a, dev, iface, rule.Name, "")
 	}
 	return nil
 }
@@ -813,23 +848,7 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 		if ec.now.Sub(existing.LastSeenAt) < rule.ClearDuration {
 			return nil
 		}
-		if err := e.st.ResolveAlert(ctx, existing.ID); err != nil {
-			return err
-		}
-		rep.Resolved++
-		// Told only if the fire was. An alert that was suppressed throughout its life
-		// was never announced, so announcing its recovery would be the first anyone
-		// heard of it -- a "resolved" message about a fault the reader was never told
-		// about, which reads as the product having hidden something.
-		if existing.State == model.AlertFiring || existing.State == model.AlertAcknowledged {
-			resolved := existing
-			resolved.State = model.AlertResolved
-			at := ec.now
-			resolved.ResolvedAt = &at
-			e.notify().NotifyAlert(ctx, model.NotifyAlertResolve, resolved,
-				dev, iface, rule.Name, "")
-		}
-		return nil
+		return e.resolve(ctx, ec, rule, dev, iface, existing, rep)
 	}
 
 	// The condition is breaching. Decide whether anyone should hear about it.

@@ -191,13 +191,12 @@ export function CompliancePolicyPage({ user }: { user: User }) {
         <Banner tone="info">
           Waiting to be evaluated as it is now.
           {ps && ps.in_scope > ps.pending && ' The figures below are from before.'}
-          {!data.sweep_running && ' If this does not clear, press Evaluate now: this server does not try again on its own.'}
+          {!data.sweep_running && ' If this does not clear, press Evaluate now: no running server tries again on its own.'}
         </Banner>
       )}
       {p.enabled && !data.sweep_running && (
         <Banner tone="warn">
-          This server does not evaluate policies on a schedule. Unless another one does, these
-          verdicts are only as fresh as the last time somebody asked. Set <code>compliance.enabled</code> to have each configuration
+          No running server evaluates policies on a schedule, so these verdicts are only as fresh as the last time somebody asked. Set <code>compliance.enabled</code> on at least one to have each configuration
           change judged when it is captured.
         </Banner>
       )}

@@ -199,23 +199,51 @@ type UserUpdate struct {
 	DisplayName *string
 	Role        *Role
 	Disabled    *bool
+	BreakGlass  *bool
+}
+
+// ErrNotBreakGlass is returned when an account cannot be the one that still works when
+// everything else about signing in does not.
+var ErrNotBreakGlass = errors.New(
+	"a break-glass account has to be an administrator with a password, and must not sign in through a provider")
+
+// usableAdmin is the condition that a row of users, called a in the statement, is an
+// administrator who can sign in. Having the role is not enough: an account made for single
+// sign-on has no password, and is of no use once its provider is turned off.
+func usableAdmin(a string) string {
+	return `(` + a + `.role = 'admin' AND NOT ` + a + `.disabled AND (` + a + `.password_hash IS NOT NULL
+		OR EXISTS (SELECT 1 FROM user_identities ui JOIN sso_providers sp ON sp.id = ui.provider_id
+		            WHERE ui.user_id = ` + a + `.id AND sp.enabled)))`
+}
+
+// sureAdmin is usableAdmin without those whom the settings of their provider turn away: who
+// was refused the last time, or whose address is outside of the mail domains it is limited to.
+//
+// It is what the others have to be for one administrator to be let go. Two whom the same
+// mistake in the settings shuts out would otherwise each be refused because of the other.
+func sureAdmin(a string) string {
+	return `(` + a + `.role = 'admin' AND NOT ` + a + `.disabled AND (` + a + `.password_hash IS NOT NULL
+		OR EXISTS (SELECT 1 FROM user_identities ui JOIN sso_providers sp ON sp.id = ui.provider_id
+		            WHERE ui.user_id = ` + a + `.id AND sp.enabled AND NOT ui.refused
+		              AND (cardinality(sp.allowed_domains) = 0 OR (position('@' IN ui.email) > 0
+		                   AND lower(btrim(split_part(ui.email, '@', -1))) = ANY(sp.allowed_domains))))))`
 }
 
 // lastAdminGuard is the condition under which a row may stop being a usable
-// administrator: either it is not one now, or another one exists.
+// administrator: either it is not one now, or another one exists that surely is.
 //
 // It is written into the UPDATE and DELETE statements rather than checked first,
 // because a check followed by a write is not an invariant. Two administrators demoting
 // each other at the same moment would both read "one other admin exists" and both
 // proceed, and the product would be left with nobody who can sign in and no way to fix
-// it short of the database. Inside the statement, the row lock serialises them and the
-// second one fails.
-const lastAdminGuard = `(
-	users.role <> 'admin' OR users.disabled
+// it short of the database. The statement alone does not prevent that either, since the two
+// change different rows; see lockAccounts, which has to be held as well.
+var lastAdminGuard = `(
+	NOT ` + usableAdmin("users") + `
 	OR EXISTS (
 		SELECT 1 FROM users other
 		WHERE other.tenant_id = users.tenant_id AND other.id <> users.id
-		  AND other.role = 'admin' AND NOT other.disabled
+		  AND ` + sureAdmin("other") + `
 	)
 )`
 
@@ -243,18 +271,38 @@ func (s *Store) UpdateUser(ctx context.Context, tenantID, id int64, up UserUpdat
 	// A role change does not bump the counter. The role is re-read per request, so the
 	// change already applies; ending the session as well would sign someone out
 	// mid-shift, and would do it on a promotion too.
-	row := s.pool.QueryRow(ctx, `
-		UPDATE users SET
-			display_name = COALESCE($3, display_name),
-			role         = COALESCE($4, role),
-			disabled     = COALESCE($5, disabled),
-			sessions_version = CASE
-				WHEN $5 IS TRUE AND NOT disabled THEN sessions_version + 1
-				ELSE sessions_version END
-		WHERE tenant_id = $1 AND id = $2 AND `+guard+`
-		RETURNING `+userCols, tenantID, id, up.DisplayName, role, up.Disabled)
-
-	u, err := scanUser(row)
+	var u User
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
+		if err := lockAccounts(ctx, tx, tenantID); err != nil {
+			return err
+		}
+		var err error
+		u, err = scanUser(tx.QueryRow(ctx, `
+			UPDATE users SET
+				display_name = COALESCE($3, display_name),
+				role         = COALESCE($4, role),
+				disabled     = COALESCE($5, disabled),
+				break_glass  = COALESCE($6, break_glass AND COALESCE($4, role) = 'admin'),
+				sessions_version = CASE
+					WHEN $5 IS TRUE AND NOT disabled THEN sessions_version + 1
+					ELSE sessions_version END
+			WHERE tenant_id = $1 AND id = $2 AND `+guard+`
+			RETURNING `+userCols, tenantID, id, up.DisplayName, role, up.Disabled, up.BreakGlass))
+		if err != nil {
+			return err
+		}
+		if up.BreakGlass != nil && *up.BreakGlass {
+			var linked bool
+			if err := tx.QueryRow(ctx,
+				`SELECT EXISTS (SELECT 1 FROM user_identities WHERE user_id = $1)`, id).Scan(&linked); err != nil {
+				return err
+			}
+			if linked || u.Role != RoleAdmin || u.PasswordHash() == "" {
+				return ErrNotBreakGlass
+			}
+		}
+		return checkBreakGlass(ctx, tx, tenantID)
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return u, s.explainMissingUser(ctx, tenantID, id)
 	}
@@ -283,13 +331,24 @@ func (s *Store) SetUserPassword(ctx context.Context, tenantID, id int64, hash st
 
 // DeleteUser removes an account, refusing to remove the last usable administrator.
 func (s *Store) DeleteUser(ctx context.Context, tenantID, id int64) error {
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM users WHERE tenant_id = $1 AND id = $2 AND `+lastAdminGuard,
-		tenantID, id)
+	gone := false
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
+		if err := lockAccounts(ctx, tx, tenantID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx,
+			`DELETE FROM users WHERE tenant_id = $1 AND id = $2 AND `+lastAdminGuard,
+			tenantID, id)
+		if err != nil {
+			return err
+		}
+		gone = tag.RowsAffected() > 0
+		return checkBreakGlass(ctx, tx, tenantID)
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if !gone {
 		return s.explainMissingUser(ctx, tenantID, id)
 	}
 	return nil
@@ -315,10 +374,13 @@ func (s *Store) explainMissingUser(ctx context.Context, tenantID, id int64) erro
 // CountEnabledAdmins reports how many administrators can currently sign in. The UI
 // uses it to explain why a control is disabled before it is pressed, rather than
 // letting the press fail.
+//
+// Those whom their provider turned away are counted, or no control could be used to remove
+// them. The refusal that is still possible then comes from lastAdminGuard.
 func (s *Store) CountEnabledAdmins(ctx context.Context, tenantID int64) (int, error) {
 	var n int
 	err := s.pool.QueryRow(ctx, `
-		SELECT count(*) FROM users
-		WHERE tenant_id=$1 AND role='admin' AND NOT disabled`, tenantID).Scan(&n)
+		SELECT count(*) FROM users u
+		WHERE tenant_id=$1 AND `+usableAdmin("u"), tenantID).Scan(&n)
 	return n, err
 }

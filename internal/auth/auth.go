@@ -8,9 +8,13 @@
 package auth
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -38,8 +42,17 @@ const (
 // API cannot be used to enumerate which accounts exist.
 var ErrInvalidCredentials = errors.New("invalid email or password")
 
-// HashPassword derives an Argon2id hash in the standard encoded form.
+// HashPassword is Turn.Hash for whoever is not answering a request.
 func HashPassword(password string) (string, error) {
+	t, err := TakeTurn(context.Background(), "")
+	if err != nil {
+		return "", err
+	}
+	defer t.Done()
+	return t.Hash(password)
+}
+
+func hashPassword(password string) (string, error) {
 	if len(password) < 12 {
 		return "", errors.New("password must be at least 12 characters")
 	}
@@ -55,49 +68,60 @@ func HashPassword(password string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
-// VerifyPassword checks a password against an encoded hash in constant time.
-func VerifyPassword(password, encoded string) bool {
+// noHash is what a password is checked against where there is nothing to check it against. Its
+// key is empty, so nothing matches it.
+var noHash = parsedHash{salt: make([]byte, saltLen), memory: argonMemory, time: argonTime, threads: argonThreads}
+
+type parsedHash struct {
+	salt, key    []byte
+	memory, time uint32
+	threads      uint8
+}
+
+func verifyPassword(password, encoded string) bool {
+	h, ok := parseHash(encoded)
+	if !ok {
+		h = noHash
+	}
+	got := argon2.IDKey([]byte(password), h.salt, h.time, h.memory, h.threads, argonKeyLen)
+	return subtle.ConstantTimeCompare(got, h.key) == 1
+}
+
+func parseHash(encoded string) (parsedHash, bool) {
+	var h parsedHash
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
-		return false
+		return h, false
 	}
-
-	var memory uint32
-	var timeCost uint32
-	var threads uint8
 	for _, kv := range strings.Split(parts[3], ",") {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
-			return false
+			return h, false
 		}
 		n, err := strconv.ParseUint(v, 10, 32)
 		if err != nil {
-			return false
+			return h, false
 		}
 		switch k {
 		case "m":
-			memory = uint32(n)
+			h.memory = uint32(n)
 		case "t":
-			timeCost = uint32(n)
+			h.time = uint32(n)
 		case "p":
-			threads = uint8(n)
+			h.threads = uint8(n)
 		}
 	}
-	if memory == 0 || timeCost == 0 || threads == 0 {
-		return false
+	if h.memory == 0 || h.time == 0 || h.threads == 0 {
+		return h, false
 	}
-
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
-		return false
+	var err error
+	if h.salt, err = base64.RawStdEncoding.DecodeString(parts[4]); err != nil {
+		return h, false
 	}
-	want, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
-		return false
+	if h.key, err = base64.RawStdEncoding.DecodeString(parts[5]); err != nil || len(h.key) != argonKeyLen {
+		return h, false
 	}
-
-	got := argon2.IDKey([]byte(password), salt, timeCost, memory, threads, uint32(len(want)))
-	return subtle.ConstantTimeCompare(got, want) == 1
+	return h, true
 }
 
 // Claims is the session payload.
@@ -115,11 +139,16 @@ type Claims struct {
 	// resolution, so any timestamp cut-off has a one-second window in which a token
 	// cannot be told apart from the event that was supposed to invalidate it.
 	SessionVersion int `json:"sv"`
+	// Method is how the person signed in: MethodSSO, or empty for a password.
+	Method string `json:"m,omitempty"`
 	jwt.RegisteredClaims
 }
 
 // SessionTTL is how long a session lasts before re-authentication is required.
 const SessionTTL = 12 * time.Hour
+
+// MethodSSO marks a session that an identity provider vouched for.
+const MethodSSO = "sso"
 
 // Signer issues and verifies session tokens.
 type Signer struct {
@@ -137,13 +166,21 @@ func NewSigner(secret []byte) (*Signer, error) {
 // Issue mints a session token. sessionVersion must be the account's current value;
 // a token is refused once the account moves past it.
 func (s *Signer) Issue(userID, tenantID int64, email, role string, sessionVersion int) (string, time.Time, error) {
-	expires := time.Now().Add(SessionTTL)
+	return s.IssueUntil(time.Now().Add(SessionTTL), "", userID, tenantID, email, role, sessionVersion)
+}
+
+// IssueUntil mints a session token that ends at a given time, for somebody who signed in by
+// the given method.
+func (s *Signer) IssueUntil(expires time.Time, method string, userID, tenantID int64, email, role string,
+	sessionVersion int) (string, time.Time, error) {
+
 	claims := Claims{
 		UserID:         userID,
 		TenantID:       tenantID,
 		Email:          email,
 		Role:           role,
 		SessionVersion: sessionVersion,
+		Method:         method,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    "vantage",
 			Subject:   strconv.FormatInt(userID, 10),
@@ -175,6 +212,19 @@ func (s *Signer) Verify(token string) (*Claims, error) {
 		return nil, errors.New("invalid session token")
 	}
 	return claims, nil
+}
+
+// Derive returns a key of its own for one purpose, so that nothing signed for that purpose
+// can be passed off as a session, or the other way round.
+func (s *Signer) Derive(purpose string) []byte {
+	m := hmac.New(sha256.New, s.secret)
+	m.Write([]byte(purpose))
+	return m.Sum(nil)
+}
+
+// Fingerprint tells one signing secret from another without giving any of it away.
+func (s *Signer) Fingerprint() string {
+	return hex.EncodeToString(s.Derive("fingerprint")[:6])
 }
 
 // GenerateSecret produces a new random session secret, hex-encoded.

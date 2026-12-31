@@ -19,7 +19,9 @@ import (
 func (l *sweepLab) announced(s *ComplianceService) (*notify.Enqueuer, *notify.Dispatcher) {
 	l.t.Helper()
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	cfg := notify.Config{Enabled: true}
+	// Without a time after which a claim is stale, this would take the claims of other tests
+	// that use the database at the same moment.
+	cfg := notify.Config{Enabled: true, StaleClaimAfter: time.Hour}
 	enq := notify.NewEnqueuer(l.st, cfg, quiet)
 	s.SetAnnouncer(enq)
 	return enq, notify.NewDispatcher(l.st, nil, enq, l.tenant, cfg, quiet)

@@ -46,17 +46,19 @@ func New(st *store.Store, reg *drivers.Registry, log *slog.Logger) *Builder {
 	return &Builder{st: st, reg: reg, log: log}
 }
 
-// Rebuild resolves links from neighbour sightings and recomputes dependencies.
+// Rebuild resolves links from neighbour sightings and recomputes dependencies. One at a time
+// for each tenant, over all servers, and what it reads is read under the lock as well.
 func (b *Builder) Rebuild(ctx context.Context, tenantID int64) (int, int, error) {
-	links, err := b.ResolveLinks(ctx, tenantID)
-	if err != nil {
-		return 0, 0, err
-	}
-	deps, err := b.RebuildDependencies(ctx, tenantID)
-	if err != nil {
-		return links, 0, err
-	}
-	return links, deps, nil
+	var links, deps int
+	err := b.st.WithTopologyLock(ctx, tenantID, func(lock *store.TopologyLock) error {
+		var err error
+		if links, err = b.resolveLinks(ctx, tenantID); err != nil {
+			return err
+		}
+		deps, err = b.rebuildDependencies(ctx, tenantID, lock)
+		return err
+	})
+	return links, deps, err
 }
 
 // deviceIndex is a lookup table over the inventory, built once per rebuild.
@@ -209,13 +211,13 @@ type linkKey struct {
 	aIf, bIf int64
 }
 
-// ResolveLinks converts neighbour sightings into links.
+// resolveLinks converts neighbour sightings into links.
 //
 // A sighting from each end of the same cable collapses into one link with
 // bidirectional confidence; a sighting from only one end still produces a link, at
 // lower confidence, because a one-sided LLDP neighbour is usually a real cable to a
 // device whose own LLDP is disabled.
-func (b *Builder) ResolveLinks(ctx context.Context, tenantID int64) (int, error) {
+func (b *Builder) resolveLinks(ctx context.Context, tenantID int64) (int, error) {
 	idx, err := b.buildIndex(ctx, tenantID)
 	if err != nil {
 		return 0, err
@@ -311,13 +313,13 @@ func (b *Builder) ResolveLinks(ctx context.Context, tenantID int64) (int, error)
 	return written, nil
 }
 
-// RebuildDependencies recomputes the reachability tree.
+// rebuildDependencies recomputes the reachability tree.
 //
 // The walk is breadth-first from the topology roots, so every device's parent is its
 // next hop back toward the collector. Breadth-first matters: it yields the shortest
 // path, which is the one a packet from the collector actually takes, so suppression
 // blames the right device.
-func (b *Builder) RebuildDependencies(ctx context.Context, tenantID int64) (int, error) {
+func (b *Builder) rebuildDependencies(ctx context.Context, tenantID int64, lock *store.TopologyLock) (int, error) {
 	// Every device, and only the two fields the walk reads. A device left out of this
 	// set gets no dependency row at all, which means no parent, no blast radius and no
 	// suppression -- so it would be reported as a separate fault every time something
@@ -375,7 +377,7 @@ func (b *Builder) RebuildDependencies(ctx context.Context, tenantID int64) (int,
 		})
 	}
 
-	if err := b.st.ReplaceDependencies(ctx, tenantID, deps); err != nil {
+	if err := lock.ReplaceDependencies(ctx, deps); err != nil {
 		return 0, err
 	}
 	return len(deps), nil

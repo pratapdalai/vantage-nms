@@ -4,18 +4,23 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/pratapdalai/vantage-nms/internal/clientip"
+	"github.com/pratapdalai/vantage-nms/internal/cluster"
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/notify"
 	"github.com/pratapdalai/vantage-nms/internal/reporting"
+	"github.com/pratapdalai/vantage-nms/internal/sso"
 )
 
 // Config is the server's full configuration.
@@ -38,6 +43,7 @@ type Config struct {
 	// during development; leave empty in production.
 	WebRoot string `yaml:"web_root"`
 
+	Server    ServerConfig    `yaml:"server"`
 	Poller    PollerConfig    `yaml:"poller"`
 	Discovery DiscoveryConfig `yaml:"discovery"`
 	Alerting  AlertingConfig  `yaml:"alerting"`
@@ -72,6 +78,17 @@ type Config struct {
 
 	Reporting reporting.Config `yaml:"reporting"`
 
+	// Cluster is about running several servers on one database. The defaults suit one server
+	// as well.
+	Cluster cluster.Config `yaml:"cluster"`
+	// NewKey lets the server start with another credential key than the one that what is
+	// stored was sealed with. For a key that is lost, and for once. See cluster.Unlock.
+	NewKey bool `yaml:"new_key"`
+
+	// SSO is what only whoever runs the server may decide about single sign-on. The
+	// providers themselves are set up in the UI.
+	SSO sso.Config `yaml:"sso"`
+
 	// Syslog and Trap are the push listeners; Ingest is the shared pipeline behind
 	// both. They are off by default: binding 514 and 162 is a decision with security
 	// consequences on an unauthenticated protocol, and a product that opens those
@@ -87,6 +104,18 @@ type Config struct {
 	// Bootstrap creates the first admin account on an empty install.
 	BootstrapEmail    string `yaml:"bootstrap_email"`
 	BootstrapPassword string `yaml:"bootstrap_password"`
+
+	// Warnings are for the log: variables that were set and do nothing.
+	Warnings []string `yaml:"-"`
+}
+
+// ServerConfig is about how requests reach the API and the UI.
+type ServerConfig struct {
+	// TrustedProxies are the addresses and CIDR ranges of the load balancers and reverse
+	// proxies in front. What they say about who sent a request, in X-Forwarded-For and
+	// X-Forwarded-Proto, is believed, and what anybody else says is not. Empty by default:
+	// the audit log would otherwise record whatever address an attacker makes up.
+	TrustedProxies []string `yaml:"trusted_proxies"`
 }
 
 // PollerConfig tunes metric collection.
@@ -407,6 +436,7 @@ func Default() Config {
 		Compliance: devconf.DefaultComplianceConfig(),
 		Notify:     notify.DefaultConfig(),
 		Reporting:  reporting.DefaultConfig(),
+		Cluster:    cluster.DefaultConfig(),
 		Syslog: SyslogConfig{
 			Listen: ":514",
 			// 8 MiB: enough to ride out a multi-second burst at tens of thousands of
@@ -461,112 +491,28 @@ func Load(path string) (Config, error) {
 			}
 		} else if err := yaml.Unmarshal(body, &cfg); err != nil {
 			return cfg, fmt.Errorf("parse config %s: %w", path, err)
+		} else {
+			cfg.Warnings = unknownKeys(path, body)
 		}
 	}
 
-	envStr("VANTAGE_LISTEN", &cfg.Listen)
-	envStr("VANTAGE_DATABASE_URL", &cfg.DatabaseURL)
-	envStr("VANTAGE_LOG_LEVEL", &cfg.LogLevel)
-	envStr("VANTAGE_LOG_FORMAT", &cfg.LogFormat)
-	envStr("VANTAGE_KEY_FILE", &cfg.KeyFile)
-	envStr("VANTAGE_SESSION_SECRET", &cfg.SessionSecret)
-	envStr("VANTAGE_WEB_ROOT", &cfg.WebRoot)
-	envStr("VANTAGE_BOOTSTRAP_EMAIL", &cfg.BootstrapEmail)
-	envStr("VANTAGE_BOOTSTRAP_PASSWORD", &cfg.BootstrapPassword)
-
-	envInt("VANTAGE_POLLER_WORKERS", &cfg.Poller.Workers)
-	envBool("VANTAGE_POLLER_ENABLED", &cfg.Poller.Enabled)
-	envDur("VANTAGE_POLLER_INTERVAL", &cfg.Poller.Interval)
-	envDur("VANTAGE_POLLER_TIMEOUT", &cfg.Poller.Timeout)
-
-	envInt("VANTAGE_DISCOVERY_WORKERS", &cfg.Discovery.Workers)
-	envBool("VANTAGE_DISCOVERY_ENABLED", &cfg.Discovery.Enabled)
-	envBool("VANTAGE_DISCOVERY_ALLOW_LOOPBACK", &cfg.Discovery.AllowLoopback)
-
-	envDur("VANTAGE_ALERTING_INTERVAL", &cfg.Alerting.Interval)
-	envBool("VANTAGE_ALERTING_ENABLED", &cfg.Alerting.Enabled)
-	envBool("VANTAGE_DEPENDENCY_SUPPRESSION", &cfg.Alerting.DependencySuppression)
-	envBool("VANTAGE_COLLECTOR_SCOPE", &cfg.Alerting.CollectorScope.Enabled)
-	envInt("VANTAGE_COLLECTOR_SCOPE_MIN_UNEXPLAINED", &cfg.Alerting.CollectorScope.MinUnexplained)
-	envInt("VANTAGE_COLLECTOR_SCOPE_MIN_DEVICES", &cfg.Alerting.CollectorScope.MinDevices)
-	envInt("VANTAGE_COLLECTOR_SCOPE_MIN_PERCENT", &cfg.Alerting.CollectorScope.MinPercent)
-
-	envInt("VANTAGE_RETENTION_RAW_DAYS", &cfg.Retention.RawDays)
-	envInt("VANTAGE_RETENTION_EVENT_DAYS", &cfg.Retention.EventDays)
-	envInt("VANTAGE_RETENTION_FLOW_DAYS", &cfg.Retention.FlowDays)
-	envInt("VANTAGE_RETENTION_FLOW_HOUR_DAYS", &cfg.Retention.FlowHourDays)
-	envInt("VANTAGE_RETENTION_CONFIG_VERSIONS", &cfg.Retention.ConfigVersions)
-	envInt("VANTAGE_RETENTION_CONFIG_DAYS", &cfg.Retention.ConfigDays)
-
-	envBool("VANTAGE_BACKUP_ENABLED", &cfg.Backup.Enabled)
-	envDur("VANTAGE_BACKUP_INTERVAL", &cfg.Backup.Interval)
-	envInt("VANTAGE_BACKUP_WORKERS", &cfg.Backup.Workers)
-	envInt("VANTAGE_BACKUP_SSH_PORT", &cfg.Backup.SSH.Port)
-	envStr("VANTAGE_BACKUP_HOST_KEY_POLICY", &cfg.Backup.SSH.HostKeyPolicy)
-	envBool("VANTAGE_BACKUP_LEGACY_SSH", &cfg.Backup.SSH.LegacyAlgorithms)
-	envBool("VANTAGE_BACKUP_FOLLOW_CHANGE_EVENTS", &cfg.Backup.FollowChangeEvents)
-
-	envBool("VANTAGE_NOTIFY_ENABLED", &cfg.Notify.Enabled)
-	envDur("VANTAGE_NOTIFY_TICK", &cfg.Notify.Tick)
-	envInt("VANTAGE_NOTIFY_WORKERS", &cfg.Notify.Workers)
-	envInt("VANTAGE_NOTIFY_MAX_ATTEMPTS", &cfg.Notify.MaxAttempts)
-	envStr("VANTAGE_NOTIFY_BASE_URL", &cfg.Notify.BaseURL)
-	envBool("VANTAGE_NOTIFY_ALLOW_PRIVATE_TARGETS", &cfg.Notify.AllowPrivateTargets)
-	// Comma separated. Needed as an environment key and not only a file key because a
-	// container deployment has no file, and because the one case this list exists for --
-	// a notification sink on the same host -- is commonest exactly there.
-	envList("VANTAGE_NOTIFY_ALLOW_HOSTS", &cfg.Notify.AllowHosts)
-
-	envBool("VANTAGE_PUSH_ENABLED", &cfg.Push.Enabled)
-	envBool("VANTAGE_PUSH_FOUR_EYES", &cfg.Push.FourEyes)
-	envInt("VANTAGE_PUSH_MAX_DEVICES", &cfg.Push.MaxDevices)
-	envDur("VANTAGE_PUSH_TIMEOUT", &cfg.Push.Timeout)
-	envStr("VANTAGE_PUSH_ANNOUNCE_CHANNEL", &cfg.Push.AnnounceChannel)
-
-	envBool("VANTAGE_COMPLIANCE_ENABLED", &cfg.Compliance.Enabled)
-	envDur("VANTAGE_COMPLIANCE_SWEEP_INTERVAL", &cfg.Compliance.SweepInterval)
-	envDur("VANTAGE_COMPLIANCE_POLL_INTERVAL", &cfg.Compliance.PollInterval)
-	envInt("VANTAGE_COMPLIANCE_WORKERS", &cfg.Compliance.Workers)
-	envDur("VANTAGE_COMPLIANCE_MAX_CONFIG_AGE", &cfg.Compliance.MaxConfigAge)
-
-	envBool("VANTAGE_REPORTING_ENABLED", &cfg.Reporting.Enabled)
-	envDur("VANTAGE_REPORTING_TICK", &cfg.Reporting.Tick)
-	envDur("VANTAGE_REPORTING_TIMEOUT", &cfg.Reporting.Timeout)
-	envInt("VANTAGE_REPORTING_MAX_ROWS", &cfg.Reporting.MaxRows)
-	envDur("VANTAGE_REPORTING_SLA_TICK", &cfg.Reporting.SLATick)
-
-	envBool("VANTAGE_SYSLOG_ENABLED", &cfg.Syslog.Enabled)
-	envStr("VANTAGE_SYSLOG_LISTEN", &cfg.Syslog.Listen)
-	envStr("VANTAGE_SYSLOG_LISTEN_TCP", &cfg.Syslog.ListenTCP)
-	envInt("VANTAGE_SYSLOG_READ_BUFFER", &cfg.Syslog.ReadBufferBytes)
-
-	envBool("VANTAGE_TRAP_ENABLED", &cfg.Trap.Enabled)
-	envStr("VANTAGE_TRAP_LISTEN", &cfg.Trap.Listen)
-	envBool("VANTAGE_TRAP_ACCEPT_ANY_COMMUNITY", &cfg.Trap.AcceptAnyCommunity)
-	// A comma-separated list, because a container deployment has no way to express a
-	// YAML sequence in an environment variable and would otherwise need a config file
-	// for the one setting that decides whether the listener is safe.
-	envList("VANTAGE_TRAP_COMMUNITIES", &cfg.Trap.Communities)
-
-	envInt("VANTAGE_INGEST_QUEUE_SIZE", &cfg.Ingest.QueueSize)
-	envFloat("VANTAGE_INGEST_PER_SOURCE_RATE", &cfg.Ingest.PerSourceRate)
-	envFloat("VANTAGE_INGEST_PER_SOURCE_BURST", &cfg.Ingest.PerSourceBurst)
-
-	envBool("VANTAGE_FLOW_ENABLED", &cfg.Flow.Enabled)
-	envList("VANTAGE_FLOW_LISTEN", &cfg.Flow.Listen)
-	envInt("VANTAGE_FLOW_READ_BUFFER", &cfg.Flow.ReadBufferBytes)
-	envInt("VANTAGE_FLOW_QUEUE_SIZE", &cfg.Flow.QueueSize)
-	envFloat("VANTAGE_FLOW_PER_SOURCE_RATE", &cfg.Flow.PerSourceRate)
-	envFloat("VANTAGE_FLOW_PER_SOURCE_BURST", &cfg.Flow.PerSourceBurst)
-	envDur("VANTAGE_FLOW_FLUSH_INTERVAL", &cfg.Flow.FlushInterval)
-	envDur("VANTAGE_FLOW_SENDERS_INTERVAL", &cfg.Flow.SendersInterval)
-	envInt("VANTAGE_FLOW_MAX_CONVERSATIONS", &cfg.Flow.MaxConversations)
-	envInt("VANTAGE_FLOW_KEEP_PER_FLUSH", &cfg.Flow.KeepPerFlush)
-	envInt("VANTAGE_FLOW_KEEP_PER_HOUR", &cfg.Flow.KeepPerHour)
+	warnings, err := fromEnvironment(&cfg, os.Environ())
+	if err != nil {
+		return cfg, err
+	}
+	cfg.Warnings = append(cfg.Warnings, warnings...)
 
 	if cfg.DatabaseURL == "" {
 		return cfg, fmt.Errorf("database_url is required " +
 			"(set VANTAGE_DATABASE_URL or database_url in the config file)")
+	}
+	if err := cfg.Cluster.Validate(); err != nil {
+		return cfg, err
+	}
+	// Refused and not skipped: a server that starts without one of them records the proxy's
+	// address for everybody, and nobody looks at that before they need it.
+	if _, err := clientip.Parse(cfg.Server.TrustedProxies); err != nil {
+		return cfg, err
 	}
 	if cfg.Poller.Workers <= 0 {
 		cfg.Poller.Workers = 1
@@ -706,56 +652,26 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-func envStr(key string, dst *string) {
-	if v, ok := os.LookupEnv(key); ok {
-		*dst = v
+// unknownKeys says which keys of the file are no settings. They are not refused, because a
+// file is also read by the version before the one that it was written for, during an
+// upgrade and after one that was taken back.
+func unknownKeys(path string, body []byte) []string {
+	var scratch Config
+	dec := yaml.NewDecoder(bytes.NewReader(body))
+	dec.KnownFields(true)
+	err := dec.Decode(&scratch)
+	if err == nil || errors.Is(err, io.EOF) {
+		return nil
 	}
-}
-
-func envInt(key string, dst *int) {
-	if v, ok := os.LookupEnv(key); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-			*dst = n
-		}
-	}
-}
-
-func envBool(key string, dst *bool) {
-	if v, ok := os.LookupEnv(key); ok {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			*dst = b
-		}
-	}
-}
-
-func envFloat(key string, dst *float64) {
-	if v, ok := os.LookupEnv(key); ok {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-			*dst = f
-		}
-	}
-}
-
-// envList reads a comma-separated list, dropping empty entries so that a trailing
-// comma does not become a zero-length community that matches a sender which sent none.
-func envList(key string, dst *[]string) {
-	v, ok := os.LookupEnv(key)
-	if !ok {
-		return
+	var wrong *yaml.TypeError
+	if !errors.As(err, &wrong) {
+		return nil
 	}
 	var out []string
-	for _, part := range strings.Split(v, ",") {
-		if p := strings.TrimSpace(part); p != "" {
-			out = append(out, p)
-		}
+	for _, e := range wrong.Errors {
+		// "line 3: field four_eye not found in type devconf.PushConfig"
+		what, _, _ := strings.Cut(e, " not found in type")
+		out = append(out, fmt.Sprintf("%s, %s is not a setting and does nothing", path, what))
 	}
-	*dst = out
-}
-
-func envDur(key string, dst *time.Duration) {
-	if v, ok := os.LookupEnv(key); ok {
-		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil {
-			*dst = d
-		}
-	}
+	return out
 }

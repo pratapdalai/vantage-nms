@@ -154,7 +154,7 @@ func (e *Engine) probe(ctx context.Context, addr netip.Addr, creds []credential)
 // RunJob executes a discovery job to completion.
 func (e *Engine) RunJob(ctx context.Context, job store.DiscoveryJob) error {
 	prog := store.DiscoveryProgress{Phase: "expanding seeds"}
-	publish := func() { _ = e.st.UpdateDiscoveryProgress(ctx, job.ID, prog) }
+	publish := func() { _ = e.st.UpdateDiscoveryProgress(ctx, job, prog) }
 	publish()
 
 	targets, err := ExpandSeeds(job.Seeds, ExpandOptions{
@@ -163,16 +163,16 @@ func (e *Engine) RunJob(ctx context.Context, job store.DiscoveryJob) error {
 	if err != nil {
 		prog.Phase = "failed"
 		prog.Message = err.Error()
-		return e.st.FinishDiscoveryJob(ctx, job.ID, store.DiscoveryFailed, prog, err.Error())
+		return e.st.FinishDiscoveryJob(ctx, job, store.DiscoveryFailed, prog, err.Error())
 	}
 	if len(targets) == 0 {
 		err := fmt.Errorf("no probe targets: seeds expanded to nothing")
-		return e.st.FinishDiscoveryJob(ctx, job.ID, store.DiscoveryFailed, prog, err.Error())
+		return e.st.FinishDiscoveryJob(ctx, job, store.DiscoveryFailed, prog, err.Error())
 	}
 
 	creds, err := e.loadCredentials(ctx, job.TenantID, job.CredentialIDs)
 	if err != nil {
-		return e.st.FinishDiscoveryJob(ctx, job.ID, store.DiscoveryFailed, prog, err.Error())
+		return e.st.FinishDiscoveryJob(ctx, job, store.DiscoveryFailed, prog, err.Error())
 	}
 
 	prog.TargetsTotal = len(targets)
@@ -204,7 +204,7 @@ func (e *Engine) RunJob(ctx context.Context, job store.DiscoveryJob) error {
 				mu.Lock()
 				snapshot := prog
 				mu.Unlock()
-				_ = e.st.UpdateDiscoveryProgress(ctx, job.ID, snapshot)
+				_ = e.st.UpdateDiscoveryProgress(ctx, job, snapshot)
 			}
 		}
 	}()
@@ -267,7 +267,7 @@ func (e *Engine) RunJob(ctx context.Context, job store.DiscoveryJob) error {
 		"neighbors", prog.NeighborsSeen,
 		"links", prog.LinksResolved)
 
-	return e.st.FinishDiscoveryJob(ctx, job.ID, store.DiscoveryDone, prog, "")
+	return e.st.FinishDiscoveryJob(ctx, job, store.DiscoveryDone, prog, "")
 }
 
 // probeLevel probes one depth level concurrently and returns neighbour management

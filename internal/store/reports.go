@@ -229,69 +229,72 @@ func (s *Store) DeleteReportDef(ctx context.Context, tenantID, id int64) error {
 	return nil
 }
 
-// DueReportDefs claims the definitions whose next run has come round.
+// StartDueReport takes the next definition whose time has come and records its run, or returns
+// false if there is none. The run is nil if the previous one is still going: that report is
+// left out this time.
 //
 // FOR UPDATE SKIP LOCKED and an immediate advance of next_run_at inside the same
 // transaction, so two collectors never run the same monthly report twice. Running it
 // twice is not harmless: the second run is a second piece of evidence with the same
 // name and window, and whoever reads the list later has to work out which figure was
 // quoted.
-func (s *Store) DueReportDefs(ctx context.Context, now time.Time, limit int) ([]model.ReportDef, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	rows, err := tx.Query(ctx, `
-		SELECT d.id
-		FROM report_defs d
-		WHERE d.enabled AND d.schedule <> 'off'
-		  AND d.next_run_at IS NOT NULL AND d.next_run_at <= $1
-		ORDER BY d.next_run_at
-		LIMIT $2
-		FOR UPDATE SKIP LOCKED`, now, limit)
-	if err != nil {
-		return nil, err
-	}
-	var ids []int64
-	for rows.Next() {
+//
+// One at a time, and the run in the same transaction, because a server that stops in between
+// would otherwise leave reports that are no longer due and that nobody has begun. With a run
+// there is something for Recover to find.
+func (s *Store) StartDueReport(ctx context.Context, now time.Time, node string) (model.ReportDef, *model.ReportRun, bool, error) {
+	var def model.ReportDef
+	var run *model.ReportRun
+	found := false
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
+		def, run, found = model.ReportDef{}, nil, false
 		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
+		err := tx.QueryRow(ctx, `
+			SELECT id FROM report_defs
+			 WHERE enabled AND schedule <> 'off' AND next_run_at <= $1
+			 ORDER BY next_run_at, id
+			 LIMIT 1
+			   FOR UPDATE SKIP LOCKED`, now).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
 		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(ids) == 0 {
-		return nil, tx.Commit(ctx)
-	}
-
-	var out []model.ReportDef
-	for _, id := range ids {
-		d, err := scanReportDef(tx.QueryRow(ctx, `
+		if err != nil {
+			return err
+		}
+		if def, err = scanReportDef(tx.QueryRow(ctx, `
 			SELECT `+reportDefColumns+`
 			FROM report_defs d
 			LEFT JOIN notify_channels c ON c.id = d.channel_id
-			WHERE d.id = $1`, id))
-		if err != nil {
-			return nil, err
+			WHERE d.id = $1`, id)); err != nil {
+			return err
 		}
-		next, ok := d.Schedule.Next(time.Now().UTC(), d.ScheduleHour)
-		if !ok {
-			continue
+		var next *time.Time
+		if at, ok := def.Schedule.Next(now, def.ScheduleHour); ok {
+			next = &at
 		}
 		if _, err := tx.Exec(ctx,
 			`UPDATE report_defs SET next_run_at = $2 WHERE id = $1`, id, next); err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, d)
+		found = true
+		busy, err := reportRunning(ctx, tx, def.TenantID, id)
+		if err != nil || busy {
+			return err
+		}
+		start, end := def.Period.Resolve(now)
+		r, err := startReportRun(ctx, tx, model.ReportRun{
+			TenantID: def.TenantID, DefID: &id, Name: def.Name, Kind: def.Kind,
+			Selector: def.Selector, Options: def.Options,
+			PeriodStart: start.UTC(), PeriodEnd: end.UTC(),
+			Trigger: "schedule", CreatedBy: "scheduler",
+		}, node)
+		run = &r
+		return err
+	})
+	if err != nil {
+		return def, nil, false, err
 	}
-	return out, tx.Commit(ctx)
+	return def, run, found, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -327,7 +330,12 @@ func scanReportRun(row pgx.Row) (model.ReportRun, error) {
 }
 
 // StartReportRun records that a report is being computed, before it is.
-func (s *Store) StartReportRun(ctx context.Context, r model.ReportRun) (model.ReportRun, error) {
+// node is the server that is going to compute it.
+func (s *Store) StartReportRun(ctx context.Context, r model.ReportRun, node string) (model.ReportRun, error) {
+	return startReportRun(ctx, s.pool, r, node)
+}
+
+func startReportRun(ctx context.Context, q rowQuerier, r model.ReportRun, node string) (model.ReportRun, error) {
 	sel, err := json.Marshal(r.Selector)
 	if err != nil {
 		return r, err
@@ -337,13 +345,13 @@ func (s *Store) StartReportRun(ctx context.Context, r model.ReportRun) (model.Re
 		return r, err
 	}
 	var id int64
-	err = s.pool.QueryRow(ctx, `
+	err = q.QueryRow(ctx, `
 		INSERT INTO report_runs (tenant_id, def_id, name, kind, selector, options,
-			period_start, period_end, state, trigger, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',$9,$10)
+			period_start, period_end, state, trigger, created_by, node)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',$9,$10,$11)
 		RETURNING id`,
 		r.TenantID, r.DefID, r.Name, r.Kind, sel, opts,
-		r.PeriodStart, r.PeriodEnd, r.Trigger, r.CreatedBy).Scan(&id)
+		r.PeriodStart, r.PeriodEnd, r.Trigger, r.CreatedBy, node).Scan(&id)
 	if err != nil {
 		return r, err
 	}
@@ -352,7 +360,9 @@ func (s *Store) StartReportRun(ctx context.Context, r model.ReportRun) (model.Re
 	return r, nil
 }
 
-// FinishReportRun completes a run, successfully or otherwise.
+// FinishReportRun completes a run, successfully or otherwise. It may be asked again when it is
+// not known whether the first answer got lost. ErrNotFound says that the run was ended in
+// another way, or deleted.
 func (s *Store) FinishReportRun(ctx context.Context, tenantID, id int64,
 	summary map[string]any, rowCount int, runErr error) error {
 
@@ -373,15 +383,58 @@ func (s *Store) FinishReportRun(ctx context.Context, tenantID, id int64,
 		SET state = $3, finished_at = now(),
 		    duration_ms = GREATEST(0, (EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::int),
 		    error = $4, summary = $5, row_count = $6
-		WHERE tenant_id = $1 AND id = $2`,
+		WHERE tenant_id = $1 AND id = $2 AND state = 'running'`,
 		tenantID, id, state, msg, summ, rowCount)
 	if err != nil {
 		return err
 	}
 	if ct.RowsAffected() == 0 {
-		return ErrNotFound
+		return endedAs(ctx, s.pool, tenantID, id, state)
 	}
 	return nil
+}
+
+// endedAs is what to answer about a run that is not running: nothing, if it has ended the way
+// it was meant to.
+func endedAs(ctx context.Context, q rowQuerier, tenantID, id int64, state model.ReportRunState) error {
+	var is model.ReportRunState
+	err := q.QueryRow(ctx, `SELECT state FROM report_runs WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&is)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && is != state {
+		return ErrNotFound
+	}
+	return err
+}
+
+// InterruptReportRun ends a run that its server could not go on with, through no fault of the
+// report. A scheduled one is made due again, on the terms on which Recover does that for a
+// server that is gone. It may be asked again, as FinishReportRun may.
+func (s *Store) InterruptReportRun(ctx context.Context, tenantID, id int64, why string) error {
+	return s.InTx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE report_runs SET state = 'failed', finished_at = now(), abandoned = TRUE, error = $3
+			 WHERE tenant_id = $1 AND id = $2 AND state = 'running'`, tenantID, id, truncateError(why, 500))
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return endedAs(ctx, tx, tenantID, id, model.RunFailed)
+		}
+		return repeatAbandonedReports(ctx, tx)
+	})
+}
+
+// repeatAbandonedReports makes the scheduled reports due again that have been abandoned in this
+// transaction. Once more, and not again after that: it may be the report that stops the server.
+func repeatAbandonedReports(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE report_defs d SET next_run_at = now()
+		 WHERE d.enabled AND d.schedule <> 'off'
+		   AND 1 = (SELECT count(*) FROM report_runs r
+		             WHERE r.def_id = d.id AND r.abandoned AND r.trigger = 'schedule'
+		               AND r.started_at > now() - interval '20 hours')
+		   AND EXISTS (SELECT 1 FROM report_runs r
+		             WHERE r.def_id = d.id AND r.abandoned AND r.trigger = 'schedule' AND r.finished_at = now())`)
+	return err
 }
 
 func truncateError(s string, max int) string {
@@ -617,8 +670,12 @@ var ErrReportBusy = errors.New("this report is already running")
 
 // ReportRunning reports whether a definition has a run in progress.
 func (s *Store) ReportRunning(ctx context.Context, tenantID, defID int64) (bool, error) {
+	return reportRunning(ctx, s.pool, tenantID, defID)
+}
+
+func reportRunning(ctx context.Context, q rowQuerier, tenantID, defID int64) (bool, error) {
 	var n int
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT count(*) FROM report_runs
 		WHERE tenant_id = $1 AND def_id = $2 AND state = 'running'
 		  AND started_at > now() - interval '1 hour'`,

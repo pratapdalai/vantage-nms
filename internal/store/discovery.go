@@ -52,6 +52,9 @@ type DiscoveryJob struct {
 	CreatedAt     time.Time         `json:"created_at"`
 	StartedAt     *time.Time        `json:"started_at,omitempty"`
 	FinishedAt    *time.Time        `json:"finished_at,omitempty"`
+
+	// ClaimedBy is the server that is working on it, or did.
+	ClaimedBy string `json:"-"`
 }
 
 const jobCols = `id, tenant_id, name, seeds, credential_ids, site_id, max_depth,
@@ -94,45 +97,59 @@ func (s *Store) CreateDiscoveryJob(ctx context.Context, j DiscoveryJob) (Discove
 	return scanJob(row)
 }
 
+// ReleaseOwnDiscovery gives up a job that this worker has claimed and is not working on: it
+// could not record how it ended.
+func (s *Store) ReleaseOwnDiscovery(ctx context.Context, worker string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE discovery_jobs SET
+			state = CASE WHEN claims >= $2 THEN 'failed' ELSE 'pending' END,
+			finished_at = CASE WHEN claims >= $2 THEN now() END,
+			error = CASE WHEN claims >= $2 THEN 'The outcome of this discovery could not be recorded.' ELSE '' END
+		 WHERE state = 'running' AND claimed_by = $1`, worker, maxDiscoveryClaims)
+	return err
+}
+
 // ClaimNextDiscoveryJob atomically takes the oldest pending job.
 //
 // SKIP LOCKED means several server replicas can run this concurrently without ever
 // handing the same job to two workers.
-func (s *Store) ClaimNextDiscoveryJob(ctx context.Context) (DiscoveryJob, error) {
+func (s *Store) ClaimNextDiscoveryJob(ctx context.Context, worker string) (DiscoveryJob, error) {
 	row := s.pool.QueryRow(ctx, `
-		UPDATE discovery_jobs SET state='running', started_at=now()
+		UPDATE discovery_jobs SET state='running', started_at=now(), claimed_by=$1, claims=claims+1
 		WHERE id = (
 			SELECT id FROM discovery_jobs WHERE state='pending'
 			ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1
 		)
-		RETURNING `+jobCols)
+		RETURNING `+jobCols, worker)
 	j, err := scanJob(row)
+	j.ClaimedBy = worker
 	if errors.Is(err, pgx.ErrNoRows) {
 		return j, ErrNotFound
 	}
 	return j, err
 }
 
-// UpdateDiscoveryProgress publishes live progress.
-func (s *Store) UpdateDiscoveryProgress(ctx context.Context, id int64, p DiscoveryProgress) error {
+// UpdateDiscoveryProgress publishes live progress. A server the job has been taken from has
+// nothing to say about it any more.
+func (s *Store) UpdateDiscoveryProgress(ctx context.Context, j DiscoveryJob, p DiscoveryProgress) error {
 	prog, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
 	_, err = s.pool.Exec(ctx,
-		`UPDATE discovery_jobs SET progress=$2 WHERE id=$1`, id, prog)
+		`UPDATE discovery_jobs SET progress=$2 WHERE id=$1 AND state='running' AND claimed_by=$3`, j.ID, prog, j.ClaimedBy)
 	return err
 }
 
 // FinishDiscoveryJob records terminal state.
-func (s *Store) FinishDiscoveryJob(ctx context.Context, id int64, state DiscoveryState, p DiscoveryProgress, errMsg string) error {
+func (s *Store) FinishDiscoveryJob(ctx context.Context, j DiscoveryJob, state DiscoveryState, p DiscoveryProgress, errMsg string) error {
 	prog, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
 	_, err = s.pool.Exec(ctx, `
 		UPDATE discovery_jobs SET state=$2, progress=$3, error=$4, finished_at=now()
-		WHERE id=$1`, id, string(state), prog, errMsg)
+		WHERE id=$1 AND state='running' AND claimed_by=$5`, j.ID, string(state), prog, errMsg, j.ClaimedBy)
 	return err
 }
 
@@ -169,16 +186,4 @@ func (s *Store) ListDiscoveryJobs(ctx context.Context, tenantID int64, limit int
 		out = append(out, j)
 	}
 	return out, rows.Err()
-}
-
-// RequeueStaleDiscoveryJobs returns jobs orphaned by a server restart to pending.
-func (s *Store) RequeueStaleDiscoveryJobs(ctx context.Context, olderThan time.Duration) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE discovery_jobs SET state='pending', started_at=NULL
-		WHERE state='running' AND started_at < now() - $1::interval`,
-		olderThan.String())
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
 }

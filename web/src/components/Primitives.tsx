@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { cloneElement, isValidElement, useId, type ReactElement, type ReactNode } from 'react'
 
 export function Card({
   title, actions, note, children, bodyless,
@@ -100,6 +100,8 @@ export function Spinner({ label }: { label?: string }) {
   )
 }
 
+// The label belongs to the control, so that a click on it lands there and a screen reader
+// says it. What is not a single control, such as a row of them, is a group with that name.
 export function Field({
   label, hint, children,
 }: {
@@ -107,11 +109,24 @@ export function Field({
   hint?: ReactNode
   children: ReactNode
 }) {
+  const id = useId()
+  const hintId = hint ? `${id}-hint` : undefined
+  if (isValidElement(children) && typeof children.type === 'string' && ['input', 'select', 'textarea'].includes(children.type)) {
+    const control = children as ReactElement<{ id?: string; 'aria-describedby'?: string }>
+    const controlId = control.props.id ?? id
+    return (
+      <div className="field">
+        <label htmlFor={controlId}>{label}</label>
+        {cloneElement(control, { id: controlId, 'aria-describedby': control.props['aria-describedby'] ?? hintId })}
+        {hint && <div className="field-hint" id={hintId}>{hint}</div>}
+      </div>
+    )
+  }
   return (
-    <div className="field">
-      <label>{label}</label>
+    <div className="field" role="group" aria-labelledby={id} aria-describedby={hintId}>
+      <label id={id}>{label}</label>
       {children}
-      {hint && <div className="field-hint">{hint}</div>}
+      {hint && <div className="field-hint" id={hintId}>{hint}</div>}
     </div>
   )
 }

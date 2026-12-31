@@ -21,7 +21,11 @@ Minimum supported PostgreSQL: 14 (range partitioning, `gen_random_uuid`, GiST on
 ## 2. Configure
 
 Copy `deploy/vantage.example.yaml` and edit, or set environment variables only —
-every key has a `VANTAGE_*` override and environment always wins.
+every key has a `VANTAGE_*` override and environment always wins. The name follows from the
+key: `poller.batch_size` is `VANTAGE_POLLER_BATCH_SIZE`, and a list is written with commas
+between its entries. The one exception is `trap.v3_users`, which only the file can hold. A
+value that cannot be read keeps the server from starting; a variable or a key that is not a
+setting does nothing, and the log names it at the start.
 
 The two that matter on a first run:
 
@@ -39,11 +43,13 @@ vantaged -config /etc/vantage/vantage.yaml
 On start it will:
 
 1. Apply migrations transactionally, tracking them in `schema_migrations`.
-2. Pre-create daily metric partitions, and daily event partitions if either push
-   listener is enabled.
+2. Pre-create the daily partitions for metrics, events and flow data, whether or not the
+   listeners are enabled.
 3. Generate a key-encryption key at `key_file` if none exists — **back this file up**.
    Without it every stored device credential is unreadable and every device has to
-   be re-credentialled by hand. It logs loudly when it generates one.
+   be re-credentialled by hand. It logs loudly when it generates one. If the database
+   already holds something sealed with a key and the file is missing or a different one, it
+   refuses to start instead.
 4. Create the bootstrap admin if the users table is empty.
 5. Start the poller, the alerting engine, the discovery worker, the HTTP server, and
    the syslog, trap and flow listeners if they are enabled — they are not, by default.
@@ -455,8 +461,8 @@ measured even where a date was not. The run's summary publishes how many times i
 declined; that number is what makes the dates it did give worth reading.
 
 **Scheduling.** `reporting.enabled` turns the scheduler on. It gates only whether reports
-run themselves — running one by hand always works, on every node. Turn it on for exactly
-one node, or two will compute the same monthly report and announce it twice. Weekly runs
+run themselves — running one by hand always works, on every server. It can be on for all of
+several servers, since one of them at a time does it. Weekly runs
 on a Monday and monthly on the 1st, at the hour set on the report, in UTC. **A missed
 window is not caught up**: a monthly report whose night the server spent down is simply
 not produced, because computing November's report in the middle of December and sending
@@ -622,7 +628,7 @@ into a device as somebody's password.
 |---|---|
 | `push.max_devices` | the most devices one change may cover. The real limit is how many plans a person will read before approving, which is well under a hundred. |
 | `options.concurrency` | devices at a time, **1** by default. Across an estate that shares a path, the twentieth device is being changed through a network the first nineteen have just altered. |
-| `options.canary` | stop after N devices and wait for somebody to look at the network. |
+| `options.canary` | change no more than N devices, then wait for somebody to look at the network. That it waits is announced, and so is how the change ended. |
 | `options.confirm_minutes` | how long the device waits before undoing it. |
 | `push.announce_channel` | a channel name; every finished change is announced there with what verified and what did not. Paging channels are refused. |
 | `retention.push_days` | **1095**, the longest in the file. This is the only record of who changed a network and what they changed it to, and an audit asking that question is asking about last year. |
@@ -861,30 +867,270 @@ both directions of a conversation into one NetFlow v9 record, as fields 1 and 23
 second is not read, because on routers it is the same traffic once more. Use a template
 with one direction in each record.
 
-## Scaling out
+## 13. Signing in with a company account
 
-The binary is stateless. Run more of it against the same database:
+People can sign in through an identity provider that speaks **OpenID Connect**: Microsoft
+Entra ID, Okta, Google Workspace, Keycloak, Auth0, Ping, ADFS and most others. **Single
+sign-on** in the menu (administrators only) has the whole of it; nothing goes into the
+configuration file.
 
-- Discovery jobs are claimed with `FOR UPDATE SKIP LOCKED`, so replicas never
-  double-claim a job, and stale claims are requeued on start.
-- `VANTAGE_POLLER_ENABLED=false` makes an API-only node — useful for putting the UI
-  in a DMZ while collectors sit inside.
-- `VANTAGE_ALERTING_ENABLED=false` keeps exactly one evaluator when you run several
-  collectors.
-- `VANTAGE_REPORTING_ENABLED` belongs on exactly one node for the same reason, and for
-  one more: two schedulers would compute the same monthly report twice and announce it
-  twice. Reports can still be run by hand on every node, including API-only ones.
-- Compliance may run on every node. One at a time evaluates a policy, and one edited on an
-  API-only node is evaluated by whichever node gets to it first.
-- The listeners are per-process, so several nodes can each hold port 514 on their own
-  address and write to the same `events` table. Per-sender rate limiting is also
-  per-process, which means a sender reaching two nodes gets two budgets — point each
-  device at one node, or put a load balancer in front that keeps a source on one node.
-  For flow data that is a requirement and not advice: NetFlow v9 and IPFIX describe their
-  records in separate datagrams, and a node that did not get the description cannot read
-  the data. Each node stores the descriptions it has and reads them when it starts, so a
-  restart loses nothing but what arrives during it. A node that takes over while it is
-  running keeps the data until the device repeats the description, for half an hour at most.
+1. Enter the **address of this product**, exactly as people type it into a browser. The
+   provider sends them back there, so it is not the address of one server behind a load
+   balancer.
+2. Add a provider. Give it a short name first: the page then shows the **redirect address**
+   to register at the provider, `https://<address>/api/v1/auth/sso/<short name>/callback`.
+   The provider gives you a client ID and a secret in return.
+3. Enter the **issuer**, the client ID and the secret.
+4. Decide **what people may do**. Either name the provider's groups and the role each gives:
+   they then decide at every sign-in, and whoever leaves the group loses the role. Or leave
+   the list empty, and roles are managed under Accounts; you then choose a role under
+   *Everybody else* for new people, or untick *Get an account when they first sign in*.
+5. Press **Check the provider**. It needs the form filled in as far as this, reads the
+   provider's own description and says what does not fit.
+6. Switch it on. The sign-in page gets a button.
+
+Once people have signed in through a provider, its issuer and client ID are fixed, because it
+knows them only under those. To move to another, add it as a second provider: people are
+matched by address there, once, like the first time.
+
+| Provider | Issuer | Groups |
+|---|---|---|
+| Entra ID | `https://login.microsoftonline.com/<tenant id>/v2.0` | add the *groups* claim to the token; it carries object IDs, not names |
+| Okta | `https://<company>.okta.com` or your authorization server | add a *groups* claim, and the scope `groups` |
+| Google | `https://accounts.google.com` | none in the token; use mail domains and a role for everybody else |
+| Keycloak | `https://<host>/realms/<realm>` | a group mapper, or the claim `realm_access.roles` |
+| Auth0 | `https://<tenant>.auth0.com/`, **with** the slash at the end | a claim added by an action |
+
+**Who gets which account.** The first time, somebody is matched to an account by email
+address, and only if the provider says that it has verified the address. That holds as well
+for an account that an administrator added beforehand as *Through the identity provider*. A
+break-glass account is never matched. Without an account, one is made if the provider is
+allowed to. After that people are recognised by the provider's own identifier and never by
+address again, so an address that is given to somebody else does not carry the old account
+with it. Entra ID does not say that it has verified addresses, so nobody can be matched or
+added there until the switch *Trust addresses the provider does not call verified* is on; use
+it only where the provider's administrator alone decides them.
+
+**Requiring it.** The page can switch passwords off for everybody. It takes two
+administrators. One is **break-glass**: its password goes on working on the day the provider
+does not, and it cannot sign in through the provider. The first account made at installation
+is one already; others are marked under Accounts. The other signs in through the provider and
+presses *Require single sign-on* from that session, which shows that it works. The switch is
+refused without either. Each use of a break-glass account while single sign-on is required is
+in the audit log.
+
+**Scripts.** There are no API tokens or service accounts yet. A script signs in with an
+address and a password as a person does, and once single sign-on is required only a
+break-glass account can do that, which has to be an administrator. If scripts read from the
+API, weigh that before requiring single sign-on: each of their runs then appears in the audit
+log as a use of the emergency account.
+
+**When somebody leaves.** The provider is asked at sign-in and not in between, so disabling
+somebody there ends their access here when the session does: after 8 hours at most, unless
+the provider is given another length. To end it at once, disable the account under Accounts.
+
+**If a mistake shuts everybody out.** An administrator whom the provider's groups or allowed
+domains turn away does not count as one who can sign in. If a wrong group name shuts out all of
+them, the last one to try is let in and can correct it.
+
+**Failed sign-ins** are limited with and without single sign-on. After ten wrong passwords for
+an account from one address, that address has to wait before it tries that account again: five
+seconds, then twice as long each time, up to a quarter of an hour. While an account or an
+address collects many failures within an hour, three tries or one are free instead of ten.
+Somebody who has to wait can sign in from another address, or an administrator sets a new
+password for them, which ends the wait. All servers count together, and the audit log says when
+a limit is reached.
+
+This tells people apart by their address, so behind a load balancer or a reverse proxy it needs
+`server.trusted_proxies` (section 14, step 5). Without that everybody has the address of the
+proxy, and a stranger who keeps typing wrong passwords for an administrator makes that
+administrator wait as well. Whoever is caught in this can connect to the server directly, past
+the proxy, or sign in through the provider.
+
+**HTTPS.** If the public address is an `https://` one, or a proxy named in
+`server.trusted_proxies` says that a request came over HTTPS, the session cookie is only sent
+over HTTPS, so have the load balancer redirect plain HTTP on that host.
+
+What it does not do: SAML, SCIM, signing out of the provider, a second factor of its own
+(that is the provider's business), and reaching a provider through an HTTP proxy.
+
+### Settings worth knowing
+
+| Setting | |
+|---|---|
+| `sso.ca_file` | A PEM file with your own certificate authority, for a provider with an internal certificate. |
+| `sso.allow_hosts` | Providers that may speak plain HTTP or be on this machine. For a trial only. |
+
+## 14. Running several servers
+
+One server is enough for most estates, and nothing here has to be done for it. Two or more on
+one database share the work and take over from each other. There is no cluster software and no
+port between them: they meet in the database.
+
+### Setting it up
+
+1. Install the same version on each machine, with the same configuration.
+2. **Copy the key file** (`key_file`) from the first server to every other one. The secret that
+   sessions are signed with needs no copying: it is in the database, sealed with that key.
+   (If you do set `session_secret`, it has to be the same everywhere.) With `-driver-dir`, copy
+   that directory as well, or devices are polled differently by each server.
+   A server that has no key file or another one refuses to start and says so. It would
+   otherwise look healthy and report every device as unreachable, because it could not read
+   their credentials.
+3. Give each a name of its own with `cluster.node_name`, if the host name does not do.
+4. Put a load balancer in front, and have it ask `GET /api/v1/ready` of each server. Any
+   server can answer any request, so sessions need not stick to one.
+5. Name the load balancer's address in `server.trusted_proxies`, the same on every server, and
+   have it set `X-Forwarded-For` and `X-Forwarded-Proto`. Without this everybody is recorded in
+   the audit log, and counted for failed sign-ins, under the address of the load balancer. The
+   headers are ignored from everybody who is not named, and the log says so once. This holds
+   for a single server behind a reverse proxy as well. `X-Real-IP` is not read any more.
+
+`deploy/docker-compose.ha.yml` has two servers behind HAProxy on one host. It shows how the
+parts fit; for real use each belongs on a machine of its own.
+
+**Servers** in the menu lists them, what each does at the moment, and what is wrong with
+them together: a server that was lost and which of its work nobody does now, different
+versions, key files or session secrets, clocks that disagree, an older version that is still
+running, and settings that have to agree and do not. Everybody who is signed in sees the
+serious ones in a banner on every page. A lost server whose work has all been taken over is
+one of those for six hours, and after that only on the Servers page, since it may have been
+retired. A server that was stopped in the ordinary way is not reported as missing. Servers
+that were started, lost and back again are in the audit log.
+
+These settings have to be the same everywhere, and a difference is shown once all servers run
+the same version: everything under `retention`, `flow.keep_per_hour`, the rules under
+`alerting`, `notify`, `backup`, `push` and `sso`, `notify.base_url`,
+`cluster.announce_channel`, `compliance.max_config_age`, `server.trusted_proxies` and the
+files in `-driver-dir`. `push.timeout` has to agree also on servers that do not apply changes.
+How many workers a server has, how often it looks and which listeners it runs is its own
+affair.
+
+### What happens when one stops
+
+| Work | Shared how | When a server is lost |
+|---|---|---|
+| Polling | each device belongs to one server | the others take its devices over |
+| Alerts, scheduled reports, housekeeping | one server at a time | another one takes it up |
+| Discovery, backups, notifications | whoever is free takes the next | goes back into the queue |
+| Reports run by hand | the server that was asked | marked failed; run it again |
+| Configuration changes | one server for each change | another one ends it, see below |
+| The UI and API | all | the load balancer stops asking it |
+
+A server is taken for lost when it has been silent for `cluster.dead_after`, 20 seconds. If it
+was the one that looks for lost servers, what it had claimed is handed back half a minute
+after that: whoever takes this over first gives all the others time to report. A server
+that is stopped in the ordinary way hands its work over at once, but first finishes what cannot be
+left half done: the message it is sending, for up to 40 seconds, and the device whose
+configuration it is changing, for up to `push.timeout`. Give it a minute to stop before it is
+killed, and where `push` is on, `push.timeout` and a minute, which is 11 minutes unless told
+otherwise. `cluster.shutdown_delay` comes on top. It takes that long only while a change is
+under way. Both compose files allow 12 minutes; in a systemd unit this is `TimeoutStopSec`, and
+in Kubernetes `terminationGracePeriodSeconds`. After a takeover, the first
+poll of an interface has no rate, since a rate takes two readings by the same server.
+
+**A configuration change** is the one thing that is not simply tried again. The device that was
+being changed when the server died is marked *unverified*, because nobody knows how far it
+got, and is not touched again. If the change is set to stop at the first device that fails,
+which is the default, the remaining devices are then skipped. Otherwise another server does
+them. Either way this waits until the lost server could not still be at work, and the change
+as a whole ends as *partial*. If the device had a revert timer, it puts its old configuration
+back by itself. A change that has been cancelled cannot be deleted while the outcome for one
+of its devices is still to be recorded. If no server that is running has `push` switched on, a
+change whose planning was cut short is given up after a quarter of an hour, and has to be
+asked for again.
+
+A scheduled report that was cut short by a server or by the database is run once more. One
+that took longer than `reporting.timeout` says so and is not repeated before its next date.
+
+**Alerts** can be acknowledged and closed on any server, also on one that delivers no
+notifications. If a server stops at the moment at which an alert ends, the message about that
+is not lost: any server that delivers notifications finds it at its next cycle. It looks back
+as far as `notify.reconcile_window`, two hours.
+
+`cluster.announce_channel` names a notification channel that is told when a server is lost and
+when it is back.
+
+### What stays yours
+
+- **The database is one thing.** Vantage does not replicate it. For no single point of
+  failure, run PostgreSQL with a standby and something that promotes it (Patroni,
+  repmgr, or a managed service), and list both:
+  `postgres://vantage:...@db1:5432,db2:5432/vantage?target_session_attrs=read-write`. The
+  servers find the new primary by themselves. With asynchronous replication, whatever the old
+  one had not passed on is gone; use synchronous replication if that matters to you.
+  Events received while the database is away are kept for up to two minutes.
+- **Every server that polls has to reach every device** and be allowed by its access lists.
+  There is no assignment of sites to servers. One that loses sight of most of its devices
+  leaves polling to the others for five minutes at a time, and comes back when a few of the devices
+  that the others can see answer it again.
+- **Syslog, traps and flow data arrive at an address**, and a device sends to the one it was
+  given. Give devices two receivers where they can have them (each event is then stored
+  twice), or an address that moves with the servers (keepalived, or a UDP load balancer that
+  keeps each sender on one server). For flow data the last is a requirement: NetFlow v9 and
+  IPFIX describe their records in separate datagrams, and a server without the description
+  cannot read the data. One that takes over keeps the data until the device repeats the
+  description, for half an hour at most. Rate limits per sender are counted by each server.
+- **Connections.** Each server opens up to 18 to the database. PostgreSQL allows 100 unless
+  told otherwise.
+
+### Parts on their own
+
+What a server does can differ. For one with only the UI and API, such as one in a DMZ, turn
+off `poller`, `alerting`, `discovery`, `backup`, `push`, `notify`, `reporting` and the syslog,
+trap and flow listeners. `compliance` reads only the database and can stay on. A change
+approved there is applied by a server that has `push` on, and a test message is sent by one
+that has `notify` on. A backup asked for by hand and the planning of a change are done by the
+server that receives the request, so ask for those on a server that reaches the devices. For
+reports and alerts there
+is no longer any need to choose the one server that does them: leave them on everywhere, and
+one at a time will.
+
+### Upgrading
+
+**From a version without the Servers page**, stop the old server before the first new one is
+started. It knows nothing of other servers: while it runs beside a new one, every device is
+polled twice. The Servers page says so if one is
+still running. Work that the old server was cut off from is taken up again, but not at once: a
+configuration change after three times `push.timeout`, half an hour unless told otherwise,
+and a discovery after an hour, because nothing in the database says that such a server has
+stopped. The file `<key_file>.session` is no longer needed, since what it holds is now in the
+database. Delete it once you are sure that you will not go back: whoever reads it can sign in
+as anybody. Going back to the old version works, but it does not know that single sign-on is
+required, and accepts passwords again.
+
+If there is a load balancer or a reverse proxy in front, with a single server too, set
+`server.trusted_proxies` **before** the first start of the new version, and have the proxy send
+`X-Forwarded-For` and `X-Forwarded-Proto` (step 5 above). The old version believed these headers
+from anybody, and `X-Real-IP` as well, which is not read any more. Without the setting everybody
+shares the address of the proxy, in the audit log and for the limit on wrong passwords.
+
+**After that**, replace one server at a time, best while no configuration change is being
+applied, since a server finishes the device in hand before it stops. The first to start with the new version changes the database, and
+the others wait for it if they start at the same moment. The rest go on running the old version until
+their turn. Read the release notes first: a release that does not allow this says so. Set `cluster.shutdown_delay`
+to a little more than the load balancer takes to notice, so that nobody's request
+meets a server that has just gone. Take a database dump before, as for any upgrade.
+
+### If the key is lost
+
+Start **one** server once with `VANTAGE_NEW_KEY=true`. It takes the key file it has, or makes
+one, and everybody has to sign in again. What was sealed with the old key cannot be read from then on:
+credentials, channel secrets and the client secrets of identity providers have to be entered
+again, and configurations stored so far cannot be restored. The same start repairs an
+installation that lost its key under an older version and has not been able to back up
+configurations since. Secrets in configurations look
+changed once in the next backup. Remove the setting afterwards.
+
+### Settings worth knowing
+
+| Setting | |
+|---|---|
+| `cluster.node_name` | The host's name if empty. |
+| `cluster.heartbeat` | **5s**, how often a server reports. |
+| `cluster.dead_after` | **20s**, at least three times the heartbeat. Shorter takes over sooner, and for nothing when the database is slow. |
+| `cluster.shutdown_delay` | **0**. How long a stopping server still answers while `/ready` already says no. |
+| `cluster.announce_channel` | Empty: nobody is told. |
 
 ## Operational notes
 

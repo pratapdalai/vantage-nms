@@ -74,8 +74,8 @@ export function ChangesPage({ user }: { user: User }) {
 
       {caps && !caps.enabled && (
         <Banner tone="warn">
-          Configuration push is switched off on this node, so a change can be planned and
-          reviewed but not applied. Set <code>push.enabled</code> to turn it on.
+          No running server applies configuration changes, so one can be planned and
+          reviewed but not applied. Set <code>push.enabled</code> on at least one.
         </Banner>
       )}
 
@@ -639,7 +639,7 @@ function Scope({
           ? 'Nothing is in scope. Either no device matches, or none of the ones that do '
             + 'are on a platform this build writes to.'
           : `${inScope.length} device${inScope.length === 1 ? '' : 's'} will be written to`}
-        {over && ` — this node's limit is ${max}, so the change will be refused.`}
+        {over && ` — the limit is ${max}, so the change will be refused.`}
       </p>
 
       {unwritable.length > 0 && (

@@ -36,6 +36,10 @@
 
 set -uo pipefail
 
+# Every run brings a key of its own to a database that may have seen another, and starts
+# servers one after the other that must not wait for the last one to be given up.
+export VANTAGE_NEW_KEY=true VANTAGE_CLUSTER_HEARTBEAT=500ms VANTAGE_CLUSTER_DEAD_AFTER=2s
+
 BIN="${BIN:-./bin/vantaged.exe}"
 [ -x "$BIN" ] || BIN=./bin/vantaged
 SIMNET="${SIMNET:-./bin/vantage-simnet.exe}"
@@ -211,13 +215,13 @@ sql "DELETE FROM notify_channels WHERE name LIKE '${MARK}%'" >/dev/null
 sql "TRUNCATE alerts, incidents RESTART IDENTITY CASCADE" >/dev/null
 
 VANTAGE_LISTEN=":${PORT}" \
+VANTAGE_KEY_FILE="${SCRATCH}/kek.key" \
 VANTAGE_LOG_LEVEL=debug \
 VANTAGE_POLLER_ENABLED=false \
 VANTAGE_DISCOVERY_ENABLED=false \
 VANTAGE_ALERTING_INTERVAL="${CYCLE}s" \
 VANTAGE_SYSLOG_ENABLED=true \
 VANTAGE_SYSLOG_LISTEN=":${SYSLOG_PORT}" \
-VANTAGE_SYSLOG_ACCEPT_UNKNOWN=true \
 VANTAGE_NOTIFY_ENABLED=true \
 VANTAGE_NOTIFY_TICK="${TICK}s" \
 VANTAGE_NOTIFY_BASE_URL="http://127.0.0.1:${PORT}" \
@@ -1206,7 +1210,11 @@ fi
 
 # Close the alert by hand -- the only thing that will ever close an alert whose rule
 # clears manually -- and check the resolve closes the same incident.
-PD_ALERT="$(sql "SELECT id FROM alerts WHERE state = 'firing' ORDER BY id DESC LIMIT 1")"
+# That one and not the newest: the simulated devices may have raised another since.
+PD_ALERT="$(printf '%s' "$PD_KEY" | grep -oE '[0-9]+$')"
+[ -n "$PD_ALERT" ] || PD_ALERT="$(sql "SELECT id FROM alerts WHERE state = 'firing' ORDER BY id DESC LIMIT 1")"
+OTHERS="$(sql "SELECT string_agg(summary, '; ') FROM alerts WHERE state = 'firing' AND id <> ${PD_ALERT:-0}")"
+[ -n "$OTHERS" ] && note "also firing: ${OTHERS}"
 : > "$SINK_OUT"
 req POST "/alerts/${PD_ALERT}/close" '{}'
 expect "closes the alert by hand" 200

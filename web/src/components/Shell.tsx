@@ -1,6 +1,7 @@
-import { NavLink, useLocation } from 'react-router-dom'
-import type { ReactNode } from 'react'
+import { Link, NavLink, useLocation } from 'react-router-dom'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { User } from '../lib/api'
+import { Banner } from './Primitives'
 
 type NavItem = {
   to: string
@@ -56,24 +57,31 @@ const nav: { group: string; items: NavItem[] }[] = [
     // admin-only -- and hidden here as well as refused by the API, because a nav entry
     // that always answers 403 teaches people the product is broken.
     { to: '/accounts', label: 'Accounts', glyph: '⚇', adminOnly: true },
+    { to: '/sign-on', label: 'Single sign-on', glyph: '⚿', adminOnly: true },
     { to: '/audit', label: 'Audit log', glyph: '◷', adminOnly: true },
+    { to: '/servers', label: 'Servers', glyph: '▤' },
     { to: '/settings', label: 'Settings', glyph: '⚙' },
   ]},
 ]
 
 export function Shell({
-  user, openAlerts, criticalAlerts, openIncidents, onLogout, onToggleTheme, theme, children,
+  user, openAlerts, criticalAlerts, openIncidents, trouble, onLogout, onToggleTheme, theme, children,
 }: {
   user: User
   openAlerts: number
   criticalAlerts: number
   openIncidents: number
+  trouble: string[]
   onLogout: () => void
   onToggleTheme: () => void
   theme: 'dark' | 'light'
   children: ReactNode
 }) {
   const loc = useLocation()
+  // Only a narrow window has a button for this. A page that was chosen closes the menu, or it
+  // would lie on top of what was asked for.
+  const [menuOpen, setMenuOpen] = useState(false)
+  useEffect(() => setMenuOpen(false), [loc.pathname])
   const title =
     nav.flatMap((g) => g.items).find((i) =>
       i.end ? loc.pathname === i.to : loc.pathname.startsWith(i.to),
@@ -81,7 +89,7 @@ export function Shell({
 
   return (
     <div className="shell">
-      <aside className="sidebar">
+      <aside className={`sidebar${menuOpen ? ' open' : ''}`} id="menu">
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">V</div>
           <div>
@@ -125,19 +133,36 @@ export function Shell({
 
       <div className="main">
         <header className="topbar">
+          <button
+            className="btn btn-sm menu-btn" aria-label="Menu" aria-expanded={menuOpen} aria-controls="menu"
+            onClick={() => setMenuOpen((o) => !o)}
+          >
+            ☰
+          </button>
           <h1>{title}</h1>
           <div className="topbar-actions">
             <button
               className="btn btn-sm"
               onClick={onToggleTheme}
               title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
             >
               {theme === 'dark' ? '☀' : '☾'}
             </button>
             <button className="btn btn-sm" onClick={onLogout}>Sign out</button>
           </div>
         </header>
-        <main className="content">{children}</main>
+        <main className="content">
+          {trouble.length > 0 && !loc.pathname.startsWith('/servers') && (
+            <div style={{ marginBottom: 16 }}>
+              <Banner tone="error">
+                {trouble[0]}{trouble.length > 1 && ` And ${trouble.length - 1} more.`}{' '}
+                <Link to="/servers">See the servers</Link>
+              </Banner>
+            </div>
+          )}
+          {children}
+        </main>
       </div>
     </div>
   )

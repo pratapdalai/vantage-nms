@@ -183,11 +183,7 @@ func doHTTP(ctx context.Context, g Guard, timeout time.Duration, req *http.Reque
 				Retryable: false,
 			}
 		}
-		return Result{
-			Outcome:   model.DeliveryRetrying,
-			Err:       err,
-			Retryable: !errors.Is(err, context.Canceled),
-		}
+		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true}
 	}
 	defer resp.Body.Close()
 

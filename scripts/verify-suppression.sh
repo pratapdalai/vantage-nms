@@ -18,6 +18,10 @@
 
 set -uo pipefail
 
+# Every run brings a key of its own to a database that may have seen another, and starts
+# servers one after the other that must not wait for the last one to be given up.
+export VANTAGE_NEW_KEY=true VANTAGE_CLUSTER_HEARTBEAT=500ms VANTAGE_CLUSTER_DEAD_AFTER=2s
+
 BIN="${BIN:-./bin/vantaged.exe}"
 [ -x "$BIN" ] || BIN=./bin/vantaged
 PSQL="${PSQL:-psql}"

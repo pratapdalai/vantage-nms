@@ -76,7 +76,7 @@ func (s *Server) handleReportCatalog(w http.ResponseWriter, r *http.Request) {
 		"periods":           periods,
 		"schedules":         model.ReportSchedules,
 		"capacity_metrics":  model.CapacityMetrics,
-		"scheduler_running": s.d.Reports != nil && s.d.Reports.Enabled(),
+		"scheduler_running": s.servers(r).do(model.WorkReporting),
 	})
 }
 
@@ -92,7 +92,7 @@ func (s *Server) handleListReportDefs(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"reports":           defs,
-		"scheduler_running": s.d.Reports != nil && s.d.Reports.Enabled(),
+		"scheduler_running": s.servers(r).do(model.WorkReporting),
 	})
 }
 

@@ -43,6 +43,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pratapdalai/vantage-nms/internal/oidcsim"
 	"github.com/pratapdalai/vantage-nms/internal/snmpsim"
 	"github.com/pratapdalai/vantage-nms/internal/sshsim"
 )
@@ -125,9 +126,29 @@ func main() {
 		sinkFailTimes = flag.Int("sink-fail-times", 0, "answer with -sink-status this many times, then succeed")
 		sinkDelay     = flag.Duration("sink-delay", 0, "hold each response back this long, for testing a timeout")
 		smtpSink      = flag.String("smtp-sink", "", "receive mail on this address, e.g. :19202")
+		idp           = flag.String("idp", "", "be an identity provider on this address, e.g. 127.0.0.1:19300; POST /sim/person and /sim/behave?as= drive it")
+		idpClient     = flag.String("idp-client", "vantage", "the client ID the identity provider knows")
+		idpSecret     = flag.String("idp-secret", "simulated-client-secret", "the secret of that client")
+		idpRedirect   = flag.String("idp-redirect", "", "the one redirect address registered for it; empty accepts any")
 		smtpSTARTTLS  = flag.Bool("smtp-starttls", false, "advertise STARTTLS; off by default so the refusal path can be tested")
 	)
 	flag.Parse()
+
+	if *idp != "" {
+		p, err := oidcsim.Start(*idp, *idpClient, *idpSecret)
+		if err != nil {
+			fatal("identity provider: %v", err)
+		}
+		if *idpRedirect != "" {
+			p.Redirects = []string{*idpRedirect}
+		}
+		fmt.Println("identity provider:", p.Issuer())
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+		<-stop
+		_ = p.Close()
+		return
+	}
 
 	if *sendSyslogTo != "" {
 		if *syslogPayload == "" {

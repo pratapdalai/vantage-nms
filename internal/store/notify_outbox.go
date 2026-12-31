@@ -47,14 +47,14 @@ func enqueueOn(ctx context.Context, q rowQuerier, it model.OutboxItem) (int64, b
 		INSERT INTO notify_outbox
 		    (tenant_id, channel_id, route_id, kind, dedup_key, alert_id, incident_id,
 		     report_run_id, push_job_id, sla_period_id, compliance_policy_id, device_id,
-		     severity, payload, next_attempt_at)
-		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		     severity, payload, next_attempt_at, node_id)
+		VALUES ($1,$2,NULLIF($3, 0::bigint),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		ON CONFLICT DO NOTHING
 		RETURNING id`,
 		it.TenantID, it.ChannelID, it.RouteID, string(it.Kind), it.DedupKey,
 		it.AlertID, it.IncidentID, it.ReportRunID, it.PushJobID, it.SLAPeriodID,
 		it.CompliancePolicyID, it.DeviceID, string(it.Severity), payload,
-		it.NextAttemptAt).Scan(&id)
+		it.NextAttemptAt, it.NodeID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -68,11 +68,40 @@ func enqueueOn(ctx context.Context, q rowQuerier, it model.OutboxItem) (int64, b
 // The reconciling sweep
 // ---------------------------------------------------------------------------
 
-// PendingNotification is one alert that a route wants and has no outbox row for.
+// EnqueueWhileOpen is Enqueue for the message that announces an alert or an incident, and
+// records nothing if that has ended in the meantime.
+//
+// The sweep reads an alert and records its message a moment later. If the alert is resolved in
+// between, its resolve is recorded first, and the announcement that follows it would never be
+// taken back. Holding the row makes whoever resolves it wait for this to be recorded.
+func (s *Store) EnqueueWhileOpen(ctx context.Context, it model.OutboxItem) (bool, error) {
+	inserted := false
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
+		sql, id := `SELECT id FROM alerts WHERE id = $1 AND resolved_at IS NULL FOR SHARE`, it.AlertID
+		if it.IncidentID != nil {
+			sql, id = `SELECT id FROM incidents WHERE id = $1 AND resolved_at IS NULL FOR SHARE`, it.IncidentID
+		}
+		var open int64
+		err := tx.QueryRow(ctx, sql, id).Scan(&open)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, inserted, err = enqueueOn(ctx, tx, it)
+		return err
+	})
+	return inserted && err == nil, err
+}
+
+// PendingNotification is something that a route wants to hear and has no outbox row for: about
+// an alert, or about an incident.
 type PendingNotification struct {
-	RouteID  int64
-	AlertID  int64
-	DeviceID int64
+	RouteID    int64
+	Kind       model.NotifyKind
+	AlertID    int64
+	IncidentID int64
 }
 
 // UnnotifiedFiringAlerts finds firing alerts with no outbox row on a route that wants
@@ -102,7 +131,7 @@ func (s *Store) UnnotifiedFiringAlerts(ctx context.Context, tenantID int64, maxA
 		limit = 200
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.id, a.id, a.device_id
+		SELECT r.id, 'alert.fire', a.id, 0::bigint
 		  FROM alerts a
 		  JOIN notify_routes r ON r.tenant_id = a.tenant_id AND r.enabled AND r.on_fire
 		  JOIN notify_channels c ON c.id = r.channel_id AND c.enabled
@@ -110,24 +139,113 @@ func (s *Store) UnnotifiedFiringAlerts(ctx context.Context, tenantID int64, maxA
 		   AND a.state = 'firing'
 		   AND a.resolved_at IS NULL
 		   AND a.starts_at > now() - $2::interval
+		   AND `+severityRank("a.severity")+` >= `+severityRank("r.min_severity")+`
 		   AND NOT EXISTS (
 		         SELECT 1 FROM notify_outbox o
 		          WHERE o.route_id = r.id AND o.alert_id = a.id AND o.kind = 'alert.fire')
-		 ORDER BY a.severity DESC, a.starts_at
+		 ORDER BY `+severityRank("a.severity")+` DESC, a.starts_at
 		 LIMIT $3`, tenantID, maxAge.String(), limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []PendingNotification{}
-	for rows.Next() {
-		var p PendingNotification
-		if err := rows.Scan(&p.RouteID, &p.AlertID, &p.DeviceID); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[PendingNotification])
+}
+
+// severityRank is model.Severity.Rank in SQL. What the limit cuts off has to be what matters
+// least, and in the order of the alphabet that would be critical.
+func severityRank(column string) string {
+	return `array_position(ARRAY['info','warning','minor','major','critical'], ` + column + `)`
+}
+
+// UntoldEndings finds what has ended, or been acknowledged, without the routes that announced
+// it being told, and incidents that nobody was told of at all.
+//
+// The state of an alert is stored first and the message about it is recorded after that. A
+// server that stops between the two, or loses the database there, leaves a pager ringing for
+// something that is over; or, with an incident, alerts that were withheld because of a message
+// that never went out. The same sweep finds what is closed in passing, where nobody is on hand
+// to record a message: the alerts of a rule that has been edited, and those that had been
+// announced and were withheld by the time they ended.
+//
+// What it looks for is the evidence that a route has announced something: an alert.fire or
+// incident.open that was sent, by the same route to the channel it still has. This is what
+// keeps it from saying "resolved" about a fault nobody was told of. An announcement that is
+// still waiting is not evidence yet, and is found once it has been sent. The severity and the
+// devices a route asks for do not matter any more. They decided what it announces, and may have
+// been changed since; what it did announce is to be taken back.
+//
+// The time limit counts from the later of the end and its announcement. So an installation that
+// is updated, or a route that is new, does not hear about the past. It also has each part read
+// a small piece of an index, in tables that keep growing.
+func (s *Store) UntoldEndings(ctx context.Context, tenantID int64, maxAge time.Duration, limit int) ([]PendingNotification, error) {
+	if limit <= 0 {
+		limit = 200
 	}
-	return out, rows.Err()
+	rows, err := s.pool.Query(ctx, untoldEndings, tenantID, maxAge.String(), limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[PendingNotification])
+}
+
+var untoldEndings = `
+	WITH ended AS (
+	    SELECT a.id FROM alerts a
+	     WHERE a.tenant_id = $1 AND a.resolved_at > now() - $2::interval
+	    UNION
+	    SELECT f.alert_id FROM notify_outbox f
+	     WHERE f.tenant_id = $1 AND f.state = 'sent' AND f.kind = 'alert.fire'
+	       AND f.sent_at > now() - $2::interval
+	       AND (SELECT a.resolved_at FROM alerts a WHERE a.id = f.alert_id) IS NOT NULL
+	), over AS (
+	    SELECT i.id FROM incidents i
+	     WHERE i.tenant_id = $1 AND i.resolved_at > now() - $2::interval
+	    UNION
+	    SELECT f.incident_id FROM notify_outbox f
+	     WHERE f.tenant_id = $1 AND f.state = 'sent' AND f.kind = 'incident.open'
+	       AND f.sent_at > now() - $2::interval
+	       AND (SELECT i.resolved_at FROM incidents i WHERE i.id = f.incident_id) IS NOT NULL
+	), route AS (
+	    SELECT r.* FROM notify_routes r
+	      JOIN notify_channels c ON c.id = r.channel_id AND c.enabled
+	     WHERE r.tenant_id = $1 AND r.enabled
+	)
+	SELECT r.id, 'incident.open', 0::bigint, i.id
+	  FROM incidents i JOIN route r ON r.on_incident
+	 WHERE i.tenant_id = $1 AND i.resolved_at IS NULL AND i.starts_at > now() - $2::interval
+	   AND ` + severityRank("i.severity") + ` >= ` + severityRank("r.min_severity") + `
+	   AND NOT EXISTS (SELECT 1 FROM notify_outbox o
+	                    WHERE o.route_id = r.id AND o.kind = 'incident.open' AND o.incident_id = i.id)
+	UNION ALL
+	SELECT r.id, 'incident.resolve', 0::bigint, i.id
+	  FROM over i JOIN route r ON r.on_incident
+	 CROSS JOIN LATERAL (` + told("incident.open", "incident.resolve", "incident_id = i.id") + `) told
+	 WHERE told.at IS NOT NULL AND NOT told.done
+	UNION ALL
+	SELECT r.id, 'alert.resolve', a.id, 0::bigint
+	  FROM ended a JOIN route r ON r.on_resolve
+	 CROSS JOIN LATERAL (` + told("alert.fire", "alert.resolve", "alert_id = a.id") + `) told
+	 WHERE told.at IS NOT NULL AND NOT told.done
+	UNION ALL
+	-- Not those from before the route was changed: that may have been the change that has it
+	-- ask for acknowledgements, and unlike a resolve, an old one is of no use to anybody.
+	SELECT r.id, 'alert.ack', a.id, 0::bigint
+	  FROM alerts a JOIN route r ON r.on_ack AND a.acked_at > r.updated_at
+	 CROSS JOIN LATERAL (` + told("alert.fire", "alert.ack", "alert_id = a.id") + `) told
+	 WHERE a.tenant_id = $1 AND a.resolved_at IS NULL AND a.state = 'acknowledged'
+	   AND GREATEST(a.acked_at, told.at) > now() - $2::interval
+	   AND told.at IS NOT NULL AND NOT told.done
+	 LIMIT $3`
+
+// told looks up when a route sent the first message about something to the channel it still
+// has, and whether the second has been recorded. An aggregate, because PostgreSQL looks that up
+// for one subject at a time, and may turn a join into a read of the whole outbox. The
+// subqueries on alerts and incidents above are there and not joined for the same reason.
+func told(first, second, subject string) string {
+	return `SELECT max(o.sent_at) FILTER (WHERE o.kind = '` + first + `' AND o.state = 'sent' AND o.channel_id = r.channel_id) AS at,
+	               COALESCE(bool_or(o.kind = '` + second + `'), false) AS done
+	          FROM notify_outbox o
+	         WHERE o.route_id = r.id AND o.kind IN ('` + first + `', '` + second + `') AND o.` + subject
 }
 
 // ---------------------------------------------------------------------------
@@ -256,8 +374,67 @@ func (s *Store) MarkSent(ctx context.Context, ids []int64) error {
 	return err
 }
 
-// MarkRetry puts a batch back with a later due time.
-func (s *Store) MarkRetry(ctx context.Context, ids []int64, next time.Time, errText string) error {
+// KeepClaims renews this worker's claims just before they are delivered, and returns those that
+// it still has. A claim is made for many messages at once, and by the time of the last one
+// another server may have taken this one for gone.
+//
+// A message that follows up on another one that is still owed, and not part of the same
+// delivery, goes back to wait for it. The first may have failed a moment ago and be due again
+// in a minute, or be on its way from another server. A resolve that got there before it would
+// close nothing, and the page that comes after it would never be closed.
+func (s *Store) KeepClaims(ctx context.Context, ids []int64, worker string) (map[int64]bool, error) {
+	rows, err := s.pool.Query(ctx, `
+		WITH mine AS (
+		    SELECT m.id, (
+		        SELECT f.next_attempt_at FROM notify_outbox f
+		         WHERE f.route_id = m.route_id AND f.kind = 'alert.fire' AND f.alert_id = m.alert_id
+		           AND m.kind IN ('alert.ack', 'alert.resolve')
+		           AND f.state = 'pending' AND (f.id <> ALL($1) OR f.claimed_by <> $2)
+		        UNION ALL
+		        SELECT f.next_attempt_at FROM notify_outbox f
+		         WHERE f.route_id = m.route_id AND f.kind = 'incident.open' AND f.incident_id = m.incident_id
+		           AND m.kind = 'incident.resolve'
+		           AND f.state = 'pending' AND (f.id <> ALL($1) OR f.claimed_by <> $2)
+		        LIMIT 1) AS after
+		      FROM notify_outbox m WHERE m.id = ANY($1)
+		)
+		UPDATE notify_outbox o
+		   SET claimed_at = CASE WHEN mine.after IS NULL THEN now() END,
+		       claimed_by = CASE WHEN mine.after IS NULL THEN o.claimed_by ELSE '' END,
+		       next_attempt_at = GREATEST(o.next_attempt_at, mine.after)
+		  FROM mine
+		 WHERE o.id = mine.id AND o.state = 'pending' AND o.claimed_by = $2
+		RETURNING o.id, mine.after IS NULL`, ids, worker)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]bool, len(ids))
+	var id int64
+	var kept bool
+	if _, err := pgx.ForEachRow(rows, []any{&id, &kept}, func() error {
+		if kept {
+			out[id] = true
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReleaseClaims puts back what this worker had claimed and has not tried to deliver.
+func (s *Store) ReleaseClaims(ctx context.Context, worker string, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE notify_outbox SET claimed_at = NULL, claimed_by = ''
+		 WHERE id = ANY($1) AND state = 'pending' AND claimed_by = $2`, ids, worker)
+	return err
+}
+
+// MarkRetry puts a batch back with a later due time, as far as it is still this worker's.
+func (s *Store) MarkRetry(ctx context.Context, worker string, ids []int64, next time.Time, errText string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -265,12 +442,12 @@ func (s *Store) MarkRetry(ctx context.Context, ids []int64, next time.Time, errT
 		UPDATE notify_outbox
 		   SET state = 'pending', claimed_at = NULL, claimed_by = '',
 		       attempts = attempts + 1, next_attempt_at = $2, last_error = left($3, 1000)
-		 WHERE id = ANY($1)`, ids, next, errText)
+		 WHERE id = ANY($1) AND state = 'pending' AND claimed_by = $4`, ids, next, errText, worker)
 	return err
 }
 
-// MarkTerminal ends a batch's life as failed or dropped.
-func (s *Store) MarkTerminal(ctx context.Context, ids []int64, state model.OutboxState, errText string) error {
+// MarkTerminal ends a batch's life as failed or dropped, as far as it is still this worker's.
+func (s *Store) MarkTerminal(ctx context.Context, worker string, ids []int64, state model.OutboxState, errText string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -279,10 +456,10 @@ func (s *Store) MarkTerminal(ctx context.Context, ids []int64, state model.Outbo
 		    UPDATE notify_outbox
 		       SET state = $2, claimed_at = NULL, claimed_by = '',
 		           attempts = attempts + 1, last_error = left($3, 1000)
-		     WHERE id = ANY($1)
+		     WHERE id = ANY($1) AND state = 'pending' AND claimed_by = $4
 		    RETURNING id, compliance_policy_id, state
 		), dropped AS (SELECT * FROM ended WHERE state = 'dropped'), `+unannounce+`
-		SELECT 1`, ids, string(state), errText)
+		SELECT 1`, ids, string(state), errText, worker)
 	return err
 }
 
@@ -309,12 +486,16 @@ const unannounce = `owed AS (
 // outcome. The age has to exceed the longest a delivery can legitimately take, which is
 // the HTTP timeout plus the SMTP timeout, or a slow endpoint would have its work stolen
 // and delivered twice.
-func (s *Store) ReleaseStaleClaims(ctx context.Context, olderThan time.Duration) (int64, error) {
+//
+// Only this worker's own claims, and those of nobody that is known. What another server has
+// claimed is Recover's to decide, which knows whether that server is still there.
+func (s *Store) ReleaseStaleClaims(ctx context.Context, olderThan time.Duration, worker string) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE notify_outbox
 		   SET claimed_at = NULL, claimed_by = ''
 		 WHERE state = 'pending' AND claimed_at IS NOT NULL
-		   AND claimed_at < now() - $1::interval`, olderThan.String())
+		   AND claimed_at < now() - $1::interval
+		   AND (claimed_by = $2 OR node_gone(claimed_by, '0') IS NULL)`, olderThan.String(), worker)
 	if err != nil {
 		return 0, err
 	}

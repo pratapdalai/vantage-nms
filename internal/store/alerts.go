@@ -232,7 +232,7 @@ func (s *Store) InsertAlert(ctx context.Context, a model.Alert) (model.Alert, er
 	if err != nil {
 		return a, err
 	}
-	row := s.pool.QueryRow(ctx, `
+	err = s.rowHeld(ctx, func(row pgx.Row) (err error) { a, err = s.scanAlert(row); return err }, `
 		INSERT INTO alerts (tenant_id, rule_id, device_id, if_id, fingerprint,
 			severity, state, metric, value, threshold, summary,
 			suppress_reason, suppressed_by, root_cause_device_id,
@@ -243,13 +243,13 @@ func (s *Store) InsertAlert(ctx context.Context, a model.Alert) (model.Alert, er
 		string(a.Severity), string(a.State), a.Metric, a.Value, a.Threshold, a.Summary,
 		string(a.SuppressReason), a.SuppressedBy, a.RootCauseDeviceID,
 		a.StartsAt, a.LastSeenAt, a.FiredAt, enr)
-	return s.scanAlert(row)
+	return a, err
 }
 
 // RefreshAlert records a repeat breach: it bumps the counter and the last-seen time
 // rather than creating another row. Deduplication is therefore structural.
 func (s *Store) RefreshAlert(ctx context.Context, id int64, value float64, state model.AlertState, reason model.SuppressReason, suppressedBy *int64, rootCause *int64) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.execHeld(ctx, `
 		UPDATE alerts SET
 			count           = count + 1,
 			last_seen_at    = now(),
@@ -266,7 +266,7 @@ func (s *Store) RefreshAlert(ctx context.Context, id int64, value float64, state
 
 // ResolveAlert closes an alert.
 func (s *Store) ResolveAlert(ctx context.Context, id int64) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.execHeld(ctx, `
 		UPDATE alerts SET state='resolved', resolved_at=now()
 		WHERE id=$1 AND resolved_at IS NULL`, id)
 	return err

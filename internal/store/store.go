@@ -8,8 +8,11 @@ import (
 	"embed"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,6 +27,11 @@ type Store struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger
 
+	// beat is for the heartbeat, which must not have to wait for a connection.
+	beat *pgxpool.Pool
+	// conns are the connections of pool. See DropConnections.
+	conns *connections
+
 	// timescale records whether the TimescaleDB extension is active. Nothing may
 	// depend on it being true; it only unlocks compression and continuous aggregates.
 	timescale bool
@@ -31,11 +39,20 @@ type Store struct {
 	// flowReading has a place for each question about traffic that may be worked on.
 	flowReading chan struct{}
 
+	// rebuilding is held by the one rebuild of the topology that may work on this server. See
+	// WithTopologyLock.
+	rebuilding chan struct{}
+
 	// masking identifies the masking patterns this process loaded, and when. See
 	// SetMaskingRules.
 	masking struct {
 		rules string
 		since time.Time
+	}
+	// older are the connections of servers that do not know of others. See OlderServers.
+	older struct {
+		mu    sync.Mutex
+		known map[string]bool
 	}
 	// eventMask masks event text. See SetEventMask.
 	eventMask func(string) string
@@ -52,9 +69,24 @@ func Open(ctx context.Context, dsn string, log *slog.Logger) (*Store, error) {
 	cfg.MaxConnLifetime = time.Hour
 	cfg.MaxConnIdleTime = 15 * time.Minute
 	cfg.HealthCheckPeriod = 30 * time.Second
+	if cfg.ConnConfig.ConnectTimeout == 0 {
+		// Of several addresses the first may be of a machine that is gone, and trying the
+		// next one must not wait for the operating system to be sure of it.
+		cfg.ConnConfig.ConnectTimeout = 5 * time.Second
+	}
+	cfg.ConnConfig.RuntimeParams["application_name"] = applicationName(cfg.ConnConfig.RuntimeParams["application_name"])
+	beatCfg := cfg.Copy()
+	beatCfg.MaxConns, beatCfg.MinConns = 2, 0
+	conns := &connections{open: map[*trackedConn]struct{}{}}
+	cfg.ConnConfig.DialFunc = conns.dial(cfg.ConnConfig.DialFunc)
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+	beat, err := pgxpool.NewWithConfig(ctx, beatCfg)
+	if err != nil {
+		pool.Close()
 		return nil, fmt.Errorf("connect: %w", err)
 	}
 
@@ -62,14 +94,19 @@ func Open(ctx context.Context, dsn string, log *slog.Logger) (*Store, error) {
 	defer cancel()
 	if err := pool.Ping(pingCtx); err != nil {
 		pool.Close()
+		beat.Close()
 		return nil, fmt.Errorf("ping: %w", err)
 	}
 
-	return &Store{pool: pool, log: log, flowReading: make(chan struct{}, flowReaders)}, nil
+	return &Store{pool: pool, beat: beat, conns: conns, log: log, flowReading: make(chan struct{}, flowReaders),
+		rebuilding: make(chan struct{}, 1)}, nil
 }
 
-// Close releases the pool.
-func (s *Store) Close() { s.pool.Close() }
+// Close releases the connections.
+func (s *Store) Close() {
+	s.pool.Close()
+	s.beat.Close()
+}
 
 // Ping asks whether the database answers at all.
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
@@ -81,7 +118,12 @@ func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 func (s *Store) HasTimescale() bool { return s.timescale }
 
 // Migrate applies any unapplied migrations in lexical order inside a transaction each.
+// Servers that are started together take turns, and the second finds nothing left to do.
 func (s *Store) Migrate(ctx context.Context) error {
+	return s.WithSetupLock(ctx, func() error { return s.migrate(ctx) })
+}
+
+func (s *Store) migrate(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version     TEXT PRIMARY KEY,
@@ -120,6 +162,16 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 	}
 	sort.Strings(names)
+
+	unknown := maps.Clone(applied)
+	for _, name := range names {
+		delete(unknown, strings.TrimSuffix(name, ".sql"))
+	}
+	if len(unknown) > 0 {
+		s.log.Warn("the database has been upgraded by a newer version of this server",
+			"migrations_unknown_here", slices.Sorted(maps.Keys(unknown)),
+			"fix", "run the same version everywhere")
+	}
 
 	for _, name := range names {
 		version := strings.TrimSuffix(name, ".sql")

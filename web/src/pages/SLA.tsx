@@ -121,7 +121,7 @@ export function SLAPage({ user }: { user: User }) {
         <Banner tone="warn">
           Nothing is evaluating these objectives on a schedule, so the figures below are
           only as fresh as the last time somebody asked. Set <code>reporting.enabled</code>{' '}
-          to have them recomputed every few minutes — which is the point of a budget, as
+          on at least one server to have them recomputed every few minutes — which is the point of a budget, as
           opposed to a report.
         </Banner>
       )}

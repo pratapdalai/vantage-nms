@@ -39,6 +39,10 @@
 
 set -uo pipefail
 
+# Every run brings a key of its own to a database that may have seen another, and starts
+# servers one after the other that must not wait for the last one to be given up.
+export VANTAGE_NEW_KEY=true VANTAGE_CLUSTER_HEARTBEAT=500ms VANTAGE_CLUSTER_DEAD_AFTER=2s
+
 BIN="${BIN:-./bin/vantaged.exe}"
 [ -x "$BIN" ] || BIN=./bin/vantaged
 SIMNET="${SIMNET:-./bin/vantage-simnet.exe}"
@@ -186,6 +190,7 @@ sql "DELETE FROM devices WHERE platform = '${PLAT}'" >/dev/null
 # that a report with a schedule runs itself and announces itself, which is the only part
 # of the subsystem no unit test can reach.
 VANTAGE_LISTEN=":${PORT}" \
+VANTAGE_KEY_FILE="${SCRATCH}/kek.key" \
 VANTAGE_LOG_LEVEL=debug \
 VANTAGE_POLLER_ENABLED=false \
 VANTAGE_DISCOVERY_ENABLED=false \

@@ -97,9 +97,9 @@ export function ConfigurationPage({ user }: { user: User }) {
     <div className="stack">
       {!scheduled && (
         <Banner tone="info">
-          The backup schedule is off, so nothing is captured automatically. Set{' '}
-          <span className="mono">backup.enabled: true</span> in the server
-          configuration (or <span className="mono">VANTAGE_BACKUP_ENABLED=1</span>) to
+          No running server backs up on a schedule, so nothing is captured automatically. Set{' '}
+          <span className="mono">backup.enabled: true</span> in the configuration of at
+          least one (or <span className="mono">VANTAGE_BACKUP_ENABLED=1</span>) to
           turn it on. <strong>Back up now</strong> still works device by device without it.
         </Banner>
       )}

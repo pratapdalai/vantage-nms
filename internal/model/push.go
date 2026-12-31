@@ -342,6 +342,11 @@ const (
 	NoteNoStrategy = "this platform has no generated restore, so nothing can be planned from a stored version"
 	// NoteUnreadable is on a device whose current configuration could not be read.
 	NoteUnreadable = "the device's current configuration could not be read, so there is nothing to plan against"
+	// NoteServerLost is on a device that a server was changing when it stopped.
+	NoteServerLost = "the server applying this change stopped in the middle of it, so nobody can say what state the device is in. " +
+		"If the platform has a revert timer and it was running, the device puts its own configuration back."
+	// NoteResultLost is on a device whose outcome could not be stored.
+	NoteResultLost = "what became of this device could not be recorded, because the database did not answer. Look at the device."
 	// NoteSealed is on a target version whose raw body cannot be decrypted.
 	NoteSealed = "the stored configuration cannot be decrypted with the current key, so it cannot be sent"
 	// NoteNoPush is on a platform this build will not write to.

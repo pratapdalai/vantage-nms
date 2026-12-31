@@ -94,7 +94,7 @@ func (s *Server) handleSLACatalog(w http.ResponseWriter, r *http.Request) {
 		"min_target":        model.SLAMinTarget,
 		"max_target":        model.SLAMaxTarget,
 		"default_coverage":  model.SLADefaultCoverage,
-		"evaluator_running": s.d.Reports != nil && s.d.Reports.Enabled(),
+		"evaluator_running": s.servers(r).do(model.WorkReporting),
 	})
 }
 
@@ -108,7 +108,7 @@ func (s *Server) handleSLAOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"overview":          sum,
-		"evaluator_running": s.d.Reports != nil && s.d.Reports.Enabled(),
+		"evaluator_running": s.servers(r).do(model.WorkReporting),
 	})
 }
 
@@ -124,7 +124,7 @@ func (s *Server) handleListSLAObjectives(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"objectives":        objectives,
-		"evaluator_running": s.d.Reports != nil && s.d.Reports.Enabled(),
+		"evaluator_running": s.servers(r).do(model.WorkReporting),
 	})
 }
 

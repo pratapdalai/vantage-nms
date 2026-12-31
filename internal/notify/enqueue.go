@@ -293,6 +293,76 @@ func (e *Enqueuer) ReconcileFiring(ctx context.Context, tenantID int64, pending 
 	return queued
 }
 
+// ReconcileEndings enqueues what store.UntoldEndings has found, and returns how many.
+//
+// The route's severity and devices are not asked for again, for the reason given there. What
+// is, is the state: it may have changed since, and a message is about how things are.
+func (e *Enqueuer) ReconcileEndings(ctx context.Context, tenantID int64, untold []store.PendingNotification) int {
+	if len(untold) == 0 {
+		return 0
+	}
+	routes, err := e.st.ListRoutes(ctx, tenantID, true)
+	if err != nil {
+		e.log.Error("cannot load notification routes", "error", err)
+		return 0
+	}
+	byID := make(map[int64]model.NotifyRoute, len(routes))
+	for _, r := range routes {
+		byID[r.ID] = r
+	}
+
+	alerts := map[int64]store.AlertSubject{}
+	incidents := map[int64]model.Incident{}
+	queued := 0
+
+	for _, p := range untold {
+		r, ok := byID[p.RouteID]
+		if !ok {
+			continue
+		}
+		if p.IncidentID != 0 {
+			inc, ok := incidents[p.IncidentID]
+			if !ok {
+				if inc, err = e.st.GetIncident(ctx, tenantID, p.IncidentID); err != nil {
+					e.log.Error("cannot load an incident nobody was told about", "incident", p.IncidentID, "error", err)
+					continue
+				}
+				incidents[p.IncidentID] = inc
+			}
+			if p.Kind.Resolving() != (inc.ResolvedAt != nil) {
+				continue
+			}
+			e.insertCounting(ctx, r, renderIncident(p.Kind, inc, e.cfg.BaseURL), tenantID,
+				nil, &inc.ID, inc.RootCauseDeviceID, inc.Severity, &queued)
+			continue
+		}
+
+		subj, ok := alerts[p.AlertID]
+		if !ok {
+			if subj, err = e.st.AlertForNotify(ctx, tenantID, p.AlertID); err != nil {
+				e.log.Error("cannot load an alert whose end nobody was told about", "alert", p.AlertID, "error", err)
+				continue
+			}
+			alerts[p.AlertID] = subj
+		}
+		want, actor := model.AlertResolved, ""
+		if p.Kind == model.NotifyAlertAck {
+			want = model.AlertAcknowledged
+			if subj.Alert.AckedBy != nil {
+				actor = *subj.Alert.AckedBy
+			}
+		}
+		if subj.Alert.State != want {
+			continue
+		}
+		n := renderAlert(p.Kind, subj.Alert, subj.Device, subj.Interface,
+			e.siteName(ctx, tenantID, subj.Device.SiteID), subj.RuleName, e.cfg.BaseURL, actor)
+		e.insertCounting(ctx, r, n, tenantID, &subj.Alert.ID, nil, &subj.Device.ID,
+			subj.Alert.Severity, &queued)
+	}
+	return queued
+}
+
 // insertCounting is insert with a tally, so the reconciler can report how many rows it
 // actually created rather than how many it considered.
 func (e *Enqueuer) insertCounting(ctx context.Context, r model.NotifyRoute, n model.Notification,
@@ -302,12 +372,19 @@ func (e *Enqueuer) insertCounting(ctx context.Context, r model.NotifyRoute, n mo
 	if r.GroupWindow > 0 && !r.ChannelKind.Paging() {
 		due = due.Add(r.GroupWindow)
 	}
-	_, inserted, err := e.st.Enqueue(ctx, model.OutboxItem{
+	it := model.OutboxItem{
 		TenantID: tenantID, ChannelID: r.ChannelID, RouteID: r.ID,
 		Kind: n.Kind, DedupKey: pagerDutyDedupKey(n),
 		AlertID: alertID, IncidentID: incidentID, DeviceID: deviceID,
 		Severity: sev, Payload: n, NextAttemptAt: due,
-	})
+	}
+	var inserted bool
+	var err error
+	if n.Kind == model.NotifyAlertFire || n.Kind == model.NotifyIncidentOpen {
+		inserted, err = e.st.EnqueueWhileOpen(ctx, it)
+	} else {
+		_, inserted, err = e.st.Enqueue(ctx, it)
+	}
 	if err != nil {
 		e.log.Error("cannot enqueue a reconciled notification", "route", r.Name, "error", err)
 		return
@@ -340,7 +417,7 @@ func (e *Enqueuer) AnnounceReport(ctx context.Context, channelID int64, run mode
 		return nil
 	}
 	if !model.ReportDeliverable(ch.Kind) {
-		return fmt.Errorf("a %s channel pages someone; a report must not be delivered to it", ch.Kind)
+		return store.Refusal(fmt.Sprintf("a %s channel pages someone; a report must not be delivered to it", ch.Kind))
 	}
 
 	n := renderReport(run, e.cfg.BaseURL, time.Now)
@@ -455,6 +532,35 @@ func (e *Enqueuer) AnnounceCompliance(ctx context.Context, p model.CompliancePol
 		})
 }
 
+// AnnounceNode records the obligation to tell a channel, by name, that a server has been lost
+// or is back.
+func (e *Enqueuer) AnnounceNode(ctx context.Context, channel string, node store.NodeNotice) error {
+	tenantID, err := e.st.DefaultTenantID(ctx)
+	if err != nil {
+		return err
+	}
+	id, err := e.st.ChannelIDByName(ctx, tenantID, channel)
+	if err != nil {
+		return err
+	}
+	ch, err := e.st.GetChannel(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if !ch.Enabled {
+		return nil
+	}
+	if ch.Kind.Paging() {
+		return fmt.Errorf("a %s channel pages someone, and one server fewer is not a reason for that; name a chat or mail channel", ch.Kind)
+	}
+	n := renderNode(node, e.cfg.BaseURL, time.Now)
+	_, _, err = e.st.Enqueue(ctx, model.OutboxItem{
+		TenantID: tenantID, ChannelID: id, Kind: n.Kind, Severity: n.Severity,
+		NodeID: &node.Key, Payload: n, NextAttemptAt: time.Now(),
+	})
+	return err
+}
+
 // AnnouncePush records the obligation to tell somebody about a finished configuration
 // change.
 //
@@ -474,15 +580,22 @@ func (e *Enqueuer) AnnouncePush(ctx context.Context, channelID int64,
 		return nil
 	}
 	if ch.Kind.Paging() {
-		return fmt.Errorf("a %s channel pages someone; a configuration change must not be delivered to it", ch.Kind)
+		return store.Refusal(fmt.Sprintf("a %s channel pages someone; a configuration change must not be delivered to it", ch.Kind))
 	}
 
 	n := renderPush(job, tasks, e.cfg.BaseURL, time.Now)
 	jobID := job.ID
+	// Once for each: that a change waits for somebody after its first devices must not take
+	// the place of how it ended.
+	occasion := ""
+	if job.State == model.PushJobPaused {
+		occasion = "paused"
+	}
 	_, _, err = e.st.Enqueue(ctx, model.OutboxItem{
 		TenantID:      job.TenantID,
 		ChannelID:     channelID,
 		Kind:          model.NotifyPushFinished,
+		DedupKey:      occasion,
 		Severity:      model.SevInfo,
 		PushJobID:     &jobID,
 		Payload:       n,

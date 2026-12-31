@@ -84,11 +84,12 @@ export function NotificationsPage({ user }: { user: User }) {
 
       {!running && (
         <Banner tone="warn">
-          <strong>Delivery is turned off.</strong> Alerts are still being recorded and
-          routed, so anything that matches a route is queued and will be sent when
-          delivery is switched on — nothing is being lost. Nothing is leaving the server
-          in the meantime. Set <code>notify.enabled</code> (or{' '}
-          <code>VANTAGE_NOTIFY_ENABLED=true</code>) and restart to start delivering.
+          <strong>No running server delivers notifications.</strong> Alerts are still being
+          recorded and routed, so anything that matches a route is queued and will be sent
+          when one does — nothing is being lost, and nothing is sent in the meantime. Set{' '}
+          <code>notify.enabled</code> (or <code>VANTAGE_NOTIFY_ENABLED=true</code>) on at
+          least one server and restart it. If one was set up for this, see whether it is
+          running under Servers.
         </Banner>
       )}
 

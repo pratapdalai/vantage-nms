@@ -3,6 +3,7 @@ package poller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -44,6 +45,12 @@ type Poller struct {
 	log  *slog.Logger
 
 	counters *counterCache
+	node     string
+	sight    *sight
+	aside    atomic.Bool // stepped aside, and not known to see the devices again
+	// measure asks a device for everything, and reach only whether it is there. Replaced in tests.
+	measure func(context.Context, model.Device) (reading, error)
+	reach   func(context.Context, model.Device) (bool, error)
 
 	cyclesRun      atomic.Int64
 	devicesPolled  atomic.Int64
@@ -57,11 +64,17 @@ type Poller struct {
 
 // New builds a poller.
 func New(st *store.Store, vlt *vault.Vault, reg *drivers.Registry, ping *icmpx.Prober, cfg config.PollerConfig, log *slog.Logger) *Poller {
-	return &Poller{
+	p := &Poller{
 		st: st, vlt: vlt, reg: reg, ping: ping, cfg: cfg, log: log,
-		counters: newCounterCache(),
+		counters: newCounterCache(), sight: newSight(),
 	}
+	p.measure, p.reach = p.ask, p.answers
+	return p
 }
+
+// SetNode has the poller take only this server's share of the devices. Called before it is
+// started.
+func (p *Poller) SetNode(id string) { p.node = id }
 
 // Stats returns a snapshot of poller health.
 func (p *Poller) Stats() Stats {
@@ -111,21 +124,36 @@ func (p *Poller) runCycle(ctx context.Context) {
 	start := time.Now()
 	p.cyclesRun.Add(1)
 
-	devices, err := p.st.ListPollableDevices(ctx, p.cfg.BatchSize)
+	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	devices, err := p.st.ListPollableDevices(listCtx, p.cfg.BatchSize, p.node)
+	cancel()
 	if err != nil {
 		p.log.Error("cannot list pollable devices", "error", err)
 		return
 	}
+	p.counters.prune(start)
 	if len(devices) == 0 {
+		// Another server may have come back since the devices were lost.
+		if lost, of := p.sight.lost(time.Now()); mostOf(lost, of) && p.shared(ctx) {
+			if _, _, err := p.stepAside(ctx, nil); err != nil && ctx.Err() == nil {
+				p.log.Error("could not leave polling to another server", "error", err)
+			}
+		}
+		p.lastCycleCount.Store(0)
+		return
+	}
+	shared := p.shared(ctx)
+	if shared && p.stillBlind(ctx) {
 		p.lastCycleCount.Store(0)
 		return
 	}
 
 	sem := make(chan struct{}, p.cfg.Workers)
 	var wg sync.WaitGroup
+	back := held{p: p, ctx: ctx, wg: &wg}
 
 	for _, d := range devices {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || back.gone.Load() {
 			break
 		}
 		wg.Add(1)
@@ -134,14 +162,32 @@ func (p *Poller) runCycle(ctx context.Context) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			pollCtx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
+			pollCtx, cancel := measuring(ctx, p.cfg.Timeout)
 			defer cancel()
 
 			t0 := time.Now()
-			if err := p.PollDevice(pollCtx, dev); err != nil {
+			r, err := p.measure(pollCtx, dev)
+			if ctx.Err() != nil {
+				return // told to stop, and that is why nothing answered
+			}
+			if err != nil {
+				// Nothing was learnt about the device. It is due again at the next tick.
+				p.log.Warn("could not poll a device because of the database", "device", dev.Hostname, "error", err)
+				return
+			}
+			if back.gone.Load() && !visible(r.status) {
+				return // left to the others, like the rest
+			}
+			lost := p.sight.note(dev.ID, dev.Status, r.status, t0, time.Duration(dev.PollIntervalSec)*time.Second)
+			if lost && shared {
+				back.add(r)
+			} else {
+				p.record(ctx, r)
+			}
+			if r.err != nil {
 				p.pollsFailed.Add(1)
 				p.log.Debug("poll failed",
-					"device", dev.Hostname, "ip", dev.MgmtIP.String(), "error", err)
+					"device", dev.Hostname, "ip", dev.MgmtIP.String(), "error", r.err)
 			}
 			p.devicesPolled.Add(1)
 			p.totalPollMs.Add(time.Since(t0).Milliseconds())
@@ -149,6 +195,7 @@ func (p *Poller) runCycle(ctx context.Context) {
 	}
 
 	wg.Wait()
+	back.finish()
 
 	p.lastCycleCount.Store(int64(len(devices)))
 	p.lastCycleMs.Store(time.Since(start).Milliseconds())
@@ -164,8 +211,54 @@ func (p *Poller) runCycle(ctx context.Context) {
 	}
 }
 
-// PollDevice collects one device's metrics and updates its status.
-func (p *Poller) PollDevice(ctx context.Context, dev model.Device) error {
+// reading is what one poll of a device found out.
+type reading struct {
+	dev     model.Device
+	samples []model.Sample
+	status  model.DeviceStatus
+	err     error // why it is not all that could be asked for
+}
+
+// record stores what a poll found out, and the status that follows from it.
+func (p *Poller) record(ctx context.Context, r reading) {
+	ctx, cancel := withDatabase(ctx)
+	defer cancel()
+	if len(r.samples) > 0 {
+		n, err := p.st.WriteSamples(ctx, r.samples)
+		if err != nil {
+			p.log.Error("sample write failed", "device", r.dev.Hostname, "error", err)
+		} else {
+			p.samplesWritten.Add(n)
+		}
+	}
+	if err := p.st.MarkPolled(ctx, r.dev.ID, r.status); err != nil {
+		p.log.Error("could not mark a device polled", "device", r.dev.Hostname, "error", err)
+	}
+	if r.dev.CredentialID != nil {
+		_ = p.st.TouchCredentialUse(ctx, *r.dev.CredentialID)
+	}
+}
+
+type stopKey struct{}
+
+// measuring limits how long a device may take to answer.
+func measuring(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithValue(ctx, stopKey{}, ctx), limit)
+}
+
+// withDatabase is for work with the database in the middle of a poll or after it. It has time of
+// its own: a device that is slow or silent can use up all there is for a poll, and what was
+// found out about it is to be stored all the same. It ends when the server is told to stop.
+func withDatabase(ctx context.Context) (context.Context, context.CancelFunc) {
+	if stop, ok := ctx.Value(stopKey{}).(context.Context); ok {
+		ctx = stop
+	}
+	return context.WithTimeout(ctx, 10*time.Second)
+}
+
+// ask collects one device's metrics and works out its status. An error means that the
+// database did not let it, which says nothing about the device.
+func (p *Poller) ask(ctx context.Context, dev model.Device) (reading, error) {
 	now := time.Now()
 	samples := make([]model.Sample, 0, 32)
 
@@ -205,6 +298,9 @@ func (p *Poller) PollDevice(ctx context.Context, dev model.Device) error {
 
 	if dev.CredentialID != nil {
 		client, err := p.dial(ctx, dev)
+		if errors.Is(err, errDatabase) {
+			return reading{}, err
+		}
 		if err != nil {
 			snmpErr = err
 		} else {
@@ -266,27 +362,38 @@ func (p *Poller) PollDevice(ctx context.Context, dev model.Device) error {
 
 	add(model.MetricPollDurationMs, float64(time.Since(now).Milliseconds()), nil)
 
-	if len(samples) > 0 {
-		n, err := p.st.WriteSamples(ctx, samples)
-		if err != nil {
-			p.log.Error("sample write failed", "device", dev.Hostname, "error", err)
-		} else {
-			p.samplesWritten.Add(n)
+	if snmpOK {
+		snmpErr = nil
+	}
+	return reading{dev: dev, samples: samples, status: status, err: snmpErr}, nil
+}
+
+// answers finds out whether a device is there, in as few packets as that takes. It goes by
+// what ask goes by, and leaves nothing behind: no samples, and no counters that the next poll
+// would work out a rate from.
+func (p *Poller) answers(ctx context.Context, dev model.Device) (bool, error) {
+	if p.ping.Available() {
+		if res, err := p.ping.Probe(ctx, dev.MgmtIP); err == nil && res.Reachable {
+			return true, nil
 		}
 	}
-
-	if err := p.st.MarkPolled(ctx, dev.ID, status); err != nil {
-		return fmt.Errorf("mark polled: %w", err)
+	if dev.CredentialID == nil {
+		return false, nil
 	}
-	if dev.CredentialID != nil {
-		_ = p.st.TouchCredentialUse(ctx, *dev.CredentialID)
+	client, err := p.dial(ctx, dev)
+	if errors.Is(err, errDatabase) {
+		return false, err
 	}
-
-	if !snmpOK && snmpErr != nil {
-		return snmpErr
+	if err != nil {
+		return false, nil
 	}
-	return nil
+	defer client.Close()
+	_, err = snmpx.CollectSystem(ctx, client)
+	return err == nil, nil
 }
+
+// errDatabase marks a poll that failed on this side of the network.
+var errDatabase = errors.New("the database did not answer")
 
 // pollInterfaces collects the interface table and derives rates and utilisation.
 func (p *Poller) pollInterfaces(ctx context.Context, client *snmpx.Client, dev model.Device, now time.Time, samples *[]model.Sample) (int, error) {
@@ -294,7 +401,11 @@ func (p *Poller) pollInterfaces(ctx context.Context, client *snmpx.Client, dev m
 	if err != nil {
 		return 0, err
 	}
+	return len(rows), p.addInterfaces(ctx, dev, now, rows, samples)
+}
 
+// addInterfaces stores the interfaces and adds what was measured on them to the samples.
+func (p *Poller) addInterfaces(ctx context.Context, dev model.Device, now time.Time, rows []snmpx.IfRow, samples *[]model.Sample) error {
 	// Refresh the stored interface records so operational state changes are visible
 	// and newly added ports start being monitored without a rediscovery.
 	ifs := make([]model.Interface, 0, len(rows))
@@ -315,9 +426,11 @@ func (p *Poller) pollInterfaces(ctx context.Context, client *snmpx.Client, dev m
 			Monitored:   true,
 		})
 	}
-	stored, err := p.st.UpsertInterfaces(ctx, dev.ID, dev.TenantID, ifs)
+	c, cancel := withDatabase(ctx)
+	stored, err := p.st.UpsertInterfaces(c, dev.ID, dev.TenantID, ifs)
+	cancel()
 	if err != nil {
-		return 0, fmt.Errorf("upsert interfaces: %w", err)
+		return fmt.Errorf("upsert interfaces: %w", err)
 	}
 
 	add := func(metric string, value float64, ifID int64) {
@@ -344,15 +457,17 @@ func (p *Poller) pollInterfaces(ctx context.Context, client *snmpx.Client, dev m
 		add(model.MetricIfOutDiscards, float64(r.OutDiscards), ifID)
 
 		maxBytesPerSec := float64(r.SpeedBps) / 8.0
+		// Another server may have polled this device since this one last did, for weeks.
+		keep := max(15*time.Minute, 3*time.Duration(dev.PollIntervalSec)*time.Second)
 
-		if bps, ok := p.counters.rate(ifID, model.MetricIfInOctets, r.InOctets, now, r.HasHC, maxBytesPerSec); ok {
+		if bps, ok := p.counters.rate(keep, ifID, model.MetricIfInOctets, r.InOctets, now, r.HasHC, maxBytesPerSec); ok {
 			inBps := bps * 8
 			add(model.MetricIfInBps, inBps, ifID)
 			if r.SpeedBps > 0 {
 				add(model.MetricIfUtilInPct, clampPct(inBps/float64(r.SpeedBps)*100), ifID)
 			}
 		}
-		if bps, ok := p.counters.rate(ifID, model.MetricIfOutOctets, r.OutOctets, now, r.HasHC, maxBytesPerSec); ok {
+		if bps, ok := p.counters.rate(keep, ifID, model.MetricIfOutOctets, r.OutOctets, now, r.HasHC, maxBytesPerSec); ok {
 			outBps := bps * 8
 			add(model.MetricIfOutBps, outBps, ifID)
 			if r.SpeedBps > 0 {
@@ -373,19 +488,30 @@ func (p *Poller) pollInterfaces(ctx context.Context, client *snmpx.Client, dev m
 			{model.MetricIfInDiscards, model.MetricIfInDiscardsPerS, uint64(r.InDiscards)},
 			{model.MetricIfOutDiscards, model.MetricIfOutDiscardsPerS, uint64(r.OutDiscards)},
 		} {
-			if perSec, ok := p.counters.rate(ifID, c.counter, c.value, now, false, 0); ok {
+			if perSec, ok := p.counters.rate(keep, ifID, c.counter, c.value, now, false, 0); ok {
 				add(c.rate, perSec, ifID)
 			}
 		}
 	}
 
-	return len(rows), nil
+	return nil
 }
 
 // dial opens an SNMP session using the device's assigned credential.
 func (p *Poller) dial(ctx context.Context, dev model.Device) (*snmpx.Client, error) {
-	sealed, err := p.st.GetSealedCredential(ctx, dev.TenantID, *dev.CredentialID)
+	// The device has been silent for all the time there was.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("no time left: %w", err)
+	}
+	// Cut short by a device that has left little of that time, it would look as if it were the
+	// database that does not answer.
+	c, cancel := withDatabase(ctx)
+	sealed, err := p.st.GetSealedCredential(c, dev.TenantID, *dev.CredentialID)
+	cancel()
 	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) && (store.Broken(err) || store.IsUnreachable(err)) {
+			err = errors.Join(errDatabase, err)
+		}
 		return nil, fmt.Errorf("load credential: %w", err)
 	}
 	secret, err := p.vlt.Open(sealed.SecretEnc)

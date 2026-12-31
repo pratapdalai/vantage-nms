@@ -1,8 +1,7 @@
 # Single-host deployment: PostgreSQL plus one collector binary.
 #
-# This is the whole product. The same binary scales out by running more of it —
-# discovery jobs are claimed with FOR UPDATE SKIP LOCKED, so replicas never
-# double-claim, and polling can be disabled per instance to make an API-only node.
+# This is the whole product. docker-compose.ha.yml has two servers that take over from
+# each other.
 
 name: vantage
 
@@ -36,6 +35,9 @@ services:
       VANTAGE_LISTEN: ":8080"
       VANTAGE_LOG_FORMAT: json
       VANTAGE_KEY_FILE: /var/lib/vantage/vantage-kek.key
+      # Or it is called by the id of the container, and one that is made anew after a crash is
+      # taken for another server and the old one for lost.
+      VANTAGE_CLUSTER_NODE_NAME: vantage
       # Remove these two after the first login.
       VANTAGE_BOOTSTRAP_EMAIL: ${VANTAGE_BOOTSTRAP_EMAIL:-admin@example.com}
       VANTAGE_BOOTSTRAP_PASSWORD: ${VANTAGE_BOOTSTRAP_PASSWORD:?set a bootstrap password in .env}
@@ -57,6 +59,9 @@ services:
       # Holds the key-encryption key. Back this volume up: without it, every stored
       # device credential is unreadable.
       - keys:/var/lib/vantage
+    # Time to finish the device whose configuration is being changed: push.timeout, which is 10
+    # minutes unless told otherwise, and some more. It takes a few seconds when there is none.
+    stop_grace_period: 12m
     cap_add:
       - NET_RAW          # ICMP probing; the poller degrades to SNMP-only without it
     restart: unless-stopped

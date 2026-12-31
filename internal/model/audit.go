@@ -14,8 +14,20 @@ import "sort"
 // action in one place makes the vocabulary closed, so a filter that returns nothing
 // means nothing happened.
 const (
-	AuditLogin          = "auth.login"
-	AuditLoginFailed    = "auth.login.failed"
+	AuditLogin       = "auth.login"
+	AuditLoginFailed = "auth.login.failed"
+	// AuditLoginLimited stands for many failures: that there are too many, and then how many
+	// more there have been. See store.SignInFailed.
+	AuditLoginLimited = "auth.login.limited"
+	AuditLogout       = "auth.logout"
+
+	// AuditLoginBreakGlass is a password accepted while single sign-on is required.
+	AuditLoginBreakGlass   = "auth.login.break_glass"
+	AuditSSOProviderSave   = "sso.provider.save"
+	AuditSSOProviderDelete = "sso.provider.delete"
+	AuditSSOSettings       = "sso.settings"
+	AuditUserSSOLink       = "user.sso_link"
+
 	AuditAlertAck       = "alert.ack"
 	AuditAlertClose     = "alert.close"
 	AuditRuleSave       = "alert_rule.save"
@@ -31,13 +43,15 @@ const (
 	AuditDiscoveryStart = "discovery.create"
 	AuditCredCreate     = "credential.create"
 	AuditCredDelete     = "credential.delete"
-	AuditUserCreate     = "user.create"
-	AuditUserUpdate     = "user.update"
-	AuditUserDisable    = "user.disable"
-	AuditUserEnable     = "user.enable"
-	AuditUserDelete     = "user.delete"
-	AuditUserPwReset    = "user.password_reset"
-	AuditUserPwChange   = "user.password_change"
+	// AuditNewKey is a start with VANTAGE_NEW_KEY that replaced the key in use.
+	AuditNewKey       = "credential.new_key"
+	AuditUserCreate   = "user.create"
+	AuditUserUpdate   = "user.update"
+	AuditUserDisable  = "user.disable"
+	AuditUserEnable   = "user.enable"
+	AuditUserDelete   = "user.delete"
+	AuditUserPwReset  = "user.password_reset"
+	AuditUserPwChange = "user.password_change"
 
 	// AuditEventSourceDecide records adopting an unknown event sender onto a device,
 	// or deciding to ignore it. Ignoring is the one that matters: it stops the
@@ -103,6 +117,12 @@ const (
 	AuditComplianceWaiverRevoke = "compliance.waiver.revoke"
 	AuditComplianceExport       = "compliance.export"
 	AuditComplianceProbe        = "compliance.probe"
+
+	// The servers this product itself runs on, recorded by the product. While one is gone,
+	// some of what is monitored may not have been, and this says from when to when.
+	AuditServerStart = "server.start"
+	AuditServerLost  = "server.lost"
+	AuditServerBack  = "server.back"
 )
 
 // Audit categories group actions the way an operator asks for them.
@@ -128,6 +148,7 @@ const (
 	// the product reading devices, and this one records people deciding what a correct
 	// device looks like and which incorrect ones to tolerate.
 	AuditCatCompliance = "compliance"
+	AuditCatServers    = "servers"
 )
 
 // AuditActionInfo describes one action for readers: a label a human can act on, the
@@ -150,8 +171,18 @@ type AuditActionInfo struct {
 // auditActions is the catalog. It is keyed by code so the writers above and the
 // readers below cannot drift apart.
 var auditActions = map[string]AuditActionInfo{
-	AuditLogin:       {AuditLogin, "Signed in", AuditCatAccess, true, false},
-	AuditLoginFailed: {AuditLoginFailed, "Sign-in failed", AuditCatAccess, true, false},
+	AuditLogin:        {AuditLogin, "Signed in", AuditCatAccess, true, false},
+	AuditLoginFailed:  {AuditLoginFailed, "Sign-in failed", AuditCatAccess, true, false},
+	AuditLoginLimited: {AuditLoginLimited, "Too many failed sign-ins", AuditCatAccess, true, false},
+	AuditLogout:       {AuditLogout, "Signed out", AuditCatAccess, true, false},
+	// Not an ordinary sign-in. Either the identity provider was down, or somebody used the
+	// one password that gets past it.
+	AuditLoginBreakGlass: {AuditLoginBreakGlass, "Signed in with a break-glass account", AuditCatAccess, true, false},
+	// Whoever controls the provider, or which groups are administrators, controls every
+	// account here without touching any of them.
+	AuditSSOProviderSave:   {AuditSSOProviderSave, "Created or changed an identity provider", AuditCatAccounts, true, false},
+	AuditSSOProviderDelete: {AuditSSOProviderDelete, "Deleted an identity provider", AuditCatAccounts, true, false},
+	AuditSSOSettings:       {AuditSSOSettings, "Changed how people sign in", AuditCatAccounts, true, false},
 
 	AuditAlertAck: {AuditAlertAck, "Acknowledged an alert", AuditCatAlerting, false, false},
 	// Closing is marked as silencing and acknowledging is not, and the difference is
@@ -283,6 +314,12 @@ var auditActions = map[string]AuditActionInfo{
 	AuditComplianceProbe: {AuditComplianceProbe,
 		"Tested devices for specific credentials", AuditCatCompliance, true, false},
 
+	AuditServerStart: {AuditServerStart, "Started a monitoring server", AuditCatServers, false, false},
+	// Silences: until its work is taken over nobody does it, and what devices send to its
+	// address is lost for as long as it is away.
+	AuditServerLost: {AuditServerLost, "Lost a monitoring server", AuditCatServers, false, true},
+	AuditServerBack: {AuditServerBack, "A lost monitoring server came back", AuditCatServers, false, false},
+
 	AuditMaintCreate: {AuditMaintCreate, "Opened a maintenance window", AuditCatSuppression, false, true},
 	AuditMaintUpdate: {AuditMaintUpdate, "Changed a maintenance window", AuditCatSuppression, false, true},
 	AuditMaintEnd:    {AuditMaintEnd, "Ended a maintenance window early", AuditCatSuppression, false, false},
@@ -298,6 +335,9 @@ var auditActions = map[string]AuditActionInfo{
 
 	AuditCredCreate: {AuditCredCreate, "Added a credential", AuditCatCredentials, true, false},
 	AuditCredDelete: {AuditCredDelete, "Deleted a credential", AuditCatCredentials, true, false},
+	// Everything sealed before is unreadable after it, and everybody has been signed out. Also
+	// what somebody would do who has the server and not its key.
+	AuditNewKey: {AuditNewKey, "Started with a new credential key", AuditCatCredentials, true, false},
 
 	// Every account action is a security event. Who holds an account, and at what
 	// role, is the complete answer to who can reach the estate's credentials and who
@@ -310,6 +350,7 @@ var auditActions = map[string]AuditActionInfo{
 	AuditUserDelete:   {AuditUserDelete, "Deleted an account", AuditCatAccounts, true, false},
 	AuditUserPwReset:  {AuditUserPwReset, "Reset someone's password", AuditCatAccounts, true, false},
 	AuditUserPwChange: {AuditUserPwChange, "Changed their own password", AuditCatAccounts, true, false},
+	AuditUserSSOLink:  {AuditUserSSOLink, "Signed in through a provider for the first time", AuditCatAccounts, true, false},
 
 	// Silences, because one of the two decisions this records is "discard everything
 	// this address sends". An operator reading the trail after a quiet night needs

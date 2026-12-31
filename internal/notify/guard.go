@@ -75,6 +75,10 @@ type Guard struct {
 	// it is keyed on a name the operator typed and that redirects are refused outright
 	// while it is set -- see HTTPClient.
 	bypassed bool
+
+	// unchecked is set only by CheckChannel, on a guard that never dials. It leaves out where
+	// a host is, and nothing else.
+	unchecked bool
 }
 
 // blockReason returns why an address is refused, or "" if it is allowed.
@@ -224,6 +228,9 @@ func (g Guard) CheckHost(ctx context.Context, host string) error {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return fmt.Errorf("%w: no host was given", ErrBlocked)
+	}
+	if g.unchecked {
+		return nil
 	}
 	if g.hostAllowed(host) {
 		// Named by the operator, which lifts both tiers here exactly as it does at the

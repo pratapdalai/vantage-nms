@@ -166,7 +166,7 @@ export function EventsPage() {
             <Empty title="No events in this window">
               {health?.enabled
                 ? 'Either nothing has been sent, or the devices are not configured to log here. The listener counters above say which.'
-                : 'Both push listeners are disabled. Enable syslog.enabled or trap.enabled in the server configuration to receive events.'}
+                : 'No running server listens for events. Set syslog.enabled or trap.enabled in the configuration of the one that the devices send to.'}
             </Empty>
           ) : (
             <EventTable events={events} onSelect={setSelected} />
@@ -200,8 +200,8 @@ function IngestBanner({ health }: { health: IngestHealth | null }) {
   if (!health.enabled) {
     return (
       <div className="banner banner-info">
-        <strong>Push ingestion is off.</strong> Neither the syslog nor the trap listener
-        is running, so nothing on this page will ever populate. They are disabled by
+        <strong>Push ingestion is off.</strong> No running server has a syslog or a trap
+        listener, so nothing on this page will ever populate. They are disabled by
         default because binding ports 514 and 162 opens unauthenticated inputs, which
         is a decision for the operator rather than the installer.
       </div>

@@ -45,7 +45,8 @@ type Config struct {
 	// deployment whose notification sink really is on this host.
 	AllowHosts []string `yaml:"allow_hosts"`
 
-	// ReconcileWindow bounds the sweep that finds firing alerts nobody was told about.
+	// ReconcileWindow bounds the sweeps that find what nobody was told about: firing
+	// alerts, and alerts that ended where only their beginning was announced.
 	// It is a window rather than "everything" so that enabling a channel does not
 	// deliver the estate's entire alert history into it.
 	ReconcileWindow time.Duration `yaml:"reconcile_window"`

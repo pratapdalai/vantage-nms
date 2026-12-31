@@ -98,7 +98,14 @@ type Service struct {
 	// sla is the breach/warning announcer, separate from announcer because the payload
 	// is a period rather than a run. See SLAAnnouncer.
 	sla SLAAnnouncer
+	// node is the server this runs on, for the record of who was computing what.
+	node string
+	// again is how long to wait before asking a database that does not answer once more.
+	again time.Duration
 }
+
+// SetNode says which server this is. Called before the service is started.
+func (s *Service) SetNode(id string) { s.node = id }
 
 // New builds the service.
 func New(st *store.Store, cfg Config, log *slog.Logger) *Service {
@@ -114,7 +121,7 @@ func New(st *store.Store, cfg Config, log *slog.Logger) *Service {
 	if cfg.SLATick <= 0 {
 		cfg.SLATick = 5 * time.Minute
 	}
-	return &Service{st: st, cfg: cfg, log: log}
+	return &Service{st: st, cfg: cfg, log: log, again: 5 * time.Second}
 }
 
 // SetAnnouncer wires delivery in. Optional: with no announcer a scheduled report still
@@ -152,9 +159,7 @@ func (s *Service) Start(ctx context.Context, req RunRequest) (model.ReportRun, e
 		return run, err
 	}
 	go func() {
-		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.Timeout)
-		defer cancel()
-		if err := s.execute(bg, req, run); err != nil {
+		if err := s.execute(context.WithoutCancel(ctx), req, run); err != nil {
 			s.log.Warn("report run failed",
 				"subsystem", "reporting", "run_id", run.ID, "report", req.Def.Name, "error", err)
 		}
@@ -168,9 +173,7 @@ func (s *Service) RunNow(ctx context.Context, req RunRequest) (model.ReportRun, 
 	if err != nil {
 		return run, err
 	}
-	bg, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
-	defer cancel()
-	if err := s.execute(bg, req, run); err != nil {
+	if err := s.execute(ctx, req, run); err != nil {
 		return run, err
 	}
 	return s.st.GetReportRun(ctx, req.TenantID, run.ID)
@@ -205,58 +208,138 @@ func (s *Service) begin(ctx context.Context, req RunRequest) (model.ReportRun, e
 		PeriodEnd:   end.UTC(),
 		Trigger:     trigger,
 		CreatedBy:   req.Actor,
-	})
+	}, s.node)
 }
 
-// execute does the measurement and completes the run, whatever happens.
+// execute does the measurement, within the time a report may take, and completes the run,
+// whatever happens.
+//
+// ctx ends when this server stops, and also when it loses the lease the schedule is run under,
+// which takes no more than a database that does not answer for some seconds. What is then
+// written down about the run is written regardless of ctx: nobody else would do it while this
+// server is alive, and until it is done the report counts as running and is refused.
 func (s *Service) execute(ctx context.Context, req RunRequest, run model.ReportRun) error {
-	rows, summary, err := s.compute(ctx, req.TenantID, run)
-	if err != nil {
-		// The failure is recorded against the run rather than only logged. A report
-		// that failed has to be visible where the report is looked for, not only to
-		// whoever reads the server log.
-		if ferr := s.st.FinishReportRun(ctx, req.TenantID, run.ID, map[string]any{}, 0, err); ferr != nil {
-			s.log.Error("could not record a failed report run",
-				"subsystem", "reporting", "run_id", run.ID, "error", ferr)
+	work, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+	defer cancel()
+
+	rows, summary, err := s.compute(work, req.TenantID, run)
+	if err == nil {
+		for i := range rows {
+			rows[i].RunID = run.ID
 		}
-		return err
+		_, err = s.st.WriteReportRows(work, req.TenantID, rows)
+	}
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		return s.interrupted(ctx, req, run, "The report was interrupted: the server computing it was stopped, or could not reach the database for a while.", err)
+	case work.Err() != nil:
+		// Said in words that name the setting. The error itself is about whichever query was
+		// waiting at that moment.
+		err = fmt.Errorf("the report was not finished within %s, which is as long as one may take: "+
+			"give it a shorter period or fewer devices, or raise reporting.timeout", s.cfg.Timeout)
+		return s.failed(ctx, req, run, err)
+	case store.Broken(err):
+		return s.interrupted(ctx, req, run, "The report was interrupted, because the database stopped answering while it was being computed.", err)
+	default:
+		return s.failed(ctx, req, run, err)
 	}
 
-	for i := range rows {
-		rows[i].RunID = run.ID
+	if err := s.record(ctx, run, func(c context.Context) error {
+		return s.st.FinishReportRun(c, req.TenantID, run.ID, summary, len(rows), nil)
+	}, func(c context.Context) error {
+		s.log.Info("report complete",
+			"subsystem", "reporting", "run_id", run.ID, "report", run.Name,
+			"kind", string(run.Kind), "rows", len(rows))
+		return s.announce(c, req, run.ID)
+	}); err != nil {
+		return fmt.Errorf("record that the report is complete: %w", err)
 	}
-	if _, err := s.st.WriteReportRows(ctx, req.TenantID, rows); err != nil {
-		_ = s.st.FinishReportRun(ctx, req.TenantID, run.ID, summary, 0, err)
-		return err
-	}
-	if err := s.st.FinishReportRun(ctx, req.TenantID, run.ID, summary, len(rows), nil); err != nil {
-		return err
-	}
-
-	s.log.Info("report complete",
-		"subsystem", "reporting", "run_id", run.ID, "report", run.Name,
-		"kind", string(run.Kind), "rows", len(rows))
-
-	s.announce(ctx, req, run.ID)
 	return nil
 }
 
-func (s *Service) announce(ctx context.Context, req RunRequest, runID int64) {
+// failed records a run against which something is to be said. A report that failed has to be
+// visible where the report is looked for, not only to whoever reads the server log.
+func (s *Service) failed(ctx context.Context, req RunRequest, run model.ReportRun, why error) error {
+	return errors.Join(why, s.record(ctx, run, func(c context.Context) error {
+		return s.st.FinishReportRun(c, req.TenantID, run.ID, map[string]any{}, 0, why)
+	}))
+}
+
+// interrupted records a run that is nobody's fault, and has a scheduled one run once more.
+func (s *Service) interrupted(ctx context.Context, req RunRequest, run model.ReportRun, why string, err error) error {
+	if run.Trigger == "schedule" {
+		why += " It is run once more, unless that has been tried already."
+	}
+	return errors.Join(err, s.record(ctx, run, func(c context.Context) error {
+		return s.st.InterruptReportRun(c, req.TenantID, run.ID, why)
+	}))
+}
+
+// record writes down what became of a run, one step after the other, and does not give up
+// while the database is away. It waits for that no longer than ctx lasts, since the lease on
+// the schedule is only given back when the scheduler has returned, and goes on by itself after
+// that. If this server stops first, or it takes longer than a run is believed to be running,
+// Recover ends the run.
+func (s *Service) record(ctx context.Context, run model.ReportRun, steps ...func(context.Context) error) error {
+	own := context.WithoutCancel(ctx)
+	until := time.Now().Add(max(time.Hour, 2*s.cfg.Timeout))
+	done := make(chan error, 1)
+	go func() {
+		for _, step := range steps {
+			for {
+				c, cancel := context.WithTimeout(own, 30*time.Second)
+				err := step(c)
+				cancel()
+				if err == nil {
+					break
+				}
+				if !store.Broken(err) || time.Now().After(until) {
+					s.log.Error("could not record what became of a report run",
+						"subsystem", "reporting", "run_id", run.ID, "report", run.Name, "error", err)
+					done <- err
+					return
+				}
+				s.log.Warn("the database does not answer, so what became of a report is recorded later",
+					"subsystem", "reporting", "run_id", run.ID, "report", run.Name, "error", err)
+				time.Sleep(s.again)
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	// It has usually been written by now, or is about to be.
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(time.Second):
+		return ctx.Err()
+	}
+}
+
+// announce tells the channel of a report that it has finished. It may be asked again.
+func (s *Service) announce(ctx context.Context, req RunRequest, runID int64) error {
 	if s.announcer == nil || req.Def.ChannelID == nil {
-		return
+		return nil
 	}
 	run, err := s.st.GetReportRun(ctx, req.TenantID, runID)
-	if err != nil {
-		return
+	if err == nil {
+		err = s.announcer.AnnounceReport(ctx, *req.Def.ChannelID, run)
 	}
-	if err := s.announcer.AnnounceReport(ctx, *req.Def.ChannelID, run); err != nil {
+	if err != nil && !store.Broken(err) {
 		// A report that could not be announced is still a report. The failure belongs
 		// in the log and in the notification subsystem's own delivery record, not in
 		// the run's error field -- marking the run failed would say the figures are
 		// wrong, which they are not.
 		s.log.Warn("could not announce a finished report",
 			"subsystem", "reporting", "run_id", runID, "error", err)
+		return nil
 	}
+	return err
 }
 
 // compute dispatches on the kind and returns the rows and the headline.
@@ -281,7 +364,7 @@ func (s *Service) compute(ctx context.Context, tenantID int64, run model.ReportR
 	case model.ReportInventory:
 		return s.inventory(ctx, tenantID, run, devices, sites, window)
 	}
-	return nil, nil, fmt.Errorf("unknown report kind %q", run.Kind)
+	return nil, nil, store.Refusal(fmt.Sprintf("unknown report kind %q", run.Kind))
 }
 
 // scope expands a selector into the devices it matches.

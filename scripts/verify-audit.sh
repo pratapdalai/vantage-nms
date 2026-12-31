@@ -17,6 +17,10 @@
 
 set -uo pipefail
 
+# Every run brings a key of its own to a database that may have seen another, and starts
+# servers one after the other that must not wait for the last one to be given up.
+export VANTAGE_NEW_KEY=true VANTAGE_CLUSTER_HEARTBEAT=500ms VANTAGE_CLUSTER_DEAD_AFTER=2s
+
 BIN="${BIN:-./bin/vantaged.exe}"
 [ -x "$BIN" ] || BIN=./bin/vantaged
 PORT="${PORT:-18084}"
@@ -175,7 +179,8 @@ sql "SELECT count(*) FROM audit_log WHERE action='auth.login' AND actor='${EMAIL
 
 say "3. The vocabulary is published, not inferred"
 fetch "/audit/catalog"
-for code in auth.login.failed maintenance.create credential.delete topology.set_roots \
+for code in auth.login.failed auth.login.limited auth.logout maintenance.create \
+            credential.delete credential.new_key topology.set_roots \
             user.create user.delete user.password_reset event_source.decide alert.close \
             config.view_raw config.host_key_forget \
             notify.channel.save notify.channel.delete notify.test \
@@ -191,8 +196,8 @@ for code in auth.login.failed maintenance.create credential.delete topology.set_
     || bad "catalog is missing ${code}"
 done
 n_actions="$(grep -o '"code":"[^"]*"' "$BODY" | wc -l | tr -d ' ')"
-[ "$n_actions" = "59" ] && ok "catalog lists all 59 actions" \
-  || bad "catalog lists ${n_actions} actions, expected 59"
+[ "$n_actions" = "70" ] && ok "catalog lists all 70 actions" \
+  || bad "catalog lists ${n_actions} actions, expected 70"
 grep -q '"suppression"' "$BODY" \
   && ok "catalog groups actions into areas" || bad "catalog has no categories"
 

@@ -158,6 +158,8 @@ const KIND_WORDS: Record<NotifyKind, string> = {
   'sla.breach': 'service level breached',
   'sla.at_risk': 'service level at risk',
   'compliance.violation': 'compliance violation',
+  'node.lost': 'server lost',
+  'node.back': 'server back',
   test: 'test',
 }
 

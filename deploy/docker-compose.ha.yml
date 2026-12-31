@@ -1,0 +1,110 @@
+# Two servers behind a load balancer, on one host, to see them take over from each other.
+#
+# This shows how the parts fit together. It is not high availability yet: the host, the
+# load balancer and the database are still one of each. For that, put each server on a machine
+# of its own with a copy of the key file, and use a PostgreSQL that has a standby. See section
+# 14 of docs/01-RUNNING.md.
+#
+#   docker compose -f deploy/docker-compose.ha.yml up --build
+#   docker compose -f deploy/docker-compose.ha.yml kill vantage-a     # and watch /servers
+
+name: vantage-ha
+
+x-server: &server
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: vantage:local
+  cap_add:
+    - NET_RAW
+  volumes:
+    # Both use the same key file. The first to start makes it; the other waits for that.
+    - keys:/var/lib/vantage
+  # Time to finish the device whose configuration is being changed: push.timeout, which is 10
+  # minutes unless told otherwise, the delay below, and some more. It takes a few seconds when
+  # there is none.
+  stop_grace_period: 12m
+  restart: unless-stopped
+
+x-environment: &environment
+  VANTAGE_DATABASE_URL: postgres://vantage:${POSTGRES_PASSWORD}@db:5432/vantage?sslmode=disable
+  VANTAGE_LISTEN: ":8080"
+  VANTAGE_LOG_FORMAT: json
+  VANTAGE_KEY_FILE: /var/lib/vantage/vantage-kek.key
+  VANTAGE_CLUSTER_SHUTDOWN_DELAY: 5s
+  # The address of the proxy below, and only that: whoever is named here is believed about who
+  # sent a request.
+  VANTAGE_SERVER_TRUSTED_PROXIES: 172.31.250.10
+  VANTAGE_REPORTING_ENABLED: "true"
+  # Remove these two after the first login.
+  VANTAGE_BOOTSTRAP_EMAIL: ${VANTAGE_BOOTSTRAP_EMAIL:-admin@example.com}
+  VANTAGE_BOOTSTRAP_PASSWORD: ${VANTAGE_BOOTSTRAP_PASSWORD:?set a bootstrap password in .env}
+
+services:
+  db:
+    image: timescale/timescaledb:2.17.2-pg16
+    environment:
+      POSTGRES_USER: vantage
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: vantage
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vantage -d vantage"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  vantage-a:
+    <<: *server
+    environment:
+      <<: *environment
+      VANTAGE_CLUSTER_NODE_NAME: vantage-a
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/v1/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      db:
+        condition: service_healthy
+
+  vantage-b:
+    <<: *server
+    environment:
+      <<: *environment
+      VANTAGE_CLUSTER_NODE_NAME: vantage-b
+    depends_on:
+      db:
+        condition: service_healthy
+      vantage-a:
+        condition: service_healthy
+
+  proxy:
+    image: haproxy:3.0-alpine
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "8080:8080"
+    networks:
+      default:
+        ipv4_address: 172.31.250.10
+    depends_on:
+      - vantage-a
+      - vantage-b
+    restart: unless-stopped
+
+# So that the proxy has the same address every time. If something else on this host uses these
+# addresses already, change them here and in the two places above.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+          # Docker hands out addresses from this half, and the proxy's is in the other.
+          ip_range: 172.31.250.128/25
+
+volumes:
+  pgdata:
+  keys:

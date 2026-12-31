@@ -117,7 +117,8 @@ export function SettingsPage({ user }: { user: User }) {
       {error && <Banner tone="error">{error}</Banner>}
       {notice && <Banner tone="good">{notice}</Banner>}
 
-      <Card
+      {/* Somebody who signs in through a provider has no password here to change. */}
+      {user.has_password && <Card
         title="Your password"
         note="Changing it ends every other session signed in with the old one, and leaves this one open. The current password is asked for because a session is not proof that the person at the keyboard owns it."
       >
@@ -155,7 +156,7 @@ export function SettingsPage({ user }: { user: User }) {
         >
           {pwBusy ? 'Changing…' : 'Change password'}
         </button>
-      </Card>
+      </Card>}
 
       <Card
         title="Collector health"

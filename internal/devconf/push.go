@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/model"
@@ -99,6 +103,13 @@ func DefaultPushConfig() PushConfig {
 	}
 }
 
+// PushRules are what a server that applies changes holds them to. It tells them to the others,
+// because a change can be approved on any of them.
+type PushRules struct {
+	FourEyes   bool `json:"four_eyes"`
+	MaxDevices int  `json:"max_devices"`
+}
+
 // PushAnnouncer is how a finished job reaches a notification channel. An interface
 // rather than the notifier itself, so that the service can be built and tested on a
 // node with notifications switched off.
@@ -125,16 +136,18 @@ type PushService struct {
 
 	mu       sync.Mutex
 	announce PushAnnouncer
+	busy     map[int64]bool // jobs being worked on, whether by the loop or for the API
+	stopping bool
+
+	// patience is how long a database that does not answer is asked again, and again is how
+	// long to wait in between.
+	patience, again time.Duration
 }
 
 // NewPush builds the service.
 func NewPush(st *store.Store, vlt *vault.Vault, reg *drivers.Registry, backup *Service,
 	cfg PushConfig, ssh SSHOptions, log *slog.Logger) *PushService {
 
-	host, _ := os.Hostname()
-	if host == "" {
-		host = "collector"
-	}
 	if cfg.Tick <= 0 {
 		cfg.Tick = 10 * time.Second
 	}
@@ -152,7 +165,106 @@ func NewPush(st *store.Store, vlt *vault.Vault, reg *drivers.Registry, backup *S
 	}
 	return &PushService{
 		st: st, vlt: vlt, reg: reg, backup: backup, cfg: cfg, ssh: ssh,
-		log: log, who: fmt.Sprintf("%s/%d", host, os.Getpid()),
+		log: log, who: thisProcess(), busy: map[int64]bool{},
+		patience: cfg.Timeout / 2, again: 2 * time.Second,
+	}
+}
+
+// thisProcess names a worker that has not been told which server it belongs to.
+func thisProcess() string {
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "collector"
+	}
+	return fmt.Sprintf("%s/%d", host, os.Getpid())
+}
+
+// SetNode has the service claim work as this server. Called before it is started.
+func (s *PushService) SetNode(id string) { s.who = id }
+
+// SetNode has the service claim work as this server. Called before it is started.
+func (s *Service) SetNode(id string) { s.who = id }
+
+// Stop has the service begin no further device, and waits until those it is changing are
+// done or ctx is. A device abandoned in the middle of a change is the one thing a restart
+// must not leave behind.
+func (s *PushService) Stop(ctx context.Context) {
+	s.mu.Lock()
+	s.stopping = true
+	n := len(s.busy)
+	s.mu.Unlock()
+	if n > 0 {
+		s.log.Info("finishing the devices that are being changed before stopping", "jobs", n)
+	}
+	for {
+		s.mu.Lock()
+		n = len(s.busy)
+		s.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			s.log.Error("stopping in the middle of a configuration change", "jobs", n,
+				"meaning", "nobody can say what state the devices that were being changed are in")
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func (s *PushService) isStopping() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
+}
+
+// turn waits until nobody else in this process works on a job, and marks it as being worked on.
+// It returns false once the service is stopping.
+//
+// The claim in the database tells servers apart, and not two goroutines of one server. There can
+// be two for a moment: a request that was held up on its way from claiming a job to working on it
+// finds that the loop has given the claim up as left over and taken the job itself. Whoever
+// comes second finds out from the database what is left to do.
+func (s *PushService) turn(id int64) (done func(), ok bool) {
+	for {
+		s.mu.Lock()
+		if s.stopping {
+			s.mu.Unlock()
+			return nil, false
+		}
+		if !s.busy[id] {
+			s.busy[id] = true
+			s.mu.Unlock()
+			return func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				delete(s.busy, id)
+			}, true
+		}
+		s.mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// insist repeats a question to the database for as long as it does not answer: for a
+// failover, that is, and not for ever. It gives up when the service is stopping, unless
+// what is to be recorded has already happened to a device.
+func (s *PushService) insist(ctx context.Context, happened bool, ask func(context.Context) error) error {
+	until := time.Now().Add(s.patience)
+	for {
+		c, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := ask(c)
+		cancel()
+		if err == nil || !store.Broken(err) ||
+			ctx.Err() != nil || time.Now().After(until) || !happened && s.isStopping() {
+			return err
+		}
+		s.log.Warn("the database does not answer in the middle of a configuration change; trying again", "error", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(s.again):
+		}
 	}
 }
 
@@ -183,28 +295,25 @@ func (s *PushService) MaxDevices() int { return s.cfg.MaxDevices }
 // not pick the same job up and run it concurrently.
 func (s *PushService) Who() string { return s.who }
 
-// Run is the worker loop.
+// Run is the worker loop. Where configuration push is switched off it takes up nothing, and
+// only gives back what this server was asked to plan and could not finish.
 func (s *PushService) Run(ctx context.Context) {
-	s.log.Info("configuration push is on",
-		"four_eyes", s.cfg.FourEyes,
-		"max_devices", s.cfg.MaxDevices,
-		"note", "this node will write to network devices")
+	if s.cfg.Enabled {
+		s.log.Info("configuration push is on",
+			"four_eyes", s.cfg.FourEyes,
+			"max_devices", s.cfg.MaxDevices,
+			"note", "this node will write to network devices")
 
-	// A collector that died holding a job leaves devices that may be sitting with a
-	// revert timer running. Say so at startup, loudly, because nothing else in the
-	// product would mention it and the window is minutes.
-	if armed, err := s.st.ArmedPushTasks(ctx, 0); err == nil && len(armed) > 0 {
-		s.log.Warn("devices are holding an unconfirmed change",
-			"count", len(armed),
-			"meaning", "a revert timer is running and these devices will put their own configuration back",
-			"fix", "open the job and look at the devices listed on it")
+		// A collector that died holding a job leaves devices that may be sitting with a
+		// revert timer running. Say so at startup, loudly, because nothing else in the
+		// product would mention it and the window is minutes.
+		if armed, err := s.st.ArmedPushTasks(ctx, 0); err == nil && len(armed) > 0 {
+			s.log.Warn("devices are holding an unconfirmed change",
+				"count", len(armed),
+				"meaning", "a revert timer is running and these devices will put their own configuration back",
+				"fix", "open the job and look at the devices listed on it")
+		}
 	}
-	if n, err := s.st.ReleaseStalePushClaims(ctx, 3*s.cfg.Timeout); err != nil {
-		s.log.Error("release stale push claims", "error", err)
-	} else if n > 0 {
-		s.log.Info("requeued push jobs left claimed by a previous run", "count", n)
-	}
-
 	ticker := time.NewTicker(s.cfg.Tick)
 	defer ticker.Stop()
 	for {
@@ -218,6 +327,20 @@ func (s *PushService) Run(ctx context.Context) {
 }
 
 func (s *PushService) cycle(ctx context.Context) {
+	if s.isStopping() {
+		return
+	}
+	s.mu.Lock()
+	busy := slices.AppendSeq([]int64{}, maps.Keys(s.busy))
+	s.mu.Unlock()
+	if n, err := s.st.ReleaseOwnPushClaims(ctx, s.who, busy); err != nil {
+		s.log.Error("release leftover push claims", "error", err)
+	} else if n > 0 {
+		s.log.Warn("push jobs that were left unfinished can be taken up again", "count", n)
+	}
+	if !s.cfg.Enabled {
+		return
+	}
 	jobs, err := s.st.ClaimPushJobs(ctx, s.cfg.Jobs, s.who)
 	if err != nil {
 		s.log.Error("claim push jobs", "error", err)
@@ -231,7 +354,9 @@ func (s *PushService) cycle(ctx context.Context) {
 			switch j.State {
 			case model.PushJobPlanning:
 				s.plan(ctx, j)
-			case model.PushJobApplying:
+			case model.PushJobApplying, model.PushJobCancelled:
+				// One that was cancelled after it had begun has nothing left to send, and
+				// what became of it is still to be written down.
 				s.apply(ctx, j)
 			}
 		}(j)
@@ -256,9 +381,20 @@ func (s *PushService) Plan(ctx context.Context, j model.PushJob) { s.plan(ctx, j
 func (s *PushService) Apply(ctx context.Context, j model.PushJob) { s.apply(ctx, j) }
 
 func (s *PushService) plan(ctx context.Context, j model.PushJob) {
-	tasks, err := s.st.ListPushTasks(ctx, j.TenantID, j.ID)
-	if err != nil {
-		s.fail(ctx, j, fmt.Sprintf("read the job's devices: %v", err))
+	done, ok := s.turn(j.ID)
+	if !ok {
+		return // another server plans it
+	}
+	defer done()
+	ctx = store.WithPlanning(ctx, j.ID, s.who)
+	// A plan that is broken off because the database is away is not a plan that failed: the
+	// claim is given up in the next round, and the job planned from the start.
+	var tasks []model.PushTask
+	if err := s.insist(ctx, false, func(c context.Context) (err error) {
+		tasks, err = s.st.ListPushTasks(c, j.TenantID, j.ID)
+		return err
+	}); err != nil {
+		s.unread(ctx, j, "the job's devices", err)
 		return
 	}
 	if len(tasks) == 0 {
@@ -270,14 +406,16 @@ func (s *PushService) plan(ctx context.Context, j model.PushJob) {
 	// being made and planned is a refusal rather than an empty push: see PushJobBody.
 	var body string
 	if j.Kind == model.PushSnippet {
-		if body, err = s.st.PushJobBody(ctx, j.TenantID, j.ID, s.vlt); err != nil {
-			s.fail(ctx, j, SafeError(err))
-			return
-		}
-		// What the job carries is the rendering a reader sees. The values are sealed, and
-		// they are what is sent.
-		if j.Variables, err = s.st.PushJobVariables(ctx, j.TenantID, j.ID, s.vlt); err != nil {
-			s.fail(ctx, j, SafeError(err))
+		if err := s.insist(ctx, false, func(c context.Context) (err error) {
+			if body, err = s.st.PushJobBody(c, j.TenantID, j.ID, s.vlt); err != nil {
+				return err
+			}
+			// What the job carries is the rendering a reader sees. The values are sealed, and
+			// they are what is sent.
+			j.Variables, err = s.st.PushJobVariables(c, j.TenantID, j.ID, s.vlt)
+			return err
+		}); err != nil {
+			s.unread(ctx, j, "what the job sends", err)
 			return
 		}
 	}
@@ -287,40 +425,62 @@ func (s *PushService) plan(ctx context.Context, j model.PushJob) {
 	// do with a golden configuration.
 	var target string
 	if j.Kind == model.PushRestore {
-		if j.SourceVersionID == nil {
-			s.fail(ctx, j, "this restore names no stored configuration")
-			return
-		}
-		if target, err = s.st.ConfigBody(ctx, j.TenantID, *j.SourceVersionID, s.vlt); err != nil {
-			if errors.Is(err, store.ErrNoConfigBody) {
-				s.fail(ctx, j, model.NoteSealed)
-				return
-			}
-			s.fail(ctx, j, SafeError(err))
+		var err error
+		if target, err = s.target(ctx, j); err != nil {
+			s.unread(ctx, j, "the configuration to restore", err)
 			return
 		}
 	}
 
 	worst := model.RiskSafe
-	planned := 0
 	for _, t := range tasks {
-		risk := s.planOne(ctx, j, t, body, target)
-		worst = worst.Worse(risk)
-		if risk != model.RiskRefused {
-			planned++
+		if s.isStopping() {
+			// Reading a hundred devices takes longer than anybody waits for a server to
+			// stop. Another one starts over, if there is one that does this.
+			if !s.cfg.Enabled {
+				s.fail(ctx, j, "the server was stopped while it was planning this; ask for the change again")
+			}
+			return
 		}
+		var state model.PushJobState
+		var mine bool
+		if err := s.insist(ctx, false, func(c context.Context) (err error) {
+			state, mine, err = s.st.PushJobStanding(c, j.ID, s.who)
+			return err
+		}); err != nil {
+			s.unread(ctx, j, "whether a job is still to be planned", err)
+			return
+		}
+		if !mine || state != model.PushJobPlanning {
+			s.log.Info("a job is no longer this server's to plan", "job", j.ID, "state", string(state))
+			return
+		}
+		risk, err := s.planOne(ctx, j, t, body, target)
+		if err != nil {
+			// Not on to the next one: this device would be left out of the change without a word.
+			s.unread(ctx, j, "or record the plan for "+t.Hostname, err)
+			return
+		}
+		worst = worst.Worse(risk)
 	}
 
-	if err := s.st.SetPushJobRisk(ctx, j.TenantID, j.ID, worst); err != nil {
-		s.log.Error("record job risk", "job", j.ID, "error", err)
+	if err := s.insist(ctx, false, func(c context.Context) error {
+		return s.st.SetPushJobRisk(c, j.TenantID, j.ID, worst)
+	}); err != nil {
+		s.unread(ctx, j, "or record the risk of a job", err)
+		return // nobody may approve it without knowing that
 	}
 
 	// A job every one of whose devices was refused or had nothing to do never becomes
 	// "planned": there is nothing to approve, and presenting an empty job as awaiting
 	// approval invites somebody to approve nothing and believe they changed something.
-	counts, err := s.st.PushTaskStateCounts(ctx, j.ID)
-	if err != nil {
-		s.log.Error("tally planned tasks", "job", j.ID, "error", err)
+	var counts map[model.PushTaskState]int
+	if err := s.insist(ctx, false, func(c context.Context) (err error) {
+		counts, err = s.st.PushTaskStateCounts(c, j.ID)
+		return err
+	}); err != nil {
+		s.unread(ctx, j, "what was planned", err)
+		return
 	}
 	if counts[model.PushTaskPlanned] == 0 {
 		state := model.PushJobApplied
@@ -333,8 +493,11 @@ func (s *PushService) plan(ctx context.Context, j model.PushJob) {
 			state = model.PushJobFailed
 			reason = "nothing could be planned for any device in scope"
 		}
-		if err := s.st.FinishPushJob(ctx, j.TenantID, j.ID, state, reason); err != nil {
+		if err := s.insist(ctx, false, func(c context.Context) error {
+			return s.st.FinishPushJob(c, j.TenantID, j.ID, state, reason)
+		}); err != nil {
 			s.log.Error("finish an empty job", "job", j.ID, "error", err)
+			return
 		}
 		s.notify(ctx, j.TenantID, j.ID)
 		return
@@ -343,8 +506,11 @@ func (s *PushService) plan(ctx context.Context, j model.PushJob) {
 	// SetPushJobState clears the claim on its way to "planned", which matters here:
 	// this job may have been claimed by the API before it called Plan, and a job left
 	// claimed would never be applied by a worker loop again.
-	if err := s.st.SetPushJobState(ctx, j.TenantID, j.ID, model.PushJobPlanned, ""); err != nil {
+	if err := s.insist(ctx, false, func(c context.Context) error {
+		return s.st.SetPushJobState(c, j.TenantID, j.ID, model.PushJobPlanned, "")
+	}); err != nil {
 		s.log.Error("mark a job planned", "job", j.ID, "error", err)
+		return
 	}
 	s.log.Info("configuration change planned",
 		"job", j.ID, "name", j.Name, "kind", string(j.Kind),
@@ -357,16 +523,58 @@ func (s *PushService) plan(ctx context.Context, j model.PushJob) {
 // the same across the job, and different from every other job.
 func jobKeyScope(id int64) string { return fmt.Sprintf("push-job:%d", id) }
 
-// planOne plans one device, recording whatever it decides -- including a refusal.
-func (s *PushService) planOne(ctx context.Context, j model.PushJob, t model.PushTask,
-	body, target string) model.PushRisk {
+// target reads what a restore restores.
+func (s *PushService) target(ctx context.Context, j model.PushJob) (body string, err error) {
+	if j.SourceVersionID == nil {
+		return "", errSourceGone
+	}
+	err = s.insist(ctx, false, func(c context.Context) (err error) {
+		body, err = s.st.ConfigBody(c, j.TenantID, *j.SourceVersionID, s.vlt)
+		return err
+	})
+	return body, err
+}
 
-	block := func(reason string) model.PushRisk {
-		if err := s.st.SavePushTaskPlan(ctx, t.ID, model.PushTaskBlocked, "", "none",
-			store.StoredPlan{}, store.StoredPlan{}, reason); err != nil {
-			s.log.Error("record a blocked task", "task", t.ID, "error", err)
-		}
-		return model.RiskRefused
+// errSourceGone is a job whose template or stored configuration is no longer there.
+var errSourceGone = store.Refusal("what this change was made from is no longer stored; choose it again and ask for the change again")
+
+// cannot says why a job can never go on, given an error from reading what it needs. It returns
+// "" for one that says nothing about the job, because the database was away.
+func cannot(err error) string {
+	switch {
+	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, errSourceGone):
+		return errSourceGone.Error()
+	case errors.Is(err, store.ErrNoConfigBody):
+		return SafeError(err)
+	case store.Broken(err), errors.Is(err, store.ErrPushClaimLost):
+		return ""
+	}
+	return SafeError(err)
+}
+
+// unread deals with a job that cannot be planned, or not now. One that the database will not
+// have is ended, or it would be planned again and again for ever.
+func (s *PushService) unread(ctx context.Context, j model.PushJob, what string, err error) {
+	if why := cannot(err); why != "" {
+		s.fail(ctx, j, why)
+		return
+	}
+	s.log.Error("cannot read "+what+"; it is planned again later", "job", j.ID, "error", err)
+}
+
+// planOne plans one device, recording whatever it decides -- including a refusal. It returns
+// how risky what would be sent is, and an error if the decision could not be recorded.
+func (s *PushService) planOne(ctx context.Context, j model.PushJob, t model.PushTask,
+	body, target string) (model.PushRisk, error) {
+
+	save := func(ask func(context.Context) error) error { return s.insist(ctx, false, ask) }
+	// A device that is left out adds nothing to the risk of the job. It is not a reason to
+	// refuse the others either.
+	block := func(reason string) (model.PushRisk, error) {
+		return model.RiskSafe, save(func(c context.Context) error {
+			return s.st.SavePushTaskPlan(c, t.ID, model.PushTaskBlocked, "", "none",
+				store.StoredPlan{}, store.StoredPlan{}, reason)
+		})
 	}
 
 	d := s.reg.Get(t.Platform)
@@ -413,12 +621,11 @@ func (s *PushService) planOne(ctx context.Context, j model.PushJob, t model.Push
 	}
 	switch {
 	case errors.Is(err, ErrNothingToDo):
-		if werr := s.st.SavePushTaskPlan(ctx, t.ID, model.PushTaskNoChange,
-			strategyOf(j, d), confirmOf(d, j.Options), store.StoredPlan{},
-			store.StoredPlan{}, "the device already holds what was asked for"); werr != nil {
-			s.log.Error("record a no-change task", "task", t.ID, "error", werr)
-		}
-		return model.RiskSafe
+		return model.RiskSafe, save(func(c context.Context) error {
+			return s.st.SavePushTaskPlan(c, t.ID, model.PushTaskNoChange,
+				strategyOf(j, d), confirmOf(d, j.Options), store.StoredPlan{},
+				store.StoredPlan{}, "the device already holds what was asked for")
+		})
 	case err != nil:
 		return block(SafeError(err))
 	}
@@ -448,23 +655,26 @@ func (s *PushService) planOne(ctx context.Context, j model.PushJob, t model.Push
 	}
 	sealedBack.Display = p.Rollback
 
-	if err := s.st.SavePushTaskPlan(ctx, t.ID, state, p.Display.Strategy,
-		confirmOf(d, j.Options), sealedPlan, sealedBack, reason); err != nil {
-		s.log.Error("record a plan", "task", t.ID, "error", err)
-		return model.RiskRefused
+	if err := save(func(c context.Context) error {
+		return s.st.SavePushTaskPlan(c, t.ID, state, p.Display.Strategy,
+			confirmOf(d, j.Options), sealedPlan, sealedBack, reason)
+	}); err != nil {
+		return model.RiskSafe, err
 	}
 	// The pre-capture made during planning is recorded now: it is the configuration the
 	// plan was computed from, and if the job is applied within the window where the
 	// device has not moved, it is also the configuration to roll back to.
 	if preID > 0 {
-		if err := s.st.FinishPushTask(ctx, store.PushTaskResult{
-			TaskID: t.ID, State: state, PreVersionID: &preID,
-			Verification: Unverified("not applied yet"), Reason: reason,
+		if err := save(func(c context.Context) error {
+			return s.st.FinishPushTask(c, store.PushTaskResult{
+				TaskID: t.ID, State: state, PreVersionID: &preID,
+				Verification: Unverified("not applied yet"), Reason: reason,
+			})
 		}); err != nil {
-			s.log.Error("record the pre-change configuration", "task", t.ID, "error", err)
+			return model.RiskSafe, err
 		}
 	}
-	return p.Display.Risk
+	return p.Display.Risk, nil
 }
 
 // readCurrent captures the device and returns its configuration in the comparable form,
@@ -548,52 +758,109 @@ func confirmOf(d *drivers.Driver, o model.PushOptions) string {
 // --- Applying -------------------------------------------------------------------
 
 func (s *PushService) apply(ctx context.Context, j model.PushJob) {
-	pending, err := s.st.PendingPushTasks(ctx, j.ID)
-	if err != nil {
-		s.fail(ctx, j, fmt.Sprintf("read the job's devices: %v", err))
+	done, ok := s.turn(j.ID)
+	if !ok {
+		return // another server applies it
+	}
+	defer done()
+	// A device that has been started on is finished, whoever is waiting for this server to stop.
+	ctx = context.WithoutCancel(ctx)
+
+	// Nothing before the first device is a reason to end the job, unless it can never go on. If
+	// the database is away, the claim is given up in a later round and the job taken up again.
+	later := func(what string, err error) {
+		if errors.Is(err, store.ErrPushClaimLost) {
+			s.log.Info("a job is not this server's to apply, or no longer", "job", j.ID)
+			return
+		}
+		s.log.Error(what+"; the job is taken up again later", "job", j.ID, "error", err)
+	}
+
+	// This job is this server's and it has not begun, so what is marked as begun was begun by
+	// a server that is gone.
+	var orphans int64
+	if err := s.insist(ctx, false, func(c context.Context) (err error) {
+		orphans, err = s.st.AbandonedPushTasks(c, j.ID, s.who, model.NoteServerLost)
+		return err
+	}); err != nil {
+		later("cannot look for devices left in the middle of a change", err)
 		return
 	}
-	if len(pending) == 0 {
-		s.settle(ctx, j)
+	if orphans > 0 {
+		s.log.Error("a server stopped in the middle of a configuration change",
+			"job", j.ID, "devices", orphans,
+			"meaning", "nobody can say what state these devices are in", "fix", "look at each of them")
+	}
+
+	if j.Options.StopOnError {
+		// Whoever had the job before may have got as far as recording the failure, and no
+		// further.
+		var counts map[model.PushTaskState]int
+		if err := s.insist(ctx, false, func(c context.Context) (err error) {
+			counts, err = s.st.PushTaskStateCounts(c, j.ID)
+			return err
+		}); err != nil {
+			later("cannot tell whether a device has failed", err)
+			return
+		}
+		for st, n := range counts {
+			if n > 0 && stops(st) {
+				why := skipAfterFailure
+				if orphans > 0 {
+					why = "the job stopped at an earlier device whose state is not known"
+				}
+				s.settle(ctx, j, why, "")
+				return
+			}
+		}
+	}
+
+	var pending []model.PushTask
+	if err := s.insist(ctx, false, func(c context.Context) (err error) {
+		pending, err = s.st.PendingPushTasks(c, j.ID)
+		return err
+	}); err != nil {
+		later("cannot read the job's devices", err)
 		return
 	}
 
 	// A fresh read of the target for a restore: the job may have sat in "planned" for a
 	// week, and the stored version it names could have been pruned in the meantime.
 	var target string
-	if j.Kind == model.PushRestore && j.SourceVersionID != nil {
-		if target, err = s.st.ConfigBody(ctx, j.TenantID, *j.SourceVersionID, s.vlt); err != nil {
-			s.fail(ctx, j, fmt.Sprintf("%s: %s", model.NoteSealed, SafeError(err)))
+	if j.Kind == model.PushRestore && len(pending) > 0 {
+		var err error
+		if target, err = s.target(ctx, j); err != nil {
+			if why := cannot(err); why != "" {
+				s.settle(ctx, j, "the job could not go on: "+why, why)
+			} else {
+				later("cannot read the configuration to restore", err)
+			}
 			return
 		}
 	}
 
-	conc := j.Options.Concurrency
-	if conc < 1 {
-		conc = 1
-	}
-	if conc > model.MaxPushConcurrency {
-		conc = model.MaxPushConcurrency
-	}
-
-	stopped := false
-	for i := 0; i < len(pending) && !stopped; i += conc {
-		if ctx.Err() != nil {
-			return
-		}
+	conc := min(max(j.Options.Concurrency, 1), model.MaxPushConcurrency)
+	for len(pending) > 0 {
 		// A cancellation lands in the database, not in this goroutine, so it is checked
 		// between batches rather than waited on.
-		if cur, err := s.st.GetPushJob(ctx, j.TenantID, j.ID); err == nil &&
-			cur.State == model.PushJobCancelled {
-			s.settle(ctx, j)
+		if !s.still(ctx, j) {
 			return
 		}
-
-		end := i + conc
-		if end > len(pending) {
-			end = len(pending)
+		if s.isStopping() {
+			s.log.Info("leaving the rest of a configuration change to another server, or to the next start",
+				"job", j.ID, "remaining", len(pending))
+			return
 		}
-		batch := pending[i:end]
+		size := min(conc, len(pending))
+		if j.Options.Canary > 0 {
+			room := s.canary(ctx, j, len(pending))
+			if room == 0 {
+				return
+			}
+			size = min(size, room)
+		}
+		batch := pending[:size]
+		pending = pending[size:]
 
 		results := make([]model.PushTaskState, len(batch))
 		var wg sync.WaitGroup
@@ -606,60 +873,143 @@ func (s *PushService) apply(ctx context.Context, j model.PushJob) {
 		}
 		wg.Wait()
 
+		// All of them are looked at first. One that failed counts also when another could not
+		// be begun on.
+		failed, begun := false, true
 		for _, st := range results {
-			if j.Options.StopOnError && !st.Succeeded() && st != model.PushTaskBlocked {
-				stopped = true
+			if st == notStarted {
+				begun = false
+			} else if j.Options.StopOnError && stops(st) {
+				failed = true
 			}
 		}
-		if stopped {
-			break
+		if failed {
+			s.settle(ctx, j, skipAfterFailure, "")
+			return
 		}
-
-		// The canary pause. Counted from the database rather than from this loop, so
-		// that a job resumed after a restart counts what has actually been applied
-		// rather than what this process has seen.
-		if j.Options.Canary > 0 && end < len(pending) {
-			done, err := s.st.CountAppliedPushTasks(ctx, j.ID)
-			if err == nil && done >= j.Options.Canary {
-				if err := s.st.SetPushJobState(ctx, j.TenantID, j.ID, model.PushJobPaused, ""); err != nil {
-					s.log.Error("pause a job", "job", j.ID, "error", err)
-				}
-				s.log.Info("configuration change paused after its canary devices",
-					"job", j.ID, "applied", done, "remaining", len(pending)-end)
-				s.notify(ctx, j.TenantID, j.ID)
-				return
+		if !begun {
+			// Cancelled, taken over, or the database is away. Which of them decides
+			// who says how this job ended.
+			if s.still(ctx, j) {
+				s.log.Error("could not begin on a device; the job is taken up again later", "job", j.ID)
 			}
+			return
 		}
 	}
+	s.settle(ctx, j, "", "")
+}
 
-	if stopped {
-		n, err := s.st.SkipRemainingPushTasks(ctx, j.ID,
-			"the job stopped at an earlier device that failed")
-		if err != nil {
-			s.log.Error("skip the rest of a job", "job", j.ID, "error", err)
-		} else if n > 0 {
-			s.log.Warn("configuration change stopped early",
-				"job", j.ID, "not_attempted", n,
-				"why", "a device failed and this job was set to stop on the first failure")
-		}
+// skipAfterFailure is the reason on a device that a job never got to.
+const skipAfterFailure = "the job stopped at an earlier device that failed"
+
+// stops says whether a job that is to stop at the first device that fails stops at this one.
+// Nothing was sent to one that was blocked, and it was known before the job was approved.
+func stops(st model.PushTaskState) bool {
+	switch st {
+	case model.PushTaskFailed, model.PushTaskStale, model.PushTaskDrifted,
+		model.PushTaskUnverified, model.PushTaskReverted:
+		return true
 	}
-	s.settle(ctx, j)
+	return false
+}
+
+// canary says how many devices may be changed before the job has to pause, and pauses it if
+// there are none. It returns 0 if the job does not go on here.
+//
+// It is asked of the database and before a batch, so that a server that takes the job over
+// between the canary and the pause does not go on instead. And a batch is no larger than what is
+// left of the canary, however many devices are changed at a time after it.
+func (s *PushService) canary(ctx context.Context, j model.PushJob, remaining int) int {
+	var changed int
+	var passed, paused bool
+	err := s.insist(ctx, false, func(c context.Context) (err error) {
+		changed, passed, err = s.st.PushCanary(c, j.ID)
+		return err
+	})
+	if err == nil {
+		if passed {
+			return remaining
+		}
+		if left := j.Options.Canary - changed; left > 0 {
+			return left
+		}
+		err = s.insist(ctx, false, func(c context.Context) (err error) {
+			paused, err = s.st.PausePushJob(c, j.ID, s.who)
+			return err
+		})
+	}
+	switch {
+	case errors.Is(err, store.ErrPushClaimLost):
+		// Cancelled a moment ago, most likely, and then it is this server that says how it ended.
+		if s.still(ctx, j) {
+			s.log.Error("could not pause a change after its first devices; the job is taken up again later", "job", j.ID)
+		}
+		return 0
+	case err != nil:
+		s.log.Error("cannot tell whether a change has to pause here; stopping", "job", j.ID, "error", err)
+		return 0
+	case !paused:
+		return remaining // somebody has let it go on in the meantime
+	}
+	s.log.Info("configuration change paused after its canary devices",
+		"job", j.ID, "applied", changed, "remaining", remaining)
+	s.notify(ctx, j.TenantID, j.ID)
+	return 0
+}
+
+// notStarted is the result for a device that nothing was done to and nothing recorded for.
+const notStarted model.PushTaskState = ""
+
+// still says whether a job is still being applied by this server. If it is not, what there is
+// left to say about it is said here.
+func (s *PushService) still(ctx context.Context, j model.PushJob) bool {
+	var state model.PushJobState
+	var mine bool
+	err := s.insist(ctx, false, func(c context.Context) (err error) {
+		state, mine, err = s.st.PushJobStanding(c, j.ID, s.who)
+		return err
+	})
+	switch {
+	case err != nil:
+		s.log.Error("cannot ask whether a job is still to be applied; stopping here", "job", j.ID, "error", err)
+		return false
+	case state == "":
+		s.log.Warn("a configuration change was deleted while it was being worked on", "job", j.ID)
+		return false
+	case mine && state == model.PushJobApplying:
+		return true
+	}
+	// Cancelled, and then it is ended here. Or taken over by another server, which may have ended
+	// it without knowing what became of the device that this one was changing.
+	s.settle(ctx, j, "", "")
+	return false
 }
 
 // applyOne is one device, end to end.
 func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.PushTask,
 	target string) model.PushTaskState {
 
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
-	defer cancel()
-
+	outer := ctx
 	finish := func(r store.PushTaskResult) model.PushTaskState {
 		r.TaskID = t.ID
-		if err := s.st.FinishPushTask(ctx, r); err != nil {
+		if err := s.insist(outer, true, func(c context.Context) error { return s.st.FinishPushTask(c, r) }); err != nil {
 			s.log.Error("record a push result", "task", t.ID, "error", err)
 		}
 		return r.State
 	}
+
+	if err := s.insist(ctx, false, func(c context.Context) error { return s.st.StartPushTask(c, t.ID, s.who) }); err != nil {
+		s.log.Error("not touching a device", "task", t.ID, "device", t.Hostname, "error", err)
+		// The mark may have been made and only the answer lost. Left there, it would be read as
+		// a device in an unknown state.
+		if err := s.insist(ctx, false, func(c context.Context) error { return s.st.LeavePushTask(c, t.ID, s.who) }); err != nil && !errors.Is(err, store.ErrPushClaimLost) {
+			s.log.Warn("cannot make sure that a device is not marked as being changed", "task", t.ID, "error", err)
+		}
+		return notStarted
+	}
+	// From here, so that waiting for the database does not take away from the time for the device.
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+	defer cancel()
 
 	d := s.reg.Get(t.Platform)
 	if d == nil || !d.SupportsPush() {
@@ -667,10 +1017,6 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 			State: model.PushTaskBlocked, Reason: model.NoteNoPush,
 			Verification: Unverified("nothing was sent"),
 		})
-	}
-
-	if err := s.st.StartPushTask(ctx, t.ID); err != nil {
-		s.log.Error("start a push task", "task", t.ID, "error", err)
 	}
 
 	// 1 and 2: read the device, and refuse if it has moved since the plan was made.
@@ -687,8 +1033,15 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 		// A hash is of the masked text, so it moves when the masking rules improve and
 		// the device has not changed at all. The stored task is moved with it; this copy
 		// of the task may be older than that.
-		if now, herr := s.st.PushTaskBaseHash(ctx, t.ID); herr == nil {
-			t.Plan.BaseHash = now
+		if err := s.insist(ctx, false, func(c context.Context) (err error) {
+			t.Plan.BaseHash, err = s.st.PushTaskBaseHash(c, t.ID)
+			return err
+		}); err != nil {
+			return finish(store.PushTaskResult{
+				State: model.PushTaskFailed, PreVersionID: &preID,
+				Error:        "read the plan: " + SafeError(err),
+				Verification: Unverified("nothing was sent"),
+			})
 		}
 	}
 	if t.Plan.BaseHash != "" && hash != t.Plan.BaseHash {
@@ -700,8 +1053,18 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 		})
 	}
 
-	lines, err := s.st.PushTaskPlanBody(ctx, t.ID, s.vlt)
-	if err != nil {
+	var lines []model.PushPlanLine
+	if err := s.insist(ctx, false, func(c context.Context) (err error) {
+		lines, err = s.st.PushTaskPlanBody(c, t.ID, s.vlt)
+		return err
+	}); err != nil {
+		if !errors.Is(err, store.ErrNoConfigBody) {
+			return finish(store.PushTaskResult{
+				State: model.PushTaskFailed, PreVersionID: &preID,
+				Error:        "read the plan: " + SafeError(err),
+				Verification: Unverified("nothing was sent"),
+			})
+		}
 		return finish(store.PushTaskResult{
 			State: model.PushTaskBlocked, PreVersionID: &preID,
 			Reason:       model.NoteSealed,
@@ -771,6 +1134,13 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 			Error: sess.Err(err), Transcript: res.Transcript,
 			Verification: Unverified("nothing was sent: the device refused privileged mode"),
 		})
+	}
+
+	// Reading the device takes long enough for somebody to cancel the job, or for another
+	// server to be given it. This is the last moment at which nothing has been sent.
+	if err := s.insist(ctx, false, func(c context.Context) error { return s.st.StartPushTask(c, t.ID, s.who) }); err != nil {
+		sess.Close()
+		return finish(s.notSent(ctx, j, &preID, err))
 	}
 
 	applyErr := ap.Apply(ctx, intent)
@@ -951,6 +1321,25 @@ func (s *PushService) applyOne(ctx context.Context, j model.PushJob, t model.Pus
 	})
 }
 
+// notSent is the result for a device that was read and then left alone, because the job was no
+// longer to be applied, or nobody could say whether it was.
+func (s *PushService) notSent(ctx context.Context, j model.PushJob, preID *int64, err error) store.PushTaskResult {
+	r := store.PushTaskResult{State: model.PushTaskFailed, PreVersionID: preID, Verification: Unverified("nothing was sent")}
+	if !errors.Is(err, store.ErrPushClaimLost) {
+		r.Error = "ask whether the change is still wanted: " + SafeError(err)
+		return r
+	}
+	r.Reason = "another server had taken this change over, so this one sent nothing"
+	var state model.PushJobState
+	if err := s.insist(ctx, false, func(c context.Context) (err error) {
+		state, _, err = s.st.PushJobStanding(c, j.ID, s.who)
+		return err
+	}); err == nil && state == model.PushJobCancelled {
+		r.State, r.Reason = model.PushTaskCancelled, "the change was cancelled before anything was sent to this device"
+	}
+	return r
+}
+
 // maskers builds what masks the record of applying a plan: the redactor for text read off
 // the device, the one for text the caller chose, and the scrubber for the transcript.
 func (s *PushService) maskers(ctx context.Context, j model.PushJob, d *drivers.Driver,
@@ -1084,13 +1473,53 @@ func (s *PushService) dial(ctx context.Context, tenantID, deviceID int64) (*Sess
 
 // --- Finishing ------------------------------------------------------------------
 
-// settle decides what a finished job is called, from what its devices actually did.
-func (s *PushService) settle(ctx context.Context, j model.PushJob) {
-	counts, err := s.st.PushTaskStateCounts(ctx, j.ID)
-	if err != nil {
-		s.log.Error("tally a finished job", "job", j.ID, "error", err)
+// settle ends a job, or says why it cannot.
+//
+// Nothing is being sent any more when it is called. skip is why the devices that were not begun
+// on are left out, and errText why the job as a whole could not go on. If the database does not
+// let it finish, the job is taken up again later and comes back here.
+func (s *PushService) settle(ctx context.Context, j model.PushJob, skip, errText string) {
+	var end store.PushSettlement
+	if err := s.insist(ctx, true, func(c context.Context) (err error) {
+		end, err = s.st.SettlePushJob(c, j.ID, s.who, store.PushEnding{Skip: skip, Error: errText, Name: outcome})
+		return err
+	}); err != nil {
+		if errors.Is(err, store.ErrPushClaimLost) {
+			s.log.Warn("a configuration change is no longer this server's; leaving it to the one that has it", "job", j.ID)
+			return
+		}
+		s.log.Error("end a job", "job", j.ID, "error", err)
 		return
 	}
+	if end.Lost > 0 {
+		s.log.Error("what became of some devices could not be recorded", "job", j.ID, "devices", end.Lost,
+			"fix", "look at each of them")
+	}
+	changed, failed := 0, 0
+	for st, n := range end.Counts {
+		if st.Changed() {
+			changed += n
+		}
+		if stops(st) {
+			failed += n
+		}
+	}
+	s.log.Info("configuration change finished",
+		"job", j.ID, "name", j.Name, "state", string(end.State),
+		"changed", changed, "already_correct", end.Counts[model.PushTaskNoChange],
+		"failed", failed, "blocked", end.Counts[model.PushTaskBlocked],
+		"skipped", end.Counts[model.PushTaskSkipped], "counted_again", end.Before)
+	s.notify(ctx, j.TenantID, j.ID)
+}
+
+// outcome is what a finished job is called, from what its devices actually did.
+//
+// The naming matters more than it looks. "Partial" is reserved for the case that
+// needs a person: the estate is now in two states. A job where everything either
+// worked or was already correct is applied, even if some devices were blocked
+// before anything was sent -- a device nothing was sent to has not been left
+// half-changed.
+func outcome(counts map[model.PushTaskState]int) model.PushJobState {
 	changed, failed, succeeded := 0, 0, 0
 	for st, n := range counts {
 		if st.Changed() {
@@ -1099,46 +1528,33 @@ func (s *PushService) settle(ctx context.Context, j model.PushJob) {
 		if st.Succeeded() {
 			succeeded += n
 		}
-		switch st {
-		case model.PushTaskFailed, model.PushTaskStale, model.PushTaskDrifted,
-			model.PushTaskUnverified, model.PushTaskReverted:
+		if stops(st) {
 			failed += n
 		}
 	}
-
-	// The naming matters more than it looks. "Partial" is reserved for the case that
-	// needs a person: the estate is now in two states. A job where everything either
-	// worked or was already correct is applied, even if some devices were blocked
-	// before anything was sent -- a device nothing was sent to has not been left
-	// half-changed.
-	var state model.PushJobState
+	leftOut := counts[model.PushTaskCancelled] + counts[model.PushTaskSkipped]
 	switch {
-	case failed > 0 && changed > 0:
-		state = model.PushJobPartial
+	case changed > 0 && failed+leftOut > 0:
+		return model.PushJobPartial
 	case failed > 0:
-		state = model.PushJobFailed
-	case succeeded > 0:
-		state = model.PushJobApplied
+		return model.PushJobFailed
 	case counts[model.PushTaskCancelled] > 0:
-		state = model.PushJobCancelled
-	default:
-		state = model.PushJobFailed
+		return model.PushJobCancelled
+	case leftOut > 0:
+		return model.PushJobFailed
+	case succeeded > 0:
+		return model.PushJobApplied
 	}
-
-	if err := s.st.FinishPushJob(ctx, j.TenantID, j.ID, state, ""); err != nil {
-		s.log.Error("finish a job", "job", j.ID, "error", err)
-	}
-	s.log.Info("configuration change finished",
-		"job", j.ID, "name", j.Name, "state", string(state),
-		"changed", changed, "already_correct", counts[model.PushTaskNoChange],
-		"failed", failed, "blocked", counts[model.PushTaskBlocked],
-		"skipped", counts[model.PushTaskSkipped])
-	s.notify(ctx, j.TenantID, j.ID)
+	return model.PushJobFailed
 }
 
+// fail ends a job that cannot be planned.
 func (s *PushService) fail(ctx context.Context, j model.PushJob, reason string) {
-	if err := s.st.SetPushJobState(ctx, j.TenantID, j.ID, model.PushJobFailed, reason); err != nil {
-		s.log.Error("mark a job failed", "job", j.ID, "error", err)
+	if err := s.insist(ctx, true, func(c context.Context) error {
+		return s.st.SetPushJobState(c, j.TenantID, j.ID, model.PushJobFailed, reason)
+	}); err != nil {
+		s.log.Error("mark a job failed", "job", j.ID, "reason", reason, "error", err)
+		return
 	}
 	s.log.Warn("configuration change could not be planned",
 		"job", j.ID, "name", j.Name, "reason", reason)
@@ -1154,14 +1570,19 @@ func (s *PushService) notify(ctx context.Context, tenantID, jobID int64) {
 	if a == nil {
 		return
 	}
-	job, err := s.st.GetPushJob(ctx, tenantID, jobID)
-	if err != nil {
-		s.log.Error("read a job to announce it", "job", jobID, "error", err)
+	if s.cfg.AnnounceChannel == "" {
 		return
 	}
-	tasks, err := s.st.ListPushTasks(ctx, tenantID, jobID)
-	if err != nil {
-		s.log.Error("read a job's devices to announce it", "job", jobID, "error", err)
+	var job model.PushJob
+	var tasks []model.PushTask
+	if err := s.insist(ctx, false, func(c context.Context) (err error) {
+		if job, err = s.st.GetPushJob(c, tenantID, jobID); err != nil {
+			return err
+		}
+		tasks, err = s.st.ListPushTasks(c, tenantID, jobID)
+		return err
+	}); err != nil {
+		s.log.Error("read a job to announce it", "job", jobID, "error", err)
 		return
 	}
 	// Worst first: a notification about forty devices is read for the ones that went
@@ -1169,11 +1590,11 @@ func (s *PushService) notify(ctx context.Context, tenantID, jobID int64) {
 	sort.SliceStable(tasks, func(i, k int) bool {
 		return taskRank(tasks[i].State) < taskRank(tasks[k].State)
 	})
-	if s.cfg.AnnounceChannel == "" {
-		return
-	}
-	channelID, err := s.st.ChannelIDByName(ctx, tenantID, s.cfg.AnnounceChannel)
-	if err != nil {
+	var channelID int64
+	if err := s.insist(ctx, false, func(c context.Context) (err error) {
+		channelID, err = s.st.ChannelIDByName(c, tenantID, s.cfg.AnnounceChannel)
+		return err
+	}); err != nil {
 		// Said once per job rather than suppressed: a product that silently fails to
 		// announce changes is worse than one that does not announce them at all,
 		// because the team has been told it will hear about them.
@@ -1181,7 +1602,9 @@ func (s *PushService) notify(ctx context.Context, tenantID, jobID int64) {
 			"channel", s.cfg.AnnounceChannel, "job", jobID, "error", err)
 		return
 	}
-	if err := a.AnnouncePush(ctx, channelID, job, tasks); err != nil {
+	if err := s.insist(ctx, false, func(c context.Context) error {
+		return a.AnnouncePush(c, channelID, job, tasks)
+	}); err != nil {
 		s.log.Error("announce a configuration change", "job", jobID, "error", err)
 	}
 }

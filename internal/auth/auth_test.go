@@ -18,10 +18,10 @@ func TestPasswordRoundTrip(t *testing.T) {
 	if strings.Contains(hash, pw) {
 		t.Fatal("hash contains the plaintext password")
 	}
-	if !VerifyPassword(pw, hash) {
+	if !verifyPassword(pw, hash) {
 		t.Fatal("correct password rejected")
 	}
-	if VerifyPassword("wrong-horse-battery-staple", hash) {
+	if verifyPassword("wrong-horse-battery-staple", hash) {
 		t.Fatal("wrong password accepted")
 	}
 }
@@ -44,8 +44,10 @@ func TestVerifyRejectsMalformedHash(t *testing.T) {
 	for _, bad := range []string{
 		"", "notahash", "$argon2id$", "$bcrypt$v=19$m=65536,t=1,p=4$abc$def",
 		"$argon2id$v=19$m=0,t=0,p=0$abc$def",
+		// No key at all, which every password would match if it were compared as it stands.
+		"$argon2id$v=19$m=65536,t=1,p=4$AAAAAAAAAAAAAAAAAAAAAA$",
 	} {
-		if VerifyPassword("correct-horse-battery-staple", bad) {
+		if verifyPassword("correct-horse-battery-staple", bad) {
 			t.Errorf("malformed hash %q was accepted", bad)
 		}
 	}

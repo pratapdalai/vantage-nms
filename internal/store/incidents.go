@@ -156,7 +156,7 @@ func (s *Store) OpenIncident(ctx context.Context, inc model.Incident) (model.Inc
 		// The evidence is refreshed every cycle on purpose: an operator reading this
 		// mid-incident needs the current picture, not the picture at the moment it
 		// was first suspected.
-		_, err := s.pool.Exec(ctx, `
+		_, err := s.execHeld(ctx, `
 			UPDATE incidents
 			SET severity = $2, alert_count = $3, suppressed_count = $4, enrichment = $5
 			WHERE id = $1`,
@@ -171,14 +171,14 @@ func (s *Store) OpenIncident(ctx context.Context, inc model.Incident) (model.Inc
 		return existing, false, nil
 	}
 
-	err = s.pool.QueryRow(ctx, `
+	err = s.rowHeld(ctx, func(row pgx.Row) error { return row.Scan(&inc.ID, &inc.StartsAt) }, `
 		INSERT INTO incidents
 			(tenant_id, title, severity, state, root_cause_device_id,
 			 alert_count, suppressed_count, enrichment)
 		VALUES ($1,$2,$3,'firing',$4,$5,$6,$7)
 		RETURNING id, starts_at`,
 		inc.TenantID, inc.Title, string(inc.Severity), inc.RootCauseDeviceID,
-		inc.AlertCount, inc.SuppressedCount, enr).Scan(&inc.ID, &inc.StartsAt)
+		inc.AlertCount, inc.SuppressedCount, enr)
 	if err != nil {
 		return inc, false, err
 	}
@@ -193,7 +193,7 @@ func (s *Store) OpenIncident(ctx context.Context, inc model.Incident) (model.Inc
 // still has to be able to show what it stood for, which is the whole of its value after
 // the fact.
 func (s *Store) ResolveIncidentByTitle(ctx context.Context, tenantID int64, title string) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := s.execHeld(ctx, `
 		UPDATE incidents SET state = 'resolved', resolved_at = now()
 		WHERE tenant_id = $1 AND title = $2 AND resolved_at IS NULL`, tenantID, title)
 	if err != nil {
@@ -210,7 +210,7 @@ func (s *Store) ResolveIncidentByTitle(ctx context.Context, tenantID int64, titl
 // suppression reason and hoping the two agree. It runs after the rules, because the
 // incident does not exist until the cycle has seen the whole estate.
 func (s *Store) AttachSuppressedToIncident(ctx context.Context, tenantID, incidentID int64, reason model.SuppressReason) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := s.execHeld(ctx, `
 		UPDATE alerts SET incident_id = $2
 		WHERE tenant_id = $1
 		  AND resolved_at IS NULL

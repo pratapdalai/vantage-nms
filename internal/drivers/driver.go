@@ -13,9 +13,12 @@
 package drivers
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -843,3 +846,18 @@ func (r *Registry) All() []*Driver { return r.ordered }
 
 // Len reports how many drivers are loaded.
 func (r *Registry) Len() int { return len(r.ordered) }
+
+// Fingerprint identifies everything the loaded drivers say, whatever files it came from.
+// Comments and the order of keys in a file make no difference.
+func (r *Registry) Fingerprint() (string, error) {
+	h := sha256.New()
+	for _, key := range slices.Sorted(maps.Keys(r.drivers)) {
+		b, err := yaml.Marshal(r.drivers[key])
+		if err != nil {
+			return "", fmt.Errorf("driver %s: %w", key, err)
+		}
+		fmt.Fprintf(h, "%q %d\n", key, len(b))
+		h.Write(b)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

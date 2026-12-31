@@ -99,9 +99,9 @@ export function TrafficPage({ user }: { user: User }) {
     return (
       <Card>
         <Empty title="Flow collection is off">
-          Turn it on with <code>flow.enabled</code> in the server's configuration, or{' '}
+          Turn it on with <code>flow.enabled</code> in a server's configuration, or{' '}
           <code>VANTAGE_FLOW_ENABLED=true</code>, and have routers and switches send NetFlow, IPFIX or sFlow to
-          this server. It is off by default because it opens UDP ports that have no authentication.
+          that server. It is off by default because it opens UDP ports that have no authentication.
         </Empty>
       </Card>
     )
@@ -116,7 +116,7 @@ export function TrafficPage({ user }: { user: User }) {
     <div className="stack">
       {error && <Banner tone="error">{error}</Banner>}
       {!status.enabled && (
-        <Banner tone="warn">Flow collection is off. What was stored before can still be read, but nothing new arrives.</Banner>
+        <Banner tone="warn">No running server receives flow data. What was stored before can still be read, but nothing new arrives.</Banner>
       )}
       <div className="row row-wrap">
         <div className="seg" role="group" aria-label="View">
@@ -371,7 +371,7 @@ function Overview({ status, query, by, change }: {
         <Card>
           <Empty title="No traffic recorded for this">
             {silentDevice
-              ? 'This device has not sent flow data. Turn on NetFlow, IPFIX or sFlow on it, towards this server.'
+              ? 'This device has not sent flow data. Turn on NetFlow, IPFIX or sFlow on it, towards the server that receives it.'
               : status.exporters.some((e) => e.state === 'resolved')
               ? 'Nothing that was stored matches. Try a longer time, or fewer filters.'
               : 'No device in inventory sends flow data yet. The Exporters tab lists every address that does, and says why it is not taken.'}

@@ -22,6 +22,8 @@ import (
 
 	"github.com/pratapdalai/vantage-nms/internal/alerting"
 	"github.com/pratapdalai/vantage-nms/internal/auth"
+	"github.com/pratapdalai/vantage-nms/internal/clientip"
+	"github.com/pratapdalai/vantage-nms/internal/cluster"
 	"github.com/pratapdalai/vantage-nms/internal/devconf"
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/flow"
@@ -30,6 +32,7 @@ import (
 	"github.com/pratapdalai/vantage-nms/internal/pathtrace"
 	"github.com/pratapdalai/vantage-nms/internal/poller"
 	"github.com/pratapdalai/vantage-nms/internal/reporting"
+	"github.com/pratapdalai/vantage-nms/internal/sso"
 	"github.com/pratapdalai/vantage-nms/internal/store"
 	"github.com/pratapdalai/vantage-nms/internal/topology"
 	"github.com/pratapdalai/vantage-nms/internal/vault"
@@ -61,6 +64,10 @@ type Deps struct {
 	// the summary endpoint reports that rather than showing an empty queue that looks
 	// like a quiet night.
 	Notify *notify.Dispatcher
+	// Enqueuer records what is to be delivered, by whichever server delivers. Never nil: on a
+	// server that sends nothing itself, an alert can be acknowledged or closed all the same,
+	// and whoever was paged about it is to hear of that.
+	Enqueuer *notify.Enqueuer
 	// Reports computes and stores report runs. Present whether or not the scheduler is
 	// enabled, because a report has always been something an operator can ask for by
 	// hand; the flag only decides whether reports also run themselves. Nil is therefore
@@ -83,7 +90,14 @@ type Deps struct {
 	// does not, on which anything behind stays withheld.
 	Masks  *devconf.Remasker
 	Signer *auth.Signer
-	Log    *slog.Logger
+	// SSO talks to identity providers. Nil is a server that offers passwords only.
+	SSO *sso.Client
+	// Node is this server among those on the same database. Nil in tests.
+	Node *cluster.Node
+	// TrustedProxies are those whose word about who sent a request is taken. The zero value
+	// is nobody's.
+	TrustedProxies clientip.Proxies
+	Log            *slog.Logger
 
 	// WebFS serves the UI. When nil, only the API is served.
 	WebFS http.Handler
@@ -104,6 +118,7 @@ type Deps struct {
 type Server struct {
 	d      Deps
 	router chi.Router
+	told   strangers
 }
 
 // NewServer builds the HTTP handler.
@@ -122,7 +137,7 @@ func (s *Server) routes() chi.Router {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	r.Use(s.findClient)
 	r.Use(s.logRequests)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(60 * time.Second))
@@ -131,7 +146,11 @@ func (s *Server) routes() chi.Router {
 	r.Route("/api/v1", func(api chi.Router) {
 		// Unauthenticated.
 		api.Get("/health", s.handleHealth)
+		api.Get("/ready", s.handleReady)
 		api.Post("/auth/login", s.handleLogin)
+		api.Get("/auth/methods", s.handleAuthMethods)
+		api.Get("/auth/sso/{key}/start", s.handleSSOStart)
+		api.Get("/auth/sso/{key}/callback", s.handleSSOCallback)
 
 		// Authenticated.
 		api.Group(func(priv chi.Router) {
@@ -146,6 +165,7 @@ func (s *Server) routes() chi.Router {
 
 			priv.Get("/dashboard/summary", s.handleDashboardSummary)
 			priv.Get("/system/stats", s.handleSystemStats)
+			priv.Get("/system/nodes", s.handleNodes)
 			priv.Get("/drivers", s.handleListDrivers)
 
 			priv.Get("/devices", s.handleListDevices)
@@ -384,6 +404,15 @@ func (s *Server) routes() chi.Router {
 				ad.Delete("/users/{id}", s.handleDeleteUser)
 				ad.Post("/users/{id}/password", s.handleResetPassword)
 
+				// Who decides who may sign in, and as what. There is no shorter way to every
+				// other account than changing this.
+				ad.Get("/sso", s.handleListSSO)
+				ad.Put("/sso/settings", s.handleSaveAuthSettings)
+				ad.Post("/sso/providers", s.handleSaveSSO)
+				ad.Post("/sso/providers/check", s.handleCheckSSO)
+				ad.Put("/sso/providers/{id}", s.handleSaveSSO)
+				ad.Delete("/sso/providers/{id}", s.handleDeleteSSO)
+
 				// The unredacted configuration is every password, community and key on
 				// the device. It is the most sensitive read in the product, which is
 				// why it sits here beside credential management rather than with the
@@ -459,7 +488,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		next.ServeHTTP(ww, r)
 
 		// Health checks every few seconds would drown the log.
-		if r.URL.Path == "/api/v1/health" {
+		if r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/ready" {
 			return
 		}
 		level := slog.LevelInfo
@@ -469,6 +498,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			level = slog.LevelWarn
 		}
 		s.d.Log.Log(r.Context(), level, "http",
+			"client", clientIP(r),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", ww.Status(),
@@ -497,7 +527,9 @@ func securityHeaders(next http.Handler) http.Handler {
 func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := ""
-		if c, err := r.Cookie(sessionCookie); err == nil {
+		if c, err := r.Cookie(secureSessionCookie); err == nil {
+			token = c.Value
+		} else if c, err := r.Cookie(sessionCookie); err == nil {
 			token = c.Value
 		}
 		if token == "" {
@@ -526,7 +558,7 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 		// the entire exposure. The cost is one primary-key lookup per request; there
 		// is deliberately no cache, because a cache here is a window in which a
 		// revoked session still works, which is the bug being fixed.
-		user, err := s.d.Store.GetTenantUser(r.Context(), claims.TenantID, claims.UserID)
+		user, err := s.d.Store.GetSessionUser(r.Context(), claims.TenantID, claims.UserID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusUnauthorized, "this account no longer exists")
@@ -544,6 +576,12 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 		// a token from before a disable or a password reset.
 		if claims.SessionVersion != user.SessionsVersion {
 			writeError(w, http.StatusUnauthorized, "this session has been ended")
+			return
+		}
+		// A session from before single sign-on was required is one that nobody would be
+		// given now.
+		if user.RequireSSO && claims.Method != auth.MethodSSO && !user.BreakGlass {
+			writeError(w, http.StatusUnauthorized, "sign in through the identity provider")
 			return
 		}
 

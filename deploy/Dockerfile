@@ -18,7 +18,10 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=ui /ui/dist ./web/dist
-RUN go build -trimpath -ldflags="-s -w" -o /out/vantaged ./cmd/vantaged
+# The page that lists the servers tells by this whether all of them have been upgraded:
+#   docker build --build-arg VERSION=1.2.0 ...
+ARG VERSION=0.1.0-dev
+RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/vantaged ./cmd/vantaged
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata \

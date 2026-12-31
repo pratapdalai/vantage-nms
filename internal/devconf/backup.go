@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 
@@ -109,10 +108,6 @@ func (s *Service) OnStored(fn func()) { s.onStored = fn }
 func New(st *store.Store, vlt *vault.Vault, reg *drivers.Registry, tenantID int64,
 	cfg Config, log *slog.Logger) *Service {
 
-	host, _ := os.Hostname()
-	if host == "" {
-		host = "collector"
-	}
 	if cfg.Workers <= 0 {
 		cfg.Workers = 4
 	}
@@ -130,7 +125,7 @@ func New(st *store.Store, vlt *vault.Vault, reg *drivers.Registry, tenantID int6
 	}
 	return &Service{
 		st: st, vlt: vlt, reg: reg, cfg: cfg, tnt: tenantID,
-		log: log, who: fmt.Sprintf("%s/%d", host, os.Getpid()),
+		log: log, who: thisProcess(),
 		last: time.Now(),
 
 		masks: NewRemasker(st, vlt, reg, log),
@@ -156,13 +151,6 @@ func (s *Service) Run(ctx context.Context) {
 	ticker := time.NewTicker(s.cfg.Tick)
 	defer ticker.Stop()
 
-	// Requeue anything a previous process died holding, before claiming more.
-	if n, err := s.st.ReleaseStaleConfigClaims(ctx, 2*s.cfg.SSH.CommandTimeout+5*time.Minute); err != nil {
-		s.log.Error("release stale claims", "error", err)
-	} else if n > 0 {
-		s.log.Info("requeued configuration backups left claimed by a previous run", "count", n)
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -181,6 +169,11 @@ func (s *Service) cycle(ctx context.Context) {
 		s.followChangeEvents(ctx)
 	}
 
+	if n, err := s.st.ReleaseOwnConfigClaims(ctx, s.who); err != nil {
+		s.log.Error("release leftover claims", "error", err)
+	} else if n > 0 {
+		s.log.Warn("reading some devices again, because the outcome could not be recorded", "count", n)
+	}
 	targets, err := s.st.ClaimConfigBackups(ctx, s.tnt, s.cfg.BatchSize, s.who)
 	if err != nil {
 		s.log.Error("claim configuration backups", "error", err)

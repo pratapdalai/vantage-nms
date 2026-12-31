@@ -323,8 +323,8 @@ function Apply({
       + 'they are refused however they were typed.')
   }
   if (!pushEnabled) {
-    reasons.push('Configuration push is switched off on this node, so this change can be '
-      + 'read and cancelled but not applied. Set push.enabled to turn it on.')
+    reasons.push('No running server applies configuration changes, so this one can be read '
+      + 'and cancelled but not applied. Set push.enabled on at least one.')
   }
   if (!canApply && job.state !== 'paused' && reasons.length === 0) {
     reasons.push(`This change is ${job.state} and is not waiting to be applied.`)
