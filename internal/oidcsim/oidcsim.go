@@ -55,6 +55,8 @@ const (
 	TokenHuge     Misbehaviour = "token-huge"
 	UserinfoOnly  Misbehaviour = "userinfo-only" // claims are only at the user information endpoint
 	UserinfoOther Misbehaviour = "userinfo-other-subject"
+	UserinfoNo    Misbehaviour = "userinfo-refused" // the access token is for something else
+	UserinfoJWT   Misbehaviour = "userinfo-jwt"     // signed, as nobody here has asked for
 	WrongState    Misbehaviour = "wrong-state"
 	WrongIssParam Misbehaviour = "wrong-iss-parameter"
 	Down          Misbehaviour = "down"
@@ -412,7 +414,15 @@ func (p *Provider) userinfo(w http.ResponseWriter, r *http.Request) {
 	for k, v := range claims {
 		out[k] = v
 	}
-	if mode == UserinfoOther {
+	switch mode {
+	case UserinfoNo:
+		p.complain(w, http.StatusUnauthorized, "invalid_token", "the token is for another audience")
+		return
+	case UserinfoJWT:
+		w.Header().Set("Content-Type", "application/jwt")
+		_, _ = w.Write([]byte(p.idToken(Good, grant{claims: claims})))
+		return
+	case UserinfoOther:
 		out["sub"] = "somebody-else"
 	}
 	answer(w, out)

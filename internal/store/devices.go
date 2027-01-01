@@ -353,14 +353,27 @@ func (s *Store) RecentlySeenDevices(ctx context.Context, except []int64, limit i
 }
 
 // MarkPolled records a completed poll cycle and the resulting status.
+//
+// Down and unreachable are the same to a poll. Which of the two it is, is for the evaluation to
+// find out, see MarkUnreachable, and is not a change of the device's.
 func (s *Store) MarkPolled(ctx context.Context, deviceID int64, status model.DeviceStatus) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE devices SET
 			last_polled  = now(),
 			last_seen    = CASE WHEN $2 IN ('up','degraded') THEN now() ELSE last_seen END,
-			last_changed = CASE WHEN status <> $2 THEN now() ELSE last_changed END,
+			last_changed = CASE WHEN status = $2 OR status IN ('down','unreachable') AND $2 IN ('down','unreachable')
+			                    THEN last_changed ELSE now() END,
 			status       = $2
 		WHERE id = $1`, deviceID, string(status))
+	return err
+}
+
+// MarkUnreachable notes that a device which is down cannot be reached because of something
+// upstream of it. It says nothing if the device is not down any more: the caller knows it from
+// a moment ago, and the poller may have found it answering since. Nor is it a poll, so the
+// device is asked again when it was due anyway.
+func (s *Store) MarkUnreachable(ctx context.Context, deviceID int64) error {
+	_, err := s.execHeld(ctx, `UPDATE devices SET status = 'unreachable' WHERE id = $1 AND status = 'down'`, deviceID)
 	return err
 }
 
@@ -396,17 +409,11 @@ func (s *Store) UpdateDeviceFields(ctx context.Context, tenantID, id int64, fiel
 	return nil
 }
 
-// DeleteDevice removes a device and everything hanging off it.
-func (s *Store) DeleteDevice(ctx context.Context, tenantID, id int64) error {
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM devices WHERE tenant_id=$1 AND id=$2`, tenantID, id)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+// DeleteDevice removes a device and everything hanging off it, and has the routes that
+// announced one of its alerts told that it is over. Incidents blamed on it end with it; they
+// stay in the table, so store.UntoldEndings finds who is to be told.
+func (s *Store) DeleteDevice(ctx context.Context, tenantID, id int64, last LastWord) error {
+	return s.deleteWithAlerts(ctx, "devices", "device_id", tenantID, id, last)
 }
 
 // DeviceCounts is a status rollup for the dashboard.

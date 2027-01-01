@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -69,53 +70,126 @@ func (s *Store) LatestDeviceMetrics(ctx context.Context, deviceID int64, metrics
 // LatestInterfaceMetric returns the newest value of one metric for every interface of
 // a tenant. The alerting engine uses this to evaluate interface rules in a single
 // query rather than one query per port.
+//
+// A device that is asked less often than twice in the window gets a longer one: two of its poll
+// intervals. Otherwise it would have no value between one poll and the next. Those are looked up
+// device by device, so that one of them does not make the search longer for all the others.
 func (s *Store) LatestInterfaceMetric(ctx context.Context, tenantID int64, metric string, window time.Duration) ([]LatestSample, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT ON (if_id) device_id, if_id, value, time
-		FROM metrics
-		WHERE tenant_id = $1 AND if_id IS NOT NULL
-		  AND metric = $2 AND time > now() - $3::interval
-		ORDER BY if_id, time DESC`,
-		tenantID, metric, window.String())
+	return s.latest(ctx, metric, `
+		(SELECT DISTINCT ON (if_id) device_id, if_id, value, time
+		   FROM metrics
+		  WHERE tenant_id = $1 AND if_id IS NOT NULL
+		    AND metric = $2 AND time > now() - $3::interval
+		  ORDER BY if_id, time DESC)
+		UNION ALL
+		SELECT m.* FROM devices d CROSS JOIN LATERAL (
+		       SELECT DISTINCT ON (if_id) device_id, if_id, value, time
+		         FROM metrics
+		        WHERE device_id = d.id AND if_id IS NOT NULL AND metric = $2 AND `+slowDeviceTime(2)+`
+		        ORDER BY if_id, time DESC) m
+		 WHERE `+slowDevice(2), tenantID, metric, window.String())
+}
+
+// slowDevice is the condition for a device d that is polled fewer times than given in the window
+// $3, and slowDeviceTime the one for the samples of so many of its poll intervals that are older
+// than the window.
+func slowDevice(polls int) string {
+	return fmt.Sprintf(`d.tenant_id = $1 AND d.monitored AND make_interval(secs => %d.0 * d.poll_interval_sec) > $3::interval`, polls)
+}
+
+func slowDeviceTime(polls int) string {
+	return fmt.Sprintf(`time <= now() - $3::interval AND time > now() - make_interval(secs => %d.0 * d.poll_interval_sec)`, polls)
+}
+
+// latest reads the newest value of each target. The query may return more than one.
+func (s *Store) latest(ctx context.Context, metric, query string, args ...any) ([]LatestSample, error) {
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	type target struct{ device, iface int64 }
+	at := map[target]int{}
 	var out []LatestSample
 	for rows.Next() {
 		ls := LatestSample{Metric: metric}
 		if err := rows.Scan(&ls.DeviceID, &ls.IfID, &ls.Value, &ls.Time); err != nil {
 			return nil, err
 		}
-		out = append(out, ls)
+		t := target{device: ls.DeviceID}
+		if ls.IfID != nil {
+			t.iface = *ls.IfID
+		}
+		i, known := at[t]
+		switch {
+		case !known:
+			at[t] = len(out)
+			out = append(out, ls)
+		case ls.Time.After(out[i].Time):
+			out[i] = ls
+		}
 	}
 	return out, rows.Err()
 }
 
-// LatestDeviceMetricAll returns the newest value of one metric for every device.
+// LatestDeviceMetricAll returns the newest value of one metric for every device, with a longer
+// window for one that is polled seldom, as LatestInterfaceMetric does.
 func (s *Store) LatestDeviceMetricAll(ctx context.Context, tenantID int64, metric string, window time.Duration) ([]LatestSample, error) {
+	return s.latest(ctx, metric, `
+		(SELECT DISTINCT ON (device_id) device_id, if_id, value, time
+		   FROM metrics
+		  WHERE tenant_id = $1 AND if_id IS NULL
+		    AND metric = $2 AND time > now() - $3::interval
+		  ORDER BY device_id, time DESC)
+		UNION ALL
+		SELECT m.* FROM devices d CROSS JOIN LATERAL (
+		       SELECT device_id, if_id, value, time
+		         FROM metrics
+		        WHERE device_id = d.id AND if_id IS NULL AND metric = $2 AND `+slowDeviceTime(2)+`
+		        ORDER BY time DESC LIMIT 1) m
+		 WHERE `+slowDevice(2), tenantID, metric, window.String())
+}
+
+// AnsweringSince returns since when each device has answered every poll within a window: SNMP, or
+// ping where SNMP is not used. A device is left out if it failed the last poll, or has answered
+// only one since it did. For a device that is polled seldom the window is as long as three polls
+// take: in a shorter one there would never be two.
+func (s *Store) AnsweringSince(ctx context.Context, tenantID int64, window time.Duration) (map[int64]time.Time, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT ON (device_id) device_id, value, time
-		FROM metrics
-		WHERE tenant_id = $1 AND if_id IS NULL
-		  AND metric = $2 AND time > now() - $3::interval
-		ORDER BY device_id, time DESC`,
-		tenantID, metric, window.String())
+		SELECT DISTINCT ON (device_id) device_id, COALESCE(since, now()), polls
+		  FROM (SELECT device_id, metric, min(time) FILTER (WHERE lasts) AS since, count(*) FILTER (WHERE lasts) AS polls
+		          FROM (SELECT device_id, metric, time,
+		                       time > COALESCE(max(time) FILTER (WHERE value <= 0)
+		                                       OVER (PARTITION BY device_id, metric), '-infinity') AS lasts
+		                  FROM (SELECT device_id, metric, time, value
+		                          FROM metrics
+		                         WHERE tenant_id = $1 AND if_id IS NULL AND metric IN ($2, $4)
+		                           AND time > now() - $3::interval
+		                         UNION ALL
+		                        SELECT m.* FROM devices d CROSS JOIN LATERAL (
+		                               SELECT device_id, metric, time, value
+		                                 FROM metrics
+		                                WHERE device_id = d.id AND if_id IS NULL AND metric IN ($2, $4)
+		                                  AND `+slowDeviceTime(3)+`) m
+		                         WHERE `+slowDevice(3)+`) asked) polled
+		         GROUP BY device_id, metric) answered
+		 ORDER BY device_id, metric = $2 DESC`,
+		tenantID, model.MetricSNMPReachable, window.String(), model.MetricICMPReachable)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []LatestSample
-	for rows.Next() {
-		ls := LatestSample{Metric: metric}
-		if err := rows.Scan(&ls.DeviceID, &ls.Value, &ls.Time); err != nil {
-			return nil, err
+	out := map[int64]time.Time{}
+	var id int64
+	var since time.Time
+	var polls int
+	_, err = pgx.ForEachRow(rows, []any{&id, &since, &polls}, func() error {
+		if polls >= 2 {
+			out[id] = since
 		}
-		out = append(out, ls)
-	}
-	return out, rows.Err()
+		return nil
+	})
+	return out, err
 }
 
 // SeriesPoint is one bucket of a downsampled range query.

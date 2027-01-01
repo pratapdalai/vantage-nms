@@ -245,7 +245,7 @@ func TestBetterMaskingIsNotAChangeToTheDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, stored, err := svc.storeIfChanged(ctx, store.ConfigTarget{TenantID: l.tenant, DeviceID: dev, Hostname: "sw001"}, d, model.ConfigRunning, prep)
+	got, stored, err := svc.storeIfChanged(ctx, store.ConfigTarget{TenantID: l.tenant, DeviceID: dev, Hostname: "sw001"}, d, model.ConfigRunning, prep, time.Now())
 	if err != nil || stored || got != id {
 		t.Errorf("an unchanged device was recorded as changed: %v version %d, %v", stored, got, err)
 	}

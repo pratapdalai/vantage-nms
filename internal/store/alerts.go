@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/pratapdalai/vantage-nms/internal/model"
 )
@@ -122,7 +123,12 @@ func (s *Store) GetAlertRule(ctx context.Context, tenantID, id int64) (model.Ale
 	return r, err
 }
 
-// SaveAlertRule inserts or updates a rule.
+// SaveAlertRule inserts or updates a rule. An update also closes the alerts that the rule has
+// open, because they were raised under the rule as it was.
+//
+// That is one transaction, and the change of the rule comes first in it. An evaluation may be
+// under way with the rule as it was, and InsertAlert reads the rule again and holds it. So an
+// alert is either stored before the change, and closed by it, or not stored at all.
 func (s *Store) SaveAlertRule(ctx context.Context, r model.AlertRule) (model.AlertRule, error) {
 	sel, err := json.Marshal(r.Selector)
 	if err != nil {
@@ -138,7 +144,13 @@ func (s *Store) SaveAlertRule(ctx context.Context, r model.AlertRule) (model.Ale
 	}
 
 	if r.ID > 0 {
-		row := s.pool.QueryRow(ctx, `
+		because := "Its rule was changed, and is evaluated anew. If the condition is still met, that is a new alert."
+		if !r.Enabled {
+			because = "Its rule was disabled."
+		}
+		var out model.AlertRule
+		err := s.InTxRetry(ctx, func(tx pgx.Tx) (err error) {
+			out, err = scanRule(tx.QueryRow(ctx, `
 			UPDATE alert_rules SET
 				name=$3, description=$4, enabled=$5, target_kind=$6, metric=$7,
 				comparison=$8, threshold=$9, for_duration_sec=$10,
@@ -147,14 +159,26 @@ func (s *Store) SaveAlertRule(ctx context.Context, r model.AlertRule) (model.Ale
 				updated_at=now()
 			WHERE tenant_id=$1 AND id=$2
 			RETURNING `+ruleCols,
-			r.TenantID, r.ID, r.Name, r.Description, r.Enabled, string(r.TargetKind),
-			r.Metric, string(r.Comparison), r.Threshold,
-			int(r.ForDuration.Seconds()), int(r.ClearDuration.Seconds()),
-			string(r.Severity), sel, string(kind), match, clearMatch, windowSec, clearMode)
-		out, err := scanRule(row)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return out, ErrNotFound
-		}
+				r.TenantID, r.ID, r.Name, r.Description, r.Enabled, string(r.TargetKind),
+				r.Metric, string(r.Comparison), r.Threshold,
+				int(r.ForDuration.Seconds()), int(r.ClearDuration.Seconds()),
+				string(r.Severity), sel, string(kind), match, clearMatch, windowSec, clearMode))
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			// In the order of their ids, like everything here that locks more than one alert.
+			_, err = tx.Exec(ctx, `
+				WITH open AS (
+				    SELECT id FROM alerts WHERE rule_id = $1 AND resolved_at IS NULL
+				     ORDER BY id FOR UPDATE)
+				UPDATE alerts a SET state = 'resolved', resolved_at = clock_timestamp(),
+				       ended_because = $2
+				  FROM open WHERE a.id = open.id`, r.ID, because)
+			return err
+		})
 		return out, err
 	}
 
@@ -171,17 +195,10 @@ func (s *Store) SaveAlertRule(ctx context.Context, r model.AlertRule) (model.Ale
 	return scanRule(row)
 }
 
-// DeleteAlertRule removes a rule and its alerts.
-func (s *Store) DeleteAlertRule(ctx context.Context, tenantID, id int64) error {
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM alert_rules WHERE tenant_id=$1 AND id=$2`, tenantID, id)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+// DeleteAlertRule removes a rule and its alerts, and has the routes that announced one of them
+// told that it is over.
+func (s *Store) DeleteAlertRule(ctx context.Context, tenantID, id int64, last LastWord) error {
+	return s.deleteWithAlerts(ctx, "alert_rules", "rule_id", tenantID, id, last)
 }
 
 // ---------------------------------------------------------------------------
@@ -193,7 +210,7 @@ const alertCols = `
 	a.severity, a.state, a.metric, a.value, a.threshold, a.summary,
 	a.suppress_reason, a.suppressed_by, a.root_cause_device_id, a.count,
 	a.starts_at, a.last_seen_at, a.fired_at, a.resolved_at,
-	a.acked_by, a.acked_at, a.actioned, a.enrichment`
+	a.acked_by, a.acked_at, a.actioned, a.enrichment, a.ended_because`
 
 func (s *Store) scanAlert(row pgx.Row) (model.Alert, error) {
 	var a model.Alert
@@ -202,7 +219,7 @@ func (s *Store) scanAlert(row pgx.Row) (model.Alert, error) {
 		&a.Severity, &a.State, &a.Metric, &a.Value, &a.Threshold, &a.Summary,
 		&a.SuppressReason, &a.SuppressedBy, &a.RootCauseDeviceID, &a.Count,
 		&a.StartsAt, &a.LastSeenAt, &a.FiredAt, &a.ResolvedAt,
-		&a.AckedBy, &a.AckedAt, &a.Actioned, &enr)
+		&a.AckedBy, &a.AckedAt, &a.Actioned, &enr, &a.EndedBecause)
 	if err != nil {
 		return a, err
 	}
@@ -226,8 +243,16 @@ func (s *Store) GetOpenAlertByFingerprint(ctx context.Context, tenantID int64, f
 	return a, err
 }
 
-// InsertAlert creates a new alert row.
-func (s *Store) InsertAlert(ctx context.Context, a model.Alert) (model.Alert, error) {
+// ErrRuleChanged says that a rule has been changed, disabled or deleted since it was read.
+var ErrRuleChanged = errors.New("the rule has been changed since it was read")
+
+// InsertAlert creates a new alert row, if its rule is still the one of ruleUpdatedAt and is
+// enabled, and returns ErrRuleChanged otherwise.
+//
+// A cycle works with the rules it read at its start. An alert stored for a rule that has been
+// disabled since would never be looked at again, and stay open for ever. See SaveAlertRule.
+// It returns ErrNotFound if something that the alert names has been deleted meanwhile.
+func (s *Store) InsertAlert(ctx context.Context, a model.Alert, ruleUpdatedAt time.Time) (model.Alert, error) {
 	enr, err := json.Marshal(orEmptyAny(a.Enrichment))
 	if err != nil {
 		return a, err
@@ -236,20 +261,43 @@ func (s *Store) InsertAlert(ctx context.Context, a model.Alert) (model.Alert, er
 		INSERT INTO alerts (tenant_id, rule_id, device_id, if_id, fingerprint,
 			severity, state, metric, value, threshold, summary,
 			suppress_reason, suppressed_by, root_cause_device_id,
-			starts_at, last_seen_at, fired_at, enrichment)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+			starts_at, last_seen_at, fired_at, enrichment, firing_since)
+		SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+		       CASE WHEN $7 = 'firing' THEN now() END
+		  FROM alert_rules r
+		 WHERE r.id = $2 AND r.tenant_id = $1 AND r.enabled AND r.updated_at = $19
+		   FOR SHARE OF r
 		RETURNING `+strings.ReplaceAll(alertCols, "a.", ""),
 		a.TenantID, a.RuleID, a.DeviceID, a.IfID, a.Fingerprint,
 		string(a.Severity), string(a.State), a.Metric, a.Value, a.Threshold, a.Summary,
 		string(a.SuppressReason), a.SuppressedBy, a.RootCauseDeviceID,
-		a.StartsAt, a.LastSeenAt, a.FiredAt, enr)
+		a.StartsAt, a.LastSeenAt, a.FiredAt, enr, ruleUpdatedAt)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		err = ErrRuleChanged
+	case refersToNothing(err):
+		err = ErrNotFound
+	}
 	return a, err
+}
+
+// refersToNothing says that a row was refused because something it refers to is not there, or
+// no longer.
+func refersToNothing(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23503"
 }
 
 // RefreshAlert records a repeat breach: it bumps the counter and the last-seen time
 // rather than creating another row. Deduplication is therefore structural.
+//
+// The caller decided on the new state from the alert as it read it. If the alert has been
+// closed or acknowledged since, that was somebody's decision and not to be overwritten:
+// nothing is changed and ErrNotFound returned, and the next cycle starts from what is there.
+// An acknowledgement lasts as long as the alert, also while that is withheld.
+// The same if a device or an alert that this one is blamed on has been deleted.
 func (s *Store) RefreshAlert(ctx context.Context, id int64, value float64, state model.AlertState, reason model.SuppressReason, suppressedBy *int64, rootCause *int64) error {
-	_, err := s.execHeld(ctx, `
+	tag, err := s.execHeld(ctx, `
 		UPDATE alerts SET
 			count           = count + 1,
 			last_seen_at    = now(),
@@ -259,26 +307,79 @@ func (s *Store) RefreshAlert(ctx context.Context, id int64, value float64, state
 			suppressed_by   = $5,
 			root_cause_device_id = $6,
 			fired_at        = CASE WHEN $3 = 'firing' AND fired_at IS NULL
-			                       THEN now() ELSE fired_at END
-		WHERE id = $1`, id, value, string(state), string(reason), suppressedBy, rootCause)
+			                       THEN now() ELSE fired_at END,
+			firing_since    = CASE WHEN $3 = 'firing' AND state <> 'firing'
+			                       THEN now() ELSE firing_since END
+		WHERE id = $1 AND resolved_at IS NULL
+		  AND NOT ((state = 'acknowledged' OR acked_at IS NOT NULL) AND $3 IN ('pending', 'firing'))`,
+		id, value, string(state), string(reason), suppressedBy, rootCause)
+	if refersToNothing(err) || err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
 	return err
 }
 
-// ResolveAlert closes an alert.
-func (s *Store) ResolveAlert(ctx context.Context, id int64) error {
-	_, err := s.execHeld(ctx, `
-		UPDATE alerts SET state='resolved', resolved_at=now()
-		WHERE id=$1 AND resolved_at IS NULL`, id)
+// ResolveAlert closes an alert, and returns ErrNotFound if it is not open any more. Then
+// somebody else has closed it, and telling others about it is not for the caller to do.
+func (s *Store) ResolveAlert(ctx context.Context, id int64) error { return s.EndAlert(ctx, id, "") }
+
+// EndAlert is ResolveAlert for an alert that ends although nobody has seen its condition end.
+// because is a sentence that says why, for whoever reads "resolved" and wonders.
+func (s *Store) EndAlert(ctx context.Context, id int64, because string) error {
+	tag, err := s.execHeld(ctx, `
+		UPDATE alerts SET state='resolved', resolved_at=now(), ended_because=$2
+		WHERE id=$1 AND resolved_at IS NULL`, id, because)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
 	return err
 }
 
-// ResolveAlertsForRule closes every open alert belonging to a rule, used when a rule
-// is disabled or edited so stale alerts do not linger.
-func (s *Store) ResolveAlertsForRule(ctx context.Context, ruleID int64) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE alerts SET state='resolved', resolved_at=now()
-		WHERE rule_id=$1 AND resolved_at IS NULL`, ruleID)
+// ForgetAlert removes an alert whose condition did not last as long as its rule demands. Nobody
+// was to hear of it, and a value that touches the limit now and then would otherwise leave a
+// row each time in a table that is kept for ever. It returns ErrNotFound for one that somebody
+// has heard of all the same, or has acknowledged, or that an incident accounts for: that one is
+// to be resolved.
+func (s *Store) ForgetAlert(ctx context.Context, id int64) error {
+	tag, err := s.execHeld(ctx, `
+		DELETE FROM alerts a
+		 WHERE id = $1 AND resolved_at IS NULL AND fired_at IS NULL AND acked_at IS NULL AND incident_id IS NULL
+		   AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id)`, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
 	return err
+}
+
+// explained are the parts of an alert's enrichment that say why it is withheld.
+const explained = `ARRAY['suppressed_because', 'explanation', 'root_cause_device', 'collector_scope_evidence']`
+
+// ExplainAlert replaces what an alert says about why it is withheld, which is nothing if it is
+// not any more.
+func (s *Store) ExplainAlert(ctx context.Context, id int64, why map[string]any) error {
+	b, err := json.Marshal(orEmptyAny(why))
+	if err != nil {
+		return err
+	}
+	_, err = s.execHeld(ctx, `UPDATE alerts SET enrichment = (enrichment - `+explained+`) || $2::jsonb WHERE id = $1`, id, b)
+	return err
+}
+
+// ResolveAlertsOfDisabledRules closes the alerts that are open although their rule is
+// disabled, and returns how many. Nothing evaluates such a rule, so nothing else ever would.
+//
+// Disabling a rule closes its alerts, so there should be none. They are left by a version from
+// before that was one transaction, which can be at work beside this one during an upgrade, and
+// by a rule that was disabled in the database itself.
+func (s *Store) ResolveAlertsOfDisabledRules(ctx context.Context, tenantID int64) (int64, error) {
+	tag, err := s.execHeld(ctx, `
+		WITH left_over AS (
+		    SELECT a.id FROM alerts a JOIN alert_rules r ON r.id = a.rule_id AND NOT r.enabled
+		     WHERE a.tenant_id = $1 AND a.resolved_at IS NULL
+		     ORDER BY a.id FOR UPDATE OF a)
+		UPDATE alerts a SET state = 'resolved', resolved_at = now(), ended_because = 'Its rule is disabled.'
+		  FROM left_over WHERE a.id = left_over.id`, tenantID)
+	return tag.RowsAffected(), err
 }
 
 // AckAlert acknowledges an alert and marks it as actioned, feeding the alert-quality
@@ -423,7 +524,7 @@ func (s *Store) ListAlerts(ctx context.Context, tenantID int64, f AlertFilter) (
 			&v.Fingerprint, &v.Severity, &v.State, &v.Metric, &v.Value, &v.Threshold,
 			&v.Summary, &v.SuppressReason, &v.SuppressedBy, &v.RootCauseDeviceID,
 			&v.Count, &v.StartsAt, &v.LastSeenAt, &v.FiredAt, &v.ResolvedAt,
-			&v.AckedBy, &v.AckedAt, &v.Actioned, &enr,
+			&v.AckedBy, &v.AckedAt, &v.Actioned, &enr, &v.EndedBecause,
 			&v.DeviceHostname, &v.InterfaceName, &v.RuleName, &v.RootCauseHostname)
 		if err != nil {
 			return nil, 0, err

@@ -484,16 +484,16 @@ func Load(path string) (Config, error) {
 	cfg := Default()
 
 	if path != "" {
+		// One that is not there as well. Somebody named it, and the defaults would delete data
+		// that it says to keep, and let one person do what it says needs two.
 		body, err := os.ReadFile(path)
 		if err != nil {
-			if !os.IsNotExist(err) {
-				return cfg, fmt.Errorf("read config %s: %w", path, err)
-			}
-		} else if err := yaml.Unmarshal(body, &cfg); err != nil {
-			return cfg, fmt.Errorf("parse config %s: %w", path, err)
-		} else {
-			cfg.Warnings = unknownKeys(path, body)
+			return cfg, fmt.Errorf("read config: %w", err)
 		}
+		if err := yaml.Unmarshal(body, &cfg); err != nil {
+			return cfg, fmt.Errorf("parse config %s: %w", path, withoutValues(err))
+		}
+		cfg.Warnings = unknownKeys(path, body)
 	}
 
 	warnings, err := fromEnvironment(&cfg, os.Environ())
@@ -513,6 +513,26 @@ func Load(path string) (Config, error) {
 	// address for everybody, and nobody looks at that before they need it.
 	if _, err := clientip.Parse(cfg.Server.TrustedProxies); err != nil {
 		return cfg, err
+	}
+	// Zero is no way to say "as often as possible" or "without a limit". It would end the server
+	// with a stack trace, or have it poll nothing without a word.
+	for _, c := range []struct {
+		on    bool
+		key   string
+		value time.Duration
+	}{
+		{cfg.Poller.Enabled, "poller.interval", cfg.Poller.Interval},
+		{cfg.Poller.Enabled, "poller.timeout", cfg.Poller.Timeout},
+		{cfg.Alerting.Enabled, "alerting.interval", cfg.Alerting.Interval},
+		{cfg.Alerting.Enabled, "alerting.data_window", cfg.Alerting.DataWindow},
+	} {
+		if c.on && c.value <= 0 {
+			return cfg, fmt.Errorf("%s is %s; it has to be more than nothing", c.key, c.value)
+		}
+	}
+	if cfg.Poller.Enabled && cfg.Poller.BatchSize <= 0 {
+		return cfg, fmt.Errorf("poller.batch_size is %d; it is how many devices are taken at a time, "+
+			"and has to be at least 1", cfg.Poller.BatchSize)
 	}
 	if cfg.Poller.Workers <= 0 {
 		cfg.Poller.Workers = 1
@@ -539,7 +559,7 @@ func Load(path string) (Config, error) {
 	// of one second against a channel whose endpoint is down is a request a second,
 	// which is indistinguishable from an attack from the far end's point of view and
 	// gets the deployment's address blocked by the vendor.
-	if cfg.Notify.Enabled && cfg.Notify.Tick > 0 && cfg.Notify.Tick < time.Second {
+	if cfg.Notify.Enabled && cfg.Notify.Tick < time.Second {
 		return cfg, fmt.Errorf("notify.tick is %s; the floor is 1s, because the tick is "+
 			"how often this product knocks on somebody else's endpoint", cfg.Notify.Tick)
 	}
@@ -650,6 +670,24 @@ func Load(path string) (Config, error) {
 			cfg.Retention.ComplianceRunDays)
 	}
 	return cfg, nil
+}
+
+// withoutValues takes the values out of what the YAML package says about a file, which goes to
+// the log: "cannot unmarshal !!str `s3cret` into []string". One can be a community or a password.
+func withoutValues(err error) error {
+	var wrong *yaml.TypeError
+	if !errors.As(err, &wrong) {
+		return err
+	}
+	out := make([]string, 0, len(wrong.Errors))
+	for _, e := range wrong.Errors {
+		// From the first to the last one, since a value can have one in it.
+		if from, to := strings.Index(e, "`"), strings.LastIndex(e, "`"); from < to {
+			e = e[:from] + "a value" + e[to+1:]
+		}
+		out = append(out, e)
+	}
+	return errors.New(strings.Join(out, "; "))
 }
 
 // unknownKeys says which keys of the file are no settings. They are not refused, because a

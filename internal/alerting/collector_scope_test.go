@@ -111,7 +111,7 @@ func TestCollectorScopeTriggered(t *testing.T) {
 // Disabling the feature must disable it completely, not merely raise the bar.
 func TestCollectorScopeDisabled(t *testing.T) {
 	e := &Engine{cfg: config.AlertingConfig{CollectorScope: config.CollectorScopeConfig{Enabled: false}}}
-	if a := e.assessCollectorScope(nil, 1); a.Active {
+	if a, err := e.assessCollectorScope(nil, 1); err != nil || a.Active || a.Unknown {
 		t.Error("assessment must be inactive when the feature is disabled")
 	}
 }

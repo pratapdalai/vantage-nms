@@ -43,12 +43,14 @@ func TestAnEventAlertThatClosesWithItsWindowIsResolvedForThePagerToo(t *testing.
 	rule := id(`INSERT INTO alert_rules (tenant_id, name, kind, target_kind, metric, comparison, threshold, severity, window_sec, clear_mode, for_duration_sec, clear_duration_sec, event_match)
 		VALUES ($1, 'r', 'event', 'device', 'event.count', 'gte', 1, 'major', 60, 'window', 0, 0, '{"kinds":["syslog"],"pattern":"NEVER SENT"}') RETURNING id`, tenant)
 	channel := id(`INSERT INTO notify_channels (tenant_id, name, kind) VALUES ($1, 'ops', 'webhook') RETURNING id`, tenant)
-	id(`INSERT INTO notify_routes (tenant_id, channel_id, name) VALUES ($1, $2, 'ops') RETURNING id`, tenant, channel)
+	route := id(`INSERT INTO notify_routes (tenant_id, channel_id, name) VALUES ($1, $2, 'ops') RETURNING id`, tenant, channel)
 	alert := func(state, reason string) int64 {
 		return id(`INSERT INTO alerts (tenant_id, rule_id, device_id, fingerprint, severity, state, suppress_reason)
 			VALUES ($1, $2, $3, $4, 'major', $4, $5) RETURNING id`, tenant, rule, device, state, reason)
 	}
 	told, withheld := alert("firing", ""), alert("suppressed", "maintenance_window")
+	id(`INSERT INTO notify_outbox (tenant_id, channel_id, route_id, kind, alert_id, payload, state, sent_at) VALUES ($1, $2, $3, 'alert.fire', $4, '{}', 'sent', now()) RETURNING id`,
+		tenant, channel, route, told)
 
 	e := New(st, config.AlertingConfig{Interval: time.Minute, DataWindow: 5 * time.Minute}, quiet)
 	e.SetNotifier(notify.NewEnqueuer(st, notify.DefaultConfig(), quiet))

@@ -196,8 +196,8 @@ func (p *Pipeline) Trap(n trapd.Notification) {
 		if ev.Varbinds == nil {
 			ev.Varbinds = map[string]any{}
 		}
-		// Recorded on the event, because a rule that wakes someone up should be able
-		// to decline to act on an unauthenticated claim.
+		// Recorded on the event, so that whoever looks into it sees that nobody proved to
+		// be the sender. Alert rules do not tell such events apart.
 		ev.Varbinds["unauthenticated"] = true
 	}
 	if n.AgentAddress.IsValid() && n.AgentAddress != n.SourceIP {

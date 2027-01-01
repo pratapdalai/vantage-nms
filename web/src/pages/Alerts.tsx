@@ -10,7 +10,7 @@ type Tab = 'notified' | 'suppressed' | 'all' | 'resolved'
 
 const TABS: { key: Tab; label: string; hint: string }[] = [
   { key: 'notified', label: 'Needs attention', hint: 'Open alerts that were not suppressed — what a human is actually being asked to look at.' },
-  { key: 'suppressed', label: 'Suppressed', hint: 'Withheld as symptoms of something upstream. Every one records why, so the decision can be audited.' },
+  { key: 'suppressed', label: 'Suppressed', hint: 'Withheld, most often because another device is down and this is a consequence of that. Every one records why, so the decision can be audited.' },
   { key: 'all', label: 'All open', hint: 'Everything currently open, suppressed or not. This is what an uncorrelated NMS would have paged you about.' },
   { key: 'resolved', label: 'Recently resolved', hint: 'Cleared in the last window, with how long each lasted.' },
 ]
@@ -58,11 +58,27 @@ export function AlertsPage({ onChange }: { onChange: () => void }) {
     return () => clearInterval(t)
   }, [])
 
-  const ack = async (a: Alert) => {
-    await api.ackAlert(a.id)
+  const [busy, setBusy] = useState<number | null>(null)
+
+  // The alert is only read again if something was changed: reading it clears the error.
+  const act = async (a: Alert, what: string, request: () => Promise<unknown>) => {
+    setBusy(a.id)
+    let failed = ''
+    try {
+      await request()
+    } catch (e) {
+      failed = `Could not ${what} this alert: ${e instanceof Error ? e.message : String(e)}`
+    }
+    setBusy(null)
+    if (failed) {
+      setError(failed)
+      return
+    }
     load()
     onChange()
   }
+  const ack = (a: Alert) => act(a, 'acknowledge', () => api.ackAlert(a.id))
+  const close = (a: Alert) => act(a, 'close', () => api.closeAlert(a.id))
 
   // The feedback loop that makes rule quality measurable. An alert nobody ever marks
   // as actioned is, by its own record, an alert that did not need to exist.
@@ -127,7 +143,7 @@ export function AlertsPage({ onChange }: { onChange: () => void }) {
         ) : alerts.length === 0 ? (
           <Empty title={tab === 'notified' ? 'Nothing needs attention' : 'Nothing here'}>
             {tab === 'notified'
-              ? 'No unsuppressed alerts are open. If devices are down, check the Suppressed tab — they may be symptoms of one upstream fault.'
+              ? 'No unsuppressed alerts are open. If devices are down, check the Suppressed tab — they may all be consequences of one fault.'
               : 'No alerts match this view.'}
           </Empty>
         ) : (
@@ -174,15 +190,21 @@ export function AlertsPage({ onChange }: { onChange: () => void }) {
                       <td className="num" style={{ color: 'var(--text-secondary)' }}>{a.count}</td>
                       <td className="num">
                         {!a.resolved_at && !a.acked_by && (
-                          <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); ack(a) }}>Ack</button>
+                          <button className="btn btn-sm" disabled={busy === a.id}
+                            onClick={(e) => { e.stopPropagation(); ack(a) }}>Ack</button>
                         )}
                         {a.acked_by && <span className="tag">ack {a.acked_by}</span>}
+                        {!a.resolved_at && waitsForAPerson(a) && (
+                          <button className="btn btn-sm" style={{ marginLeft: 6 }} disabled={busy === a.id}
+                            title="Nothing else ends this alert. Close it when it has been dealt with."
+                            onClick={(e) => { e.stopPropagation(); close(a) }}>Close</button>
+                        )}
                       </td>
                     </tr>
                     {expanded === a.id && (
                       <tr>
                         <td colSpan={8} style={{ background: 'var(--surface-2)' }}>
-                          <AlertDetail alert={a} onMark={mark} />
+                          <AlertDetail alert={a} busy={busy === a.id} onMark={mark} onClose={close} />
                         </td>
                       </tr>
                     )}
@@ -197,11 +219,35 @@ export function AlertsPage({ onChange }: { onChange: () => void }) {
   )
 }
 
+/** How the rule of an event alert closes it: 'window', 'match' or 'manual'. */
+function closesBy(a: Alert): string {
+  return a.enrichment?.kind === 'event_rule' ? String(a.enrichment.closes ?? '') : ''
+}
+
+function waitsForAPerson(a: Alert): boolean {
+  return closesBy(a) === 'manual'
+}
+
+/** What closing an alert by hand means, which depends on what else would end it. */
+function closingMeans(a: Alert): string {
+  switch (closesBy(a)) {
+    case 'manual':
+      return 'Nothing else ends this alert. Once it is closed, only a new event raises another one.'
+    case 'match':
+      return 'This alert ends by itself when the device reports that the fault is over. Close it if that ' +
+        'message was lost. Only a new event raises another one.'
+  }
+  return 'This alert ends by itself when its condition is over. If you close it before that, a new alert is ' +
+    'raised, and announced, within a minute or after the time its rule waits.'
+}
+
 function AlertDetail({
-  alert, onMark,
+  alert, busy, onMark, onClose,
 }: {
   alert: Alert
+  busy: boolean
   onMark: (a: Alert, actioned: boolean) => void
+  onClose: (a: Alert) => void
 }) {
   const e = (alert.enrichment ?? {}) as Record<string, unknown>
   const explanation = typeof e.explanation === 'string' ? e.explanation : ''
@@ -213,13 +259,17 @@ function AlertDetail({
         <div style={{ fontSize: 13, lineHeight: 1.55 }}>{explanation}</div>
       )}
 
-      {alert.suppress_reason === 'dependency_down' && alert.root_cause_hostname && (
+      {!alert.resolved_at && alert.suppress_reason === 'dependency_down' && alert.root_cause_hostname && (
         <Banner tone="info">
           Withheld: the fault originates at{' '}
           <Link to={`/devices/${alert.root_cause_device_id}`}>{alert.root_cause_hostname}</Link>.
-          This device is a casualty, not a cause — fixing {alert.root_cause_hostname} should
-          clear this alert with it.
+          This alert is a consequence of it — fixing {alert.root_cause_hostname} should
+          clear it as well.
         </Banner>
+      )}
+
+      {alert.resolved_at && alert.ended_because && (
+        <Banner tone="info">Why it ended: {alert.ended_because}</Banner>
       )}
 
       <div className="grid grid-3">
@@ -255,6 +305,13 @@ function AlertDetail({
           This answer feeds rule quality scoring on the Rules page.
         </span>
       </div>
+
+      {!alert.resolved_at && (
+        <div className="row" style={{ gap: 9 }}>
+          <button className="btn btn-sm" disabled={busy} onClick={() => onClose(alert)}>Close this alert</button>
+          <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>{closingMeans(alert)}</span>
+        </div>
+      )}
     </div>
   )
 }

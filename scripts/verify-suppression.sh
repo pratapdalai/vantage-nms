@@ -446,6 +446,13 @@ SELECT now(), $TENANT, id, 'snmp.reachable', 1 FROM devices
 WHERE hostname LIKE 'sup-%' AND hostname <> 'sup-acc6';
 " >/dev/null
 sleep 9
+# What was measured before the estate was visible again does not count, or every device whose
+# turn has not come yet would page. The next poll of acc6 finds its agent still silent.
+q "
+INSERT INTO metrics (time, tenant_id, device_id, metric, value)
+SELECT now(), $TENANT, id, 'snmp.reachable', 0 FROM devices WHERE hostname = 'sup-acc6';
+" >/dev/null
+sleep 6
 
 lone="$(q "SELECT count(*) FROM alerts a JOIN devices d ON d.id=a.device_id
             WHERE a.resolved_at IS NULL AND a.metric='snmp.reachable'

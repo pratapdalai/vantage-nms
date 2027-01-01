@@ -66,6 +66,12 @@ func (s *Server) handleGetDevice(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if dev.Status == model.StatusUnreachable {
+		if up, found, err := s.d.Store.FailedAncestor(r.Context(), id); err == nil && found {
+			// Which is not always the device directly above.
+			resp["root_cause"] = map[string]any{"id": up.RootID, "hostname": up.RootHostname}
+		}
+	}
 	if drv := s.d.Drivers.Get(dev.Platform); drv != nil {
 		resp["driver"] = map[string]any{
 			"key":                drv.Key,
@@ -129,7 +135,9 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid device id")
 		return
 	}
-	if err := s.d.Store.DeleteDevice(r.Context(), tenantOf(r), id); err != nil {
+	last := s.d.Enqueuer.LastWord(r.Context(), tenantOf(r),
+		"This alert was closed because the device was deleted from Vantage, which does not watch it any more.", actorOf(r))
+	if err := s.d.Store.DeleteDevice(r.Context(), tenantOf(r), id, last); err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -161,10 +169,12 @@ func (s *Server) handleDeviceDependency(w http.ResponseWriter, r *http.Request) 
 		resp["root_cause"] = map[string]any{
 			"id": up.RootID, "hostname": up.RootHostname, "hops": up.Hops,
 		}
-		resp["would_suppress"] = true
-	} else {
-		resp["would_suppress"] = false
 	}
+	// A device that answers all the same has its own faults reported.
+	_, failed := resp["failed_ancestor"]
+	dev, err := s.d.Store.GetDevice(r.Context(), tenantOf(r), id)
+	resp["would_suppress"] = failed && err == nil &&
+		(dev.Status == model.StatusDown || dev.Status == model.StatusUnreachable)
 	writeJSON(w, http.StatusOK, resp)
 }
 

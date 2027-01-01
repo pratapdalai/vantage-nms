@@ -72,6 +72,13 @@ func renderAlert(kind model.NotifyKind, a model.Alert, dev model.Device, iface *
 	case model.NotifyAlertFire:
 		n.Title = fmt.Sprintf("%s: %s", strings.ToUpper(string(a.Severity)), a.Summary)
 		n.At = firstTime(a.FiredAt, a.StartsAt)
+	case model.NotifyAlertWithheld:
+		// Before anything else, and with the reason. Read as an alert like any other, it would
+		// have somebody get up for what they were meant to be spared.
+		n.SuppressReason = a.SuppressReason
+		short, _ := withheldBecause(a.SuppressReason, n.RootCauseHostname)
+		n.Title = fmt.Sprintf("Withheld (%s): %s: %s", short, strings.ToUpper(string(a.Severity)), a.Summary)
+		n.At = a.StartsAt
 	case model.NotifyAlertResolve:
 		// "Resolved" first, because the reader is scanning a list and the one thing
 		// they need from this message is that it is not a new fault.
@@ -87,6 +94,14 @@ func renderAlert(kind model.NotifyKind, a model.Alert, dev model.Device, iface *
 	}
 
 	var b strings.Builder
+	if kind == model.NotifyAlertResolve && a.EndedBecause != "" {
+		// Nobody has seen the condition end, and "resolved" alone would say that somebody had.
+		b.WriteString(a.EndedBecause + "\n")
+	}
+	if kind == model.NotifyAlertWithheld {
+		_, why := withheldBecause(a.SuppressReason, n.RootCauseHostname)
+		fmt.Fprintf(&b, "Vantage does not alert on this, because %s. This channel is told because its route also asks for withheld alerts. If the alert fires after all, that is a message of its own.\n", why)
+	}
 	fmt.Fprintf(&b, "Device: %s", where)
 	if n.DeviceIP != "" && n.DeviceIP != dev.Hostname {
 		fmt.Fprintf(&b, " (%s)", n.DeviceIP)
@@ -109,10 +124,10 @@ func renderAlert(kind model.NotifyKind, a model.Alert, dev model.Device, iface *
 	if n.RootCauseHostname != "" && n.RootCauseHostname != dev.Hostname {
 		// The single most useful line in the message when it is present: it is the
 		// difference between paging someone to the victim and paging them to the cause.
-		fmt.Fprintf(&b, "Probable cause: %s, upstream of this device\n", n.RootCauseHostname)
+		fmt.Fprintf(&b, "Probable cause: %s\n", n.RootCauseHostname)
 	}
-	if down, ok := enrichInt(a.Enrichment, "downstream_devices"); ok && down > 0 {
-		fmt.Fprintf(&b, "Downstream of this device: %d other devices\n", down)
+	if down, ok := enrichInt(a.Enrichment, model.EnrichmentBehind); ok && down > 0 {
+		fmt.Fprintf(&b, "Devices reached through this one: %d\n", down)
 	}
 	if changed, ok := a.Enrichment["recent_config_change"].(string); ok && changed != "" {
 		// Worth its own line: a fault that began shortly after a configuration change
@@ -126,6 +141,27 @@ func renderAlert(kind model.NotifyKind, a model.Alert, dev model.Device, iface *
 		n.URL = fmt.Sprintf("%s/alerts?alert=%d", strings.TrimRight(baseURL, "/"), a.ID)
 	}
 	return n
+}
+
+// withheldBecause says in a few words, and in a clause, why an alert is withheld.
+func withheldBecause(reason model.SuppressReason, rootCause string) (short, clause string) {
+	switch reason {
+	case model.SuppressDependency:
+		if rootCause != "" {
+			// Which need not be above this one: it can be a neighbour that it has lost.
+			return rootCause + " is down", rootCause + " is down, and this is most likely a consequence of that"
+		}
+		return "another device is down", "a device it depends on is down"
+	case model.SuppressMaintenance:
+		return "maintenance", "the device is in a maintenance window"
+	case model.SuppressCollectorScope:
+		return "most devices unseen", "most of the estate stopped answering at once, which is more often the collector or its path than that many faults"
+	case model.SuppressFlapping:
+		return "flapping", "it keeps opening and closing"
+	case model.SuppressParentAlert:
+		return "part of another alert", "it is part of another alert"
+	}
+	return string(reason), fmt.Sprintf("of the reason %q", reason)
 }
 
 // renderIncident turns an incident into a message.
@@ -577,8 +613,7 @@ func renderPush(job model.PushJob, tasks []model.PushTask, baseURL string, now t
 	// already sorted them; this only decides how many to name.
 	named := 0
 	for _, t := range tasks {
-		if t.State.Succeeded() || t.State == model.PushTaskSkipped ||
-			t.State == model.PushTaskCancelled {
+		if !t.NeedsAttention() {
 			continue
 		}
 		if named == 0 {
@@ -588,16 +623,30 @@ func renderPush(job model.PushJob, tasks []model.PushTask, baseURL string, now t
 			fmt.Fprintf(&b, "  … and %d more\n", countNeedingAttention(tasks)-named)
 			break
 		}
-		fmt.Fprintf(&b, "  %s — %s\n", t.Hostname, t.State.Describe())
+		fmt.Fprintf(&b, "  %s — %s\n", t.Hostname, t.Describe())
 		named++
 	}
 
-	// The sentence that stops a 3am misdiagnosis. A device nobody could read after a
-	// change is the single most urgent line this product can print, and it is said in
-	// those words rather than left to be inferred from a state name.
-	if unverified := countState(tasks, model.PushTaskUnverified); unverified > 0 {
-		fmt.Fprintf(&b, "\n%d device(s) were changed and could not then be read. "+
-			"Nobody can say what state they are in.\n", unverified)
+	// The sentence that stops a 3am misdiagnosis. A device that was written to and is in a
+	// state nobody knows is the single most urgent line this product can print, and it is
+	// said in those words rather than left to be inferred from a state name. One that was
+	// not read back because nobody wanted that is not urgent at all.
+	unverified, unchecked := 0, 0
+	for _, t := range tasks {
+		switch {
+		case t.Unchecked():
+			unchecked++
+		case t.State == model.PushTaskUnverified:
+			unverified++
+		}
+	}
+	if unverified > 0 {
+		fmt.Fprintf(&b, "\n%d device(s) were sent the change, or part of it, and nobody can say "+
+			"what state they are in. Look at each of them.\n", unverified)
+	}
+	if unchecked > 0 {
+		fmt.Fprintf(&b, "\n%d device(s) accepted the change and were not read back, as asked, "+
+			"so nothing shows that it took effect.\n", unchecked)
 	}
 	if reverted := countState(tasks, model.PushTaskReverted); reverted > 0 {
 		fmt.Fprintf(&b, "\n%d device(s) are putting their own configuration back, "+
@@ -644,8 +693,7 @@ func countState(tasks []model.PushTask, want model.PushTaskState) int {
 func countNeedingAttention(tasks []model.PushTask) int {
 	n := 0
 	for _, t := range tasks {
-		if !t.State.Succeeded() && t.State != model.PushTaskSkipped &&
-			t.State != model.PushTaskCancelled {
+		if t.NeedsAttention() {
 			n++
 		}
 	}

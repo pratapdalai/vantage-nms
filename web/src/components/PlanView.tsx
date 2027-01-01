@@ -29,7 +29,7 @@ export function RiskBadge({ risk, title }: { risk: PushRisk; title?: string }) {
 }
 
 /** A job's state, as a word somebody can act on rather than a colour. */
-export function JobStateBadge({ state }: { state: PushJobState }) {
+export function JobStateBadge({ state, waiting }: { state: PushJobState; waiting?: boolean }) {
   const label: Record<PushJobState, string> = {
     planning: 'reading the devices',
     planned: 'waiting to be applied',
@@ -40,7 +40,7 @@ export function JobStateBadge({ state }: { state: PushJobState }) {
     failed: 'failed',
     cancelled: 'cancelled',
   }
-  return <span className={`state-badge push-state-${state}`}>{label[state]}</span>
+  return <span className={`state-badge push-state-${state}`}>{waiting ? 'waiting for a server' : label[state]}</span>
 }
 
 /** One device's outcome. */

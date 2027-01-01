@@ -23,6 +23,10 @@ import (
 // treated "still firing" as news would deliver one message per alert per cycle for the
 // duration of an outage, which at the default interval is a message a minute per broken
 // port.
+//
+// That an alert is withheld is not reported here. A route can ask to hear of it, and hardly any
+// does, while the engine withholds hundreds in the one cycle in which something upstream fails.
+// They are found in the database by the servers that deliver: see store.UntoldWithheldAlerts.
 type Notifier interface {
 	// NotifyAlert reports one alert transition. actor is the person responsible when
 	// there is one, which is only the case for an acknowledgement.

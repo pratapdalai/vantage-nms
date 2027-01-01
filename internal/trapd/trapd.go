@@ -76,8 +76,8 @@ type Notification struct {
 
 	// Authenticated reports whether the sender proved anything. False for v1/v2c
 	// when AcceptAnyCommunity is on, and false for v3 noAuthNoPriv. It is recorded
-	// because an unauthenticated event is evidence of a different grade, and a rule
-	// that pages someone should be able to decline to act on hearsay.
+	// because an unauthenticated event is evidence of a different grade, and whoever
+	// looks into an alert should see that it rests on hearsay.
 	Authenticated bool
 
 	// IsInform says the sender wants an acknowledgement, which gosnmp sends for us.

@@ -57,6 +57,11 @@ const inputOf = (d: Draft): SSOProviderInput => ({
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)
 
+const TRY_IT = 'Its button is on the sign-in page now. Before relying on it, sign in through it in a private window, and '
+  + 'keep this one open: if the groups or domains are wrong you are turned away there, and can correct them here. Do it '
+  + 'soon, before another administrator signs in: from then on the settings count as right, and somebody they turn away '
+  + 'is signed out everywhere.'
+
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 function CopyLine({ text, disabled }: { text: string; disabled?: boolean }) {
@@ -89,6 +94,9 @@ export function SignOnPage({ me }: { me: User }) {
   const [checkError, setCheckError] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(0)
   const [url, setUrl] = useState('')
+  // For somebody whom the settings would shut out, and who was let in only to correct them. The
+  // server refuses everything else, so it is not offered here.
+  const repair = me.repair
 
   const isAdmin = me.role === 'admin'
 
@@ -141,7 +149,7 @@ export function SignOnPage({ me }: { me: User }) {
     const ok = await run(() => (draft.id
       ? api.updateSSOProvider(draft.id, inputOf(draft))
       : api.createSSOProvider(inputOf(draft))),
-    `Saved. ${!saved ? 'Save the address of this product above as well: no provider is offered until then.' : draft.enabled ? 'Its button is on the sign-in page now: sign in through it in a private window before relying on it.' : 'It is turned off.'}`, setCheckError)
+    `Saved. ${!saved ? 'Save the address of this product above as well: no provider is offered until then.' : !draft.enabled ? 'It is turned off.' : repair ? 'Now sign in again with the link above.' : TRY_IT}`, setCheckError)
     if (ok) setDraft(null)
   }
 
@@ -170,6 +178,27 @@ export function SignOnPage({ me }: { me: User }) {
         </div>
       </div>
 
+      {repair && (
+        <Banner tone="warn">
+          <div>
+            By the settings of the identity provider you would not be an administrator here: {repair.why}. There is no
+            other administrator who can surely sign in, so you were let in for an hour, to correct those settings and
+            for nothing else. Check which groups are mapped to the administrator role, the claim they are read from,
+            and the mail domains.
+          </div>
+          <div style={{ marginTop: 6 }}>
+            {repair.groups?.length
+              ? <>The provider sent these groups for you: {repair.groups.map((g, i) => <span key={g}>{i > 0 && ', '}<code>{g}</code></span>)}.</>
+              : 'No group could be read from what the provider sent for you.'}
+          </div>
+          {providers[0] && (
+            <div style={{ marginTop: 6 }}>
+              When it is saved, <a href={`/api/v1/auth/sso/${encodeURIComponent(providers[0].key)}/start?return=/`}>sign in
+              again</a>. If the settings are right, you are an administrator as before.
+            </div>
+          )}
+        </Banner>
+      )}
       {error && <Banner tone="error">{error}</Banner>}
       {notice && <Banner tone="good">{notice}</Banner>}
       {!data && !error && <Spinner />}
@@ -178,7 +207,7 @@ export function SignOnPage({ me }: { me: User }) {
         <Banner tone="error">This server cannot talk to identity providers. Its log says why.</Banner>
       )}
 
-      {data && (
+      {data && !repair && (
         <Card
           title="Address of this product"
           note="Where people reach it, as they see it in their browser. The provider sends them back here, so it has to be the same whichever server answers."
@@ -214,7 +243,7 @@ export function SignOnPage({ me }: { me: User }) {
       {data && (
         <Card
           title="Providers"
-          actions={!draft && <button className="btn btn-sm btn-primary" onClick={() => open(emptyDraft())}>Add provider</button>}
+          actions={!draft && !repair && <button className="btn btn-sm btn-primary" onClick={() => open(emptyDraft())}>Add provider</button>}
           bodyless={!draft && providers.length > 0}
         >
           {draft ? (
@@ -222,7 +251,7 @@ export function SignOnPage({ me }: { me: User }) {
               <div className="rule-form">
                 <Field label="Name" hint="On the sign-in button: Sign in with …">
                   <input
-                    value={draft.name} placeholder="Example Corp"
+                    value={draft.name} placeholder="Example Corp" disabled={!!repair}
                     onChange={(e) => setDraft({
                       ...draft, name: e.target.value,
                       key: keyTouched ? draft.key : slug(e.target.value),
@@ -265,7 +294,7 @@ export function SignOnPage({ me }: { me: User }) {
                     ? (
                       <label className="row" style={{ gap: 6 }}>
                         <input
-                          type="checkbox" checked={draft.remove_secret} disabled={!!draft.secret}
+                          type="checkbox" checked={draft.remove_secret} disabled={!!draft.secret || !!repair}
                           onChange={(e) => setDraft({ ...draft, remove_secret: e.target.checked })}
                         />
                         Remove the stored one
@@ -274,7 +303,7 @@ export function SignOnPage({ me }: { me: User }) {
                     : 'Sealed like a device credential, and never shown again. Empty for a client without one.'}
                 >
                   <input
-                    type="password" autoComplete="off" value={draft.secret}
+                    type="password" autoComplete="off" value={draft.secret} disabled={!!repair}
                     placeholder={draft.has_secret ? 'Stored; leave empty to keep it' : ''}
                     onChange={(e) => setDraft({ ...draft, secret: e.target.value, remove_secret: false })}
                   />
@@ -330,14 +359,14 @@ export function SignOnPage({ me }: { me: User }) {
                   <input value={draft.domains} placeholder="example.com" onChange={(e) => setDraft({ ...draft, domains: e.target.value })} />
                 </Field>
                 <Field label="A session lasts" hint="After this they pass by the provider again, which is when somebody who has left is noticed.">
-                  <select value={draft.session_hours} onChange={(e) => setDraft({ ...draft, session_hours: Number(e.target.value) })}>
+                  <select value={draft.session_hours} disabled={!!repair} onChange={(e) => setDraft({ ...draft, session_hours: Number(e.target.value) })}>
                     {[1, 2, 4, 8, 10, 12].concat([1, 2, 4, 8, 10, 12].includes(draft.session_hours) ? [] : [draft.session_hours])
                       .map((h) => <option key={h} value={h}>{h === 1 ? '1 hour' : `${h} hours`}</option>)}
                   </select>
                 </Field>
                 <Field label="New people">
                   <label className="row" style={{ gap: 7, fontWeight: 400 }}>
-                    <input type="checkbox" checked={draft.create_accounts} onChange={(e) => setDraft({ ...draft, create_accounts: e.target.checked })} />
+                    <input type="checkbox" checked={draft.create_accounts} disabled={!!repair} onChange={(e) => setDraft({ ...draft, create_accounts: e.target.checked })} />
                     Get an account when they first sign in
                   </label>
                 </Field>
@@ -368,7 +397,7 @@ export function SignOnPage({ me }: { me: User }) {
               </details>
 
               <label className="row" style={{ gap: 7, marginTop: 16, fontSize: 13 }}>
-                <input type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} />
+                <input type="checkbox" checked={draft.enabled} disabled={!!repair} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} />
                 Offer it on the sign-in page
               </label>
               {draft.id !== 0 && !draft.enabled && draft.people > 0 && (
@@ -391,7 +420,7 @@ export function SignOnPage({ me }: { me: User }) {
 
               <div className="row row-wrap" style={{ gap: 8, marginTop: 16 }}>
                 <button className="btn btn-primary" disabled={busy || !complete} onClick={save}>{busy ? 'Working…' : 'Save provider'}</button>
-                <button className="btn" disabled={busy || !draft.issuer} onClick={runCheck}>Check the provider</button>
+                {!repair && <button className="btn" disabled={busy || !draft.issuer} onClick={runCheck}>Check the provider</button>}
                 <button className="btn" onClick={() => setDraft(null)}>Cancel</button>
                 {!complete && <span className="field-hint" style={{ marginTop: 0 }}>It needs a name, a short name, an issuer and a client ID.</span>}
               </div>
@@ -431,7 +460,7 @@ export function SignOnPage({ me }: { me: User }) {
                       <td style={{ textAlign: 'right' }}>
                         <div className="row" style={{ gap: 6, justifyContent: 'flex-end' }}>
                           <button className="btn btn-sm" onClick={() => open(draftOf(p))}>Edit</button>
-                          <button className="btn btn-sm btn-danger" onClick={() => setConfirmDelete(p.id)}>Delete</button>
+                          {!repair && <button className="btn btn-sm btn-danger" onClick={() => setConfirmDelete(p.id)}>Delete</button>}
                         </div>
                         {confirmDelete === p.id && (
                           <div className="row-confirm row-confirm-danger">
@@ -464,7 +493,7 @@ export function SignOnPage({ me }: { me: User }) {
         </Card>
       )}
 
-      {data && settings && (
+      {data && settings && !repair && (
         <Card
           title="Passwords"
           note="Once passwords are off, only break-glass accounts can still use one: administrators marked on the Accounts page, for when the provider cannot be reached. Every use of one is recorded on its own in the audit log."
@@ -490,7 +519,8 @@ export function SignOnPage({ me }: { me: User }) {
               {!data.signed_in_by_sso && (
                 <div className="field-hint">
                   To require it, sign in through a provider as an administrator and come back here. That shows it
-                  works before passwords stop working.
+                  works before passwords stop working. After a change to a provider that could keep an administrator
+                  out it takes a new sign-in.
                 </div>
               )}
             </div>

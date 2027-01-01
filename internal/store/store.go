@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -216,6 +218,18 @@ func (s *Store) InTx(ctx context.Context, fn func(pgx.Tx) error) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// InTxRetry is InTx for what can meet somebody who holds what it needs and needs what it holds.
+// PostgreSQL then refuses one of the two, which has changed nothing and can simply try again.
+func (s *Store) InTxRetry(ctx context.Context, fn func(pgx.Tx) error) error {
+	for attempt := 1; ; attempt++ {
+		err := s.InTx(ctx, fn)
+		var pe *pgconn.PgError
+		if attempt == 5 || !errors.As(err, &pe) || pe.Code != "40P01" {
+			return err
+		}
+	}
 }
 
 // EnsureMetricPartitions pre-creates daily partitions from today through +ahead days,

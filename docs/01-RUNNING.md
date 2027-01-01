@@ -27,11 +27,12 @@ between its entries. The one exception is `trap.v3_users`, which only the file c
 value that cannot be read keeps the server from starting; a variable or a key that is not a
 setting does nothing, and the log names it at the start.
 
-The two that matter on a first run:
+The three that matter on a first run:
 
 ```
 VANTAGE_DATABASE_URL=postgres://vantage:...@localhost:5432/vantage?sslmode=disable
-VANTAGE_BOOTSTRAP_PASSWORD=...            # creates the first admin, once
+VANTAGE_BOOTSTRAP_EMAIL=you@example.com   # these two create the first administrator, once
+VANTAGE_BOOTSTRAP_PASSWORD=...
 ```
 
 ## 3. Start
@@ -192,7 +193,10 @@ Three decisions that have no default worth guessing:
   *Window* closes when the matching events simply stop arriving, which is the noise
   stopping and not the fault being fixed. *Manual* closes only when a person closes it,
   from the alert itself, and that close is written to the audit trail under
-  `alert.close`.
+  `alert.close`. An alert that was withheld goes out when the reason is over and the
+  fault is not, however long ago the event was. The exception is one that only a person
+  closes, about something that happened during a maintenance window, such as a restart:
+  that was announced, and stays withheld.
 - **What it groups by.** *Per device* raises one alert for the device. *Per interface*
   raises one per port, taken from the `if_index` varbind on a trap or from a capture
   group in the message pattern on syslog. If the port is not in inventory the alert is
@@ -350,7 +354,6 @@ silence.
 VANTAGE_NOTIFY_ENABLED=1
 VANTAGE_NOTIFY_BASE_URL=https://vantage.example.net   # what the links in a message point at
 VANTAGE_NOTIFY_TICK=15s
-VANTAGE_NOTIFY_MAX_ATTEMPTS=5
 ```
 
 Set `base_url` to what an operator types into a browser, not to the collector's own
@@ -375,11 +378,11 @@ Four things are worth understanding before the first channel:
 - **Where a channel may point is restricted.** This product sits in a management VLAN
   that reaches every device's control plane, so an operator-supplied URL is a
   request-forgery primitive aimed at the most privileged position in the estate.
-  Loopback, link-local (including `169.254.169.254`) and multicast are refused with no
-  setting that permits them; RFC 1918, CGNAT and `fc00::/7` are refused unless
-  `notify.allow_private_targets` is on, which is the right answer for an on-premises
-  Mattermost or a company relay. `notify.allow_hosts` names single hosts instead, and
-  redirects are refused outright for a host on that list.
+  Loopback, link-local (including `169.254.169.254`) and multicast are refused; RFC 1918,
+  CGNAT and `fc00::/7` are refused unless `notify.allow_private_targets` is on, which is the
+  right answer for an on-premises Mattermost or a company relay. `notify.allow_hosts` names
+  single hosts instead. None of these limits holds for a host on that list, so name only
+  those whose address in the DNS you control. Redirects are refused outright for them.
 - **A route can withhold as well as deliver.** It has a severity floor, an optional
   scope (sites, roles, device ids), and switches for fires, resolves, acknowledgements
   and incidents. Suppressed alerts are not delivered at all unless the route opts in —
@@ -391,12 +394,34 @@ Four things are worth understanding before the first channel:
   than forty messages. Paging channels ignore the window on purpose: ten faults are ten
   incidents to a vendor whose whole job is tracking which of them are still open.
 
-Use **Send test** on a channel before relying on it. It goes through the real delivery
+Use **Test** on a channel (Notifications, Channels) before relying on it. It goes through the real delivery
 path — the real guard, the real sender, the real delivery log — rather than a code path
 that exists only for tests, and a channel that has never been tested says so on the page.
 Every attempt, including the failures, is on the Activity tab with its status, duration
 and how many notifications it carried, because "the webhook was down last night" is the
 first thing asked after an outage nobody heard about.
+
+**When an endpoint does not answer**, only its own channel waits, and at worst other channels
+of the same kind (`notify.workers` is for each kind). Pages never wait for mail or chat. A
+message is tried again
+after 30 seconds, a minute, two and so on, eight times within three quarters of an hour
+(`notify.max_attempts`, `base_backoff`, `max_backoff`). An endpoint that cannot be reached at
+all is tried once for everything that is waiting for it, and that counts as an attempt for each
+message. Mail that a server refuses only for the moment, as with greylisting, is tried again as
+well. If a mail server puts off only some of the recipients, only those are tried again, and the
+others do not get the message twice. It may take five minutes to accept a message that has been
+handed over. What the far end refuses for good, such as a wrong password or an address it does
+not know, is not tried again.
+
+"Resolved" and "Acknowledged" go only to a channel that was told about the alert in the first
+place, or to a route that asks for nothing but those. A pager gets the resolve even if the
+announcement seemed to fail, since it may have arrived. A route that asks for incidents alone
+is not sent the end of single alerts.
+
+**When a channel is switched off**, what is waiting for it about alerts and incidents is
+discarded, except an announcement that may have arrived although the far end did not say so. Once it is on again it is told of the alerts that are still firing, and of the end of
+those it had announced, as far back as `notify.reconcile_window`. Incidents older than that have
+to be closed at the pager by hand.
 
 One trap, and it belongs to PagerDuty rather than to this product: **rotating a routing
 key while incidents are open strands them open for ever.** An acknowledge or a resolve
@@ -544,6 +569,10 @@ plan time** and no setting enables them. The reason is uniform: none of them can
 diffed, verified by reading the configuration back, or undone by a revert timer — the
 three things that make every other change here recoverable.
 
+A device whose plan contains such a command is blocked and left out, and the page names it
+beside the button. The change can still be applied to the others. Where every device is
+blocked there is nothing to approve, and the change ends as failed.
+
 ### Reviewing one
 
 The plan page is built for the person who did **not** prepare the change. Every line is
@@ -551,6 +580,12 @@ shown with a gutter mark (`+` added, `-` removed, `·` scaffolding the product a
 the order it will be sent, with the risky ones carrying the sentence explaining why — not
 a colour. Scaffolding like `configure terminal` and `write memory` is dimmed, never
 hidden: you should be able to count every command that will reach the device.
+
+The numbers above the plans say how many devices are in scope, already match, or are blocked,
+and the button says how many will be written to. While the change runs they are kept up to
+date. A plan that this server cannot show, because it was stored under older masking rules and
+could not be masked again, has not been reviewed by anybody, and the change cannot be applied
+until it can be shown.
 
 Each device also shows the **rollback**. For a snippet it is an estimate at plan time
 (negating what was added cannot restore a value the snippet overwrote), labelled as one.
@@ -566,13 +601,33 @@ may read it; sending configuration is a separate permission on purpose. Set
 — four eyes on a production change, built from the two roles that already exist. Cancelling
 needs only a writer, because stopping is the safe direction.
 
+The change begins when a server with `push.enabled` takes it up, which is within seconds. Until
+then the page says that it is waiting for one, for example because `push.jobs` others are under
+way. Changes that have begun are taken up first, and one that has waited for half an hour is begun
+on beside the others, whether or not there is a place free.
+
+An approval does not last: after an hour in which nothing was sent and no device was finished, or
+four times `push.timeout` if that is longer, it lapses, and so it does when no server has had
+`push.enabled` for a quarter of an hour. Nothing more is sent then, also by a server that was
+suspended in the middle of the change and wakes up days later. The result of the device that it was
+changing is still recorded. The change has to be asked for again, and it says why it ended.
+
+A device takes one change at a time, whichever servers they run on. A second change waits for a
+device that is being changed, also while a revert timer of the first is running on it, because one
+confirmation would confirm both. It does not wait for the first change as a whole: whichever comes to
+a device first changes it, and the other finds the device `stale`, sends nothing to it, and by
+default stops there. That includes a change that is paused after its canary. The page of a change
+names the others that still have to do with the same devices, so look at it before approving.
+
 Then, per device, in this order:
 
 1. **Capture** the configuration as it is, and check its hash against the one the plan was
    made from. A device that moved since planning is reported `stale` and **nothing is
    sent** — the plan describes a device that no longer exists.
 2. **Arm a revert timer**, where the platform has one. IOS-XE, EOS and Junos do; classic
-   IOS and NX-OS do not, and the capabilities table says so.
+   IOS and NX-OS do not, and the capabilities table says so. IOS-XE starts it before the first
+   line is typed, so a long change needs a longer timer, and the plan says so if it is likely
+   to take more than half of it. If the timer runs out in the middle, nothing further is sent.
 3. **Send the commands**, matching every reply against the platform's declared refusal
    markers. Devices report refusals in-band and then carry on accepting, so a batch that
    is "going fine" has to be checked line by line.
@@ -583,10 +638,18 @@ Then, per device, in this order:
    back down the session that made it would report success on a device nobody can reach
    again.
 6. **Compare** it with what was intended.
-7. **Confirm the revert timer** — last, and only on that evidence. Anything that goes
-   wrong leaves the timer to expire and the device puts its own configuration back.
+7. **Confirm the revert timer** — last, only on that evidence, and only while it still runs.
+   Anything that goes wrong leaves the timer to expire and the device puts its own configuration
+   back. If it has run out by then, the device is read once more: it is `reverted` if it holds
+   its old configuration, and otherwise "Not verified", because it may hold part of the change.
 8. **Save**, after it verifies and never before. Saving a wrong change removes the last
    remedy, which is a power cycle.
+
+The database is not needed between arming the timer and confirming it, so a failover in that time
+does not undo a good change. Before anything is sent, a database that is away for longer than half of
+`push.timeout` has the device left as it is and the change taken up again later. Neither is reported
+as a fault of the device. If the server itself stops while the database is away, a device that it was
+only reading is reported as "Not verified", because no other server can know that nothing was sent.
 
 A device that accepted every command and applied none of them is reported `drifted`, with
 the lines still missing listed. That is not a rare case — an unlicensed feature, a missing
@@ -598,13 +661,23 @@ has its default value, a password the device stores hashed, `default interface �
 result says how many of the lines sent those were. If nothing in the change could be
 checked, it says "Not verified" with that reason, and the change is kept.
 
+"Not verified" is also what a device is called that took part of the change before something went
+wrong, or that did not answer when it was asked to commit: nobody knows what state it is in, so
+look at it. Such a device counts as the canary, and no second one is written to.
+
+Reading back can be switched off for a change. The server then connects once more, confirms the
+timer and saves. That proves that the device can still be reached and nothing else, and the result
+says "not read back, as asked".
+
 ### The banner you must not ignore
 
 If a collector stops between arming a timer and confirming it, devices are left minutes
 away from changing underneath whoever is looking at them: the job still says "applying",
-the devices still look fine, and then they revert. The change page names every such
-device at the top, loudly. It is the only banner in this product that reports on the
-product itself rather than on the network.
+the devices still look fine, and then they revert. The timer is written down just before the
+device is told to start it, so such a device is known of even if the server is lost a moment
+later. The change page names every one at the top, loudly, until its time is up or it has been
+told to keep the change. A minute is added for a device that is slow to put its configuration back.
+It is the only banner in this product that reports on the product itself rather than on the network.
 
 ### Templates and credentials
 
@@ -627,9 +700,11 @@ into a device as somebody's password.
 | | |
 |---|---|
 | `push.max_devices` | the most devices one change may cover. The real limit is how many plans a person will read before approving, which is well under a hundred. |
+| `push.jobs` | **2**, how many changes a server takes up at once. One that is approved on the server itself, or has waited for half the time that its approval holds, is begun on in any case. |
+| `push.timeout` | **10m**, how long one device may take, and how long a change waits for a device that another change has. |
 | `options.concurrency` | devices at a time, **1** by default. Across an estate that shares a path, the twentieth device is being changed through a network the first nineteen have just altered. |
 | `options.canary` | change no more than N devices, then wait for somebody to look at the network. That it waits is announced, and so is how the change ended. |
-| `options.confirm_minutes` | how long the device waits before undoing it. |
+| `options.confirm_minutes` | **5**, how long the device waits before undoing it. The change has to be sent, read back and confirmed within it. |
 | `push.announce_channel` | a channel name; every finished change is announced there with what verified and what did not. Paging channels are refused. |
 | `retention.push_days` | **1095**, the longest in the file. This is the only record of who changed a network and what they changed it to, and an audit asking that question is asking about last year. |
 
@@ -722,7 +797,9 @@ wrong since March is not worth waking anybody for.
 
 `go test ./...` skips the tests about what two sweeps do to each other unless
 `VANTAGE_TEST_DATABASE_URL` names a database. They create and delete tenants in it, so
-do not point it at one you care about.
+do not point it at one you care about. Many of them wait for something on purpose, and those
+in `internal/devconf` take longer than the ten minutes that Go allows on a slow computer:
+add `-timeout 40m`.
 
 ## 12. Seeing what uses a link
 
@@ -882,12 +959,19 @@ configuration file.
    The provider gives you a client ID and a secret in return.
 3. Enter the **issuer**, the client ID and the secret.
 4. Decide **what people may do**. Either name the provider's groups and the role each gives:
-   they then decide at every sign-in, and whoever leaves the group loses the role. Or leave
+   they then decide at every sign-in, and whoever leaves the group loses the role. (Not the
+   password, if their account has one here: until single sign-on is required, disable such an
+   account under Accounts.) Or leave
    the list empty, and roles are managed under Accounts; you then choose a role under
    *Everybody else* for new people, or untick *Get an account when they first sign in*.
 5. Press **Check the provider**. It needs the form filled in as far as this, reads the
    provider's own description and says what does not fit.
 6. Switch it on. The sign-in page gets a button.
+7. **Try it in a private window**, now and after every change, with this window left open. If you
+   are turned away there, nothing has happened to your account or to this session, and you can
+   correct the setting here. Do it soon. 12 hours after you signed in here, or once another
+   administrator has come in through the provider since the change, the settings are applied to
+   you as to everybody else: a wrong group then takes your role, or ends all your sessions.
 
 Once people have signed in through a provider, its issuer and client ID are fixed, because it
 knows them only under those. To move to another, add it as a second provider: people are
@@ -898,7 +982,7 @@ matched by address there, once, like the first time.
 | Entra ID | `https://login.microsoftonline.com/<tenant id>/v2.0` | add the *groups* claim to the token; it carries object IDs, not names |
 | Okta | `https://<company>.okta.com` or your authorization server | add a *groups* claim, and the scope `groups` |
 | Google | `https://accounts.google.com` | none in the token; use mail domains and a role for everybody else |
-| Keycloak | `https://<host>/realms/<realm>` | a group mapper, or the claim `realm_access.roles` |
+| Keycloak | `https://<host>/realms/<realm>` | a group mapper, or the claim `realm_access.roles` (not `realm_access`) |
 | Auth0 | `https://<tenant>.auth0.com/`, **with** the slash at the end | a claim added by an action |
 
 **Who gets which account.** The first time, somebody is matched to an account by email
@@ -915,8 +999,9 @@ it only where the provider's administrator alone decides them.
 administrators. One is **break-glass**: its password goes on working on the day the provider
 does not, and it cannot sign in through the provider. The first account made at installation
 is one already; others are marked under Accounts. The other signs in through the provider and
-presses *Require single sign-on* from that session, which shows that it works. The switch is
-refused without either. Each use of a break-glass account while single sign-on is required is
+presses *Require single sign-on* from that session, which shows that it works. If a setting that
+could keep administrators out was changed since, sign in through the provider once more first.
+The switch is refused without either. Each use of a break-glass account while single sign-on is required is
 in the audit log.
 
 **Scripts.** There are no API tokens or service accounts yet. A script signs in with an
@@ -927,11 +1012,53 @@ log as a use of the emergency account.
 
 **When somebody leaves.** The provider is asked at sign-in and not in between, so disabling
 somebody there ends their access here when the session does: after 8 hours at most, unless
-the provider is given another length. To end it at once, disable the account under Accounts.
+the provider is given another length. To end it at once, disable the account under Accounts, and
+do that for an administrator in any case. What follows is the reason.
 
-**If a mistake shuts everybody out.** An administrator whom the provider's groups or allowed
-domains turn away does not count as one who can sign in. If a wrong group name shuts out all of
-them, the last one to try is let in and can correct it.
+**If a mistake shuts out every administrator**, by a wrong group, a wrong claim or a wrong mail
+domain, they can still get in to correct it, and for nothing else. An administrator who has
+signed in through this provider before, has no password, and would now be turned away or get a
+lower role, is taken to the page Single sign-on. It says what was wrong and which groups the
+provider named. There they can change the groups and roles, the claims, the scopes and the mail
+domains of that one provider. They see and change nothing else: no accounts, no passwords, no
+other provider, no devices. This lasts an hour and can be repeated. It is over as soon as another
+administrator can sign in, or the person themselves can: sign out and in again after the
+correction.
+
+It is offered only if there is no other administrator who
+
+- has a password, or
+- has been let in as an administrator in the last 30 days, with no change here since that could
+  keep administrators out, or
+- has been let in as an administrator in the last 12 hours, whatever was changed since. They may
+  still be signed in, and can correct it.
+
+So after a wrong setting was saved here it can take 12 hours, and after a mistake at the provider,
+which nothing here learns of, 30 days. An administrator with a password does not have to wait.
+
+While it is not known whether the settings are wrong or somebody was removed, an administrator is
+turned away with just that message, and keeps the role and the sessions they have. Where the
+settings are known to work, they are applied: no role ends all sessions, and a lower role is
+given. Groups that cannot be read, because there are too many for the token, the claim is not a
+list, or the provider does not answer, take nobody's role away.
+
+What this cannot do:
+
+- **Tell a mistake from a dismissal.** An administrator who was removed at the provider on
+  purpose, and not here, can be let in like this too when none of the three is true of anybody.
+  Whoever may correct the groups can also name a group of their own, and is then an administrator
+  again. The audit log has each such sign-in and each change made in it (*repair_only* in the
+  details), and the log of the server has a warning. If you see one that should not have been,
+  disable the account under Accounts, and check the groups and roles of the provider.
+- **Help after a mistake in the client secret, or in the address of this product,** or in a scope
+  that the provider refuses. Then the provider does not say who anybody is.
+- **Give back a role.** If the groups were changed at the provider so that they give a lower role,
+  the first administrator to come back gets it as long as another one counts. If that other one
+  has left meanwhile, nobody is left.
+- **Let in somebody the provider has not let in here before**, not even with the address of an
+  administrator.
+
+An administrator with a password, marked as break-glass, prevents all of these. Keep one.
 
 **Failed sign-ins** are limited with and without single sign-on. After ten wrong passwords for
 an account from one address, that address has to wait before it tries that account again: five
@@ -1105,6 +1232,12 @@ If there is a load balancer or a reverse proxy in front, with a single server to
 from anybody, and `X-Real-IP` as well, which is not read any more. Without the setting everybody
 shares the address of the proxy, in the audit log and for the limit on wrong passwords.
 
+Look through the `VANTAGE_*` variables first, and through the file. A variable whose value could
+not be read, such as `15` for a duration in place of `15s`, used to be passed over and now keeps
+the server from starting, as do a configuration file that is not there and an interval of zero.
+`yes` and `on` now count as true. Every key of the file can now be set by a variable, so one that
+did nothing before may take effect.
+
 **After that**, replace one server at a time, best while no configuration change is being
 applied, since a server finishes the device in hand before it stops. The first to start with the new version changes the database, and
 the others wait for it if they start at the same moment. The rest go on running the old version until
@@ -1137,10 +1270,13 @@ changed once in the next backup. Remove the setting afterwards.
 - **A poll cycle that overruns its interval is logged with a hint.** Raise
   `poller.workers` before raising the interval; the interval is what bounds how
   stale a dashboard can be.
-- **ICMP needs a raw socket.** Grant `cap_net_raw` rather than running as root. If it
-  is unavailable the prober records that once and the poller proves reachability by
-  SNMP alone, which is often more reliable anyway — plenty of estates filter ICMP at
-  the edge. Settings shows a banner when this is the case.
+- **Pings need a raw socket.** Grant `cap_net_raw` rather than running as root:
+  `setcap cap_net_raw+ep vantaged`. Without it Linux is asked for the kind of ping socket that
+  `net.ipv4.ping_group_range` allows, which is enough in a Docker container. If there is
+  neither, devices are watched by SNMP alone. Those without an SNMP credential are then not
+  watched at all, and alert rules about loss and round-trip time never fire. A rule about
+  whether a device answers to ping, such as "Device unreachable", then goes by whether it
+  answers over SNMP. The log says so once, and Settings shows a banner.
 - **Retention drops whole partitions.** Changing `retention.raw_days` takes effect on
   the next hourly maintenance pass; it never runs a `DELETE` sweep that competes with
   ingestion.
@@ -1189,6 +1325,22 @@ changed once in the next backup. Remove the setting afterwards.
 - **Device support is data.** Point `-driver-dir` at a directory of YAML definitions to
   add a platform without a release. Settings lists what is loaded and where each
   driver came from.
+- **One failure is one alert.** While a device is down, the alerts of what depends on it are
+  withheld and name it: the devices behind it, and the ports and sessions that its
+  neighbours have lost with it. It explains only what has not answered since. Where a second
+  path keeps the devices behind a dead core switch reachable, what fails there two poll
+  intervals later or more, and never sooner than two minutes, is reported as a fault of
+  its own.
+  For a port, the topology has to show which device it leads to; if it does not, the alert
+  goes out.
+- **After an outage only a new measurement is news.** When the device at fault is back, the
+  alerts withheld because of it wait until each device has been polled again. They then end
+  without a message, or go out if the fault is still there. The same holds after an
+  incident about the collector. What has not been heard of for two poll intervals after the
+  end (at least two minutes) goes out as well.
+- **"For five minutes" is measured from one poll to a later one.** One bad value is not
+  enough, and a device that is polled every quarter of an hour needs two bad polls, so its
+  alerts come that much later.
 - **When most of the estate goes quiet at once, one incident is raised instead of one
   alert per device**, on the reasoning that independent failures on that scale are more
   often this collector, its path or its credentials than that many simultaneous faults.

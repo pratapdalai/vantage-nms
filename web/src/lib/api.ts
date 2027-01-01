@@ -10,6 +10,8 @@ export class ApiError extends Error {
   }
 }
 
+export const REPAIR_ONLY = 'vantage-repair-only'
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
     ...init,
@@ -37,6 +39,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       body && typeof body === 'object' && 'error' in body
         ? String((body as { error: unknown }).error)
         : `request failed with status ${res.status}`
+    // A page that was open from before, in a browser that has since been let in only to correct
+    // the identity provider. App shows the page for that instead.
+    if (body && typeof body === 'object' && 'code' in body && body.code === 'repair_only') {
+      window.dispatchEvent(new Event(REPAIR_ONLY))
+    }
     throw new ApiError(res.status, msg)
   }
   return body as T
@@ -82,6 +89,8 @@ export interface User {
   has_password: boolean
   // The identity providers the account has signed in through.
   identities?: { provider_id: number; provider: string; enabled: boolean; email: string; decides_role: boolean }[]
+  // Set for a session that may only correct the settings of one identity provider.
+  repair?: { provider_id: number; why: string; groups: string[] | null }
 }
 
 export interface AuthMethods {
@@ -212,6 +221,8 @@ export interface Alert {
   last_seen_at: string
   fired_at?: string
   resolved_at?: string
+  /** Why it ended, where its condition was not seen to end. */
+  ended_because?: string
   acked_by?: string
   acked_at?: string
   actioned?: boolean
@@ -666,6 +677,8 @@ export interface PollerStats {
   avg_poll_ms: number
   counters_cached: number
   icmp_available: boolean
+  /** Whether that has been tried. Until then it is only assumed. */
+  icmp_checked: boolean
   running: boolean
 }
 
@@ -926,7 +939,7 @@ export type DeliveryOutcome = 'sent' | 'retrying' | 'failed' | 'dropped' | 'bloc
 export type OutboxState = 'pending' | 'sent' | 'failed' | 'dropped'
 
 export type NotifyKind =
-  | 'alert.fire' | 'alert.resolve' | 'alert.ack'
+  | 'alert.fire' | 'alert.withheld' | 'alert.resolve' | 'alert.ack'
   | 'incident.open' | 'incident.resolve'
   | 'report.ready' | 'push.finished' | 'sla.breach' | 'sla.at_risk'
   | 'compliance.violation' | 'node.lost' | 'node.back' | 'test'
@@ -1165,6 +1178,8 @@ export interface PushVerification {
   /** Lines sent that the configuration read back says nothing about, either way. */
   unclear?: number
   reason?: string
+  /** Not read back because the job asked for that, and nothing went wrong. */
+  waived?: boolean
 }
 
 export interface PushTemplate {
@@ -1191,6 +1206,8 @@ export interface PushJob {
   name: string
   kind: PushKind
   state: PushJobState
+  /** Approved, and no server is working on it. */
+  waiting?: boolean
   template_id?: number
   source_version_id?: number
   template_name?: string
@@ -1229,7 +1246,11 @@ export interface PushTask {
   rollback: PushPlan
   confirm_mode: string
   confirm_armed_at?: string
+  /** When its revert timer runs out. Not known for changes made by older versions. */
+  confirm_until?: string
   confirmed_at?: string
+  /** The timer was started, was not confirmed, and is not over yet. */
+  timer_running?: boolean
   pre_version_id?: number
   post_version_id?: number
   verification: PushVerification
@@ -1267,6 +1288,24 @@ export interface PushArmedDevice {
   job_id: number
   hostname: string
   since: string | null
+  until: string | null
+}
+
+/** What a selector comes to, counted by the server over the whole inventory. */
+export interface PushScope {
+  devices: number
+  left_out: number
+  left_out_names: string[] | null
+  max_devices: number
+  roles: string[] | null
+  platforms: string[] | null
+}
+
+/** Another change that is under way on some of the same devices. */
+export interface PushOverlap {
+  job_id: number
+  name: string
+  devices: number
 }
 
 export interface PushOverview {
@@ -2130,6 +2169,7 @@ export const api = {
       device: Device
       dependency?: Dependency
       upstream?: { id: number; hostname: string; status: string }
+      root_cause?: { id: number; hostname: string }
       driver?: { key: string; display_name: string; vendor: string; neighbor_protocols: string[] | null; route_table: boolean }
     }>(`/devices/${id}`),
   deviceInterfaces: (id: number) => get<{ interfaces: Interface[] }>(`/devices/${id}/interfaces`),
@@ -2445,6 +2485,7 @@ export const api = {
   // Creating a job PLANS it. Nothing is sent. 202, because the plan is not ready when
   // this returns and a 201 implying it was would have the page render an empty plan
   // once before the real one arrives.
+  pushScope: (selector: Selector) => post<PushScope>('/push/scope', { selector }),
   createPushJob: (body: Record<string, unknown>) => post<PushJob>('/push/jobs', body),
   pushJobs: (f: { state?: PushJobState; kind?: PushKind; limit?: number } = {}) => {
     const p = new URLSearchParams()
@@ -2457,6 +2498,7 @@ export const api = {
   pushJob: (id: number) => get<{
     job: PushJob
     tasks: PushTask[] | null
+    overlaps: PushOverlap[] | null
     can_apply: boolean
     four_eyes: boolean
   }>(`/push/jobs/${id}`),

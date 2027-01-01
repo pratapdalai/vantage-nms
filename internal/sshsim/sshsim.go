@@ -76,6 +76,11 @@ type Behaviour struct {
 	// at a length a test can wait for; zero means the device does not revert at all.
 	RevertAfter time.Duration
 
+	// HangUp ends the session when it is given a command containing this text. The device
+	// has done what it was told by then, and the answer never arrives. New sessions are
+	// let in.
+	HangUp string
+
 	// NoSave makes "write memory" fail, so that a verified change which cannot be
 	// persisted is distinguishable from one that applied cleanly.
 	NoSave bool
@@ -366,6 +371,15 @@ func (s *Server) session(ch ssh.Channel) {
 				// command, and the device says nothing back.
 				loaded.WriteString(cmd + "\n")
 				continue
+			}
+
+			if hang := d.Behaviour.HangUp; hang != "" && strings.Contains(cmd, hang) {
+				if inConfig {
+					s.configLine(cmd, path)
+				} else if d.isConfirm(cmd) {
+					d.confirm()
+				}
+				return
 			}
 
 			if inConfig && asked != "" {
@@ -710,6 +724,10 @@ func (d *Device) revertNow() {
 	d.Running = d.armed
 	d.armed = ""
 }
+
+// Expire has the revert timer run out now, so that a test which moves the clock of the product
+// can move the one of the device with it.
+func (d *Device) Expire() { d.revertNow() }
 
 // Armed reports whether a revert timer is running, for a test to assert on.
 func (d *Device) Armed() bool {

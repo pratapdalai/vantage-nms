@@ -23,6 +23,7 @@ type Proxy struct {
 
 	mu    sync.Mutex
 	down  bool
+	asked int
 	rules []*rule
 	conns map[*link]struct{}
 }
@@ -107,6 +108,13 @@ func (p *Proxy) LoseAnswer(sql string, then func()) {
 // after that. Once.
 func (p *Proxy) Before(sql string, do func()) { p.add(&rule{sql: sql, left: 1, then: do}) }
 
+// Asked returns how many statements have been passed on so far.
+func (p *Proxy) Asked() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.asked
+}
+
 // Clear forgets every rule.
 func (p *Proxy) Clear() {
 	p.mu.Lock()
@@ -124,6 +132,7 @@ func (p *Proxy) add(r *rule) {
 func (p *Proxy) match(sql string) *rule {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.asked++
 	for _, r := range p.rules {
 		if r.left != 0 && strings.Contains(sql, r.sql) {
 			r.left--

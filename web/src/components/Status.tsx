@@ -33,9 +33,9 @@ export function DeviceStatusBadge({ status }: { status: DeviceStatus }) {
 export function statusExplanation(status: DeviceStatus): string {
   switch (status) {
     case 'up': return 'Responding to collection'
-    case 'down': return 'Not responding, and nothing upstream explains it'
+    case 'down': return 'Not responding, and no other device that is down explains it'
     case 'degraded': return 'Reachable but not fully collectable, or losing packets'
-    case 'unreachable': return 'Cannot be reached because a device upstream of it is down'
+    case 'unreachable': return 'Cannot be reached because another device, on the way to it, is down'
     case 'maintenance': return 'In a maintenance window; alerting is suppressed'
     default: return 'Not yet polled'
   }
@@ -94,7 +94,7 @@ export function InterfaceStatusBadge({ oper, admin }: { oper: string; admin: str
 }
 
 const suppressLabels: Record<Exclude<SuppressReason, ''>, string> = {
-  dependency_down: 'Upstream down',
+  dependency_down: 'Another device is down',
   maintenance_window: 'Maintenance',
   flapping: 'Flapping',
   correlated_into_parent: 'Correlated',

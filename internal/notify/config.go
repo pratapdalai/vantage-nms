@@ -14,7 +14,8 @@ type Config struct {
 	// the latency floor for a page: an alert that fires just after a tick waits this
 	// long before anyone hears about it, on top of its grouping window.
 	Tick time.Duration `yaml:"tick"`
-	// Workers is how many channels are delivered to concurrently. Per channel, not per
+	// Workers is how many channels of each kind are delivered to concurrently. The kinds do
+	// not wait for each other. Per channel, not per
 	// message: a channel's messages are grouped into one request, and two requests to
 	// the same chat room at once arrive in an order neither of them chose.
 	Workers int `yaml:"workers"`
@@ -57,14 +58,14 @@ type Config struct {
 }
 
 // DefaultConfig is off, with timings chosen for a chat-room channel: a fifteen-second
-// tick so a page is prompt, five attempts over roughly half an hour so a brief outage
+// tick so a page is prompt, eight attempts over three quarters of an hour so a brief outage
 // at the far end is survived without a backlog that outlives the incident.
 func DefaultConfig() Config {
 	return Config{
 		Enabled:             false,
 		Tick:                15 * time.Second,
 		Workers:             4,
-		MaxAttempts:         5,
+		MaxAttempts:         8,
 		BaseBackoff:         30 * time.Second,
 		MaxBackoff:          15 * time.Minute,
 		HTTPTimeout:         15 * time.Second,
@@ -73,6 +74,14 @@ func DefaultConfig() Config {
 		ReconcileWindow:     2 * time.Hour,
 		StaleClaimAfter:     5 * time.Minute,
 	}
+}
+
+// attempts is MaxAttempts, or what it is by default where it is not set.
+func (c Config) attempts() int {
+	if c.MaxAttempts <= 0 {
+		return DefaultConfig().MaxAttempts
+	}
+	return c.MaxAttempts
 }
 
 // Guard builds the address guard this configuration describes.

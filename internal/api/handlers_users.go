@@ -49,6 +49,8 @@ type userView struct {
 	HasPassword bool `json:"has_password"`
 	// Identities are the providers the account has signed in through.
 	Identities []store.UserIdentity `json:"identities,omitempty"`
+	// Repair is only in the answer about oneself, for a session that is limited to it.
+	Repair *auth.Repair `json:"repair,omitempty"`
 }
 
 func viewOf(u store.User) userView {

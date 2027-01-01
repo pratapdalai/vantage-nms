@@ -75,7 +75,9 @@ discovery:
 alerting:
   enabled: true
   interval: 30s
-  data_window: 10m     # a metric older than this is stale, not a breach
+  # A metric older than this is stale, not a breach. For a device that is polled less often
+  # than every five minutes it is two of its poll intervals.
+  data_window: 10m
   # Topology-aware suppression. Turning this off reproduces the alert storms every
   # incumbent suffers: one core switch failure becomes four hundred pages.
   dependency_suppression: true
@@ -181,20 +183,22 @@ backup:
 #
 # The thing to get right here is not the sending. The alerting engine spends four
 # mechanisms deciding that most conditions are not worth waking anybody for, and a
-# channel that relays every transition hands all of that back. Suppressed and pending
-# alerts never reach the queue at all, resolves are opt-in per route, and a burst
-# leaves as one message. If this subsystem is noisy, the routes are wrong, not the
+# channel that relays every transition hands all of that back. Pending alerts never reach the
+# queue, suppressed ones only for a route that asks for them, resolves are sent unless the
+# route turns them off, and a burst leaves as one message. If this subsystem is noisy, the routes are wrong, not the
 # thresholds.
 
 notify:
   enabled: false
   tick: 15s                 # how often the dispatcher looks for work; the floor is 1s
-  workers: 4                # channels delivered to concurrently
+  workers: 4                # channels of each kind delivered to at once; no kind waits for another
   # Attempts before a notification is abandoned, with the backoff doubling from
-  # base_backoff to max_backoff. A 4xx other than 429 is never retried at all: the
+  # base_backoff to max_backoff: with these three, three quarters of an hour after the
+  # first. An endpoint that is away for longer loses what was meant for it, and the
+  # Activity tab says so. A 4xx other than 408 and 429 is never retried at all: the
   # request is wrong and will be wrong next time, and retrying is how a product ends
   # up hammering somebody's endpoint for a week over a typo.
-  max_attempts: 5
+  max_attempts: 8
   base_backoff: 30s
   max_backoff: 15m
   http_timeout: 15s
@@ -215,13 +219,14 @@ notify:
   # that reaches every device's control plane, so an operator-supplied URL is a
   # request-forgery primitive aimed at the most privileged position in the estate.
   # Loopback, link-local (including 169.254.169.254), multicast and broadcast are
-  # refused with no setting that permits them. These two cover the rest:
+  # refused whatever allow_private_targets says. Only a host named in allow_hosts is exempt:
   #
   # Private ranges — RFC1918, CGNAT and fc00::/7. Turn this on for an on-premises
   # Mattermost or a company SMTP relay, which is a legitimate and common case.
   allow_private_targets: false
   # Specific hosts, allowed whatever tier they fall in. Narrower than the switch above
-  # and the right answer when one internal endpoint is needed. Redirects are refused
+  # and the right answer when one internal endpoint is needed. None of the limits above holds
+  # for such a host, so name only those whose address in the DNS you control. Redirects are refused
   # outright for a host named here, because following one would let that host choose
   # where the lifted guard points next.
   allow_hosts: []
@@ -384,7 +389,8 @@ trap:
   # Turns the check off entirely. Useful for a first install against unfamiliar
   # equipment, when you need to see what is arriving before you can know what to
   # allow. It is warned about on every start, and events it admits are marked
-  # unauthenticated so a rule can decline to act on them.
+  # unauthenticated in their details. Alert rules act on them as on any other event, so do
+  # not leave this on.
   accept_any_community: false
   #
   # SNMPv3 is the only version with authentication worth the name. Prefer it.

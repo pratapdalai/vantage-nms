@@ -56,9 +56,16 @@ CREATE TABLE user_identities (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_login_at TIMESTAMPTZ,
     -- The person was turned away the last time, because of their groups or their address. It
-    -- says nothing more once the settings of the provider are changed. Until then it keeps an
-    -- administrator who has no other way in from being counted as one who can sign in.
+    -- says nothing more once the settings are changed so that they may let the person in. Until
+    -- then it keeps an administrator who has no other way in from being counted as one who can
+    -- sign in.
     refused       BOOLEAN     NOT NULL DEFAULT FALSE,
+    -- When the provider last let the person in with nothing against their being an
+    -- administrator, and whether no change of the settings since, of any provider, and no later
+    -- try has put that in doubt. For whether an administrator may be turned away because there
+    -- is this one: see SignInSSO in internal/store/sso.go.
+    vouched_at    TIMESTAMPTZ,
+    vouch_holds   BOOLEAN     NOT NULL DEFAULT FALSE,
     UNIQUE (provider_id, subject),
     -- One person per account. Without it, whoever is given a former employee's address
     -- would be let into the account that address used to belong to.

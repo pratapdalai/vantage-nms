@@ -528,9 +528,6 @@ if [ -n "$DEVICE_ID" ]; then
 else
   bad "could not create the harness device"
 fi
-sql "INSERT INTO event_sources (tenant_id, source_ip, device_id, decision)
-     SELECT tenant_id, '${DEV_IP}', id, 'adopted' FROM devices WHERE id = ${DEVICE_ID}
-     ON CONFLICT DO NOTHING" >/dev/null
 
 req POST /alert-rules "{\"name\":\"${MARK}-config-change\",\"kind\":\"event\",\"enabled\":true,
   \"target_kind\":\"device\",\"severity\":\"major\",\"occurrences\":1,
@@ -608,8 +605,8 @@ else
 fi
 
 OUTBOX_ROWS="$(sql "SELECT count(*) FROM notify_outbox WHERE kind = 'alert.fire'
-  AND at > now() - interval '30 seconds'")"
-if [ "${OUTBOX_ROWS:-0}" = "0" ]; then
+  AND alert_id IN (SELECT id FROM alerts)")"
+if [ "$OUTBOX_ROWS" = "0" ]; then
   ok "no outbox row was written at all for the filtered alert"
   note "filtered at enqueue rather than at send: a row that exists is a row some future"
   note "code path can decide to deliver"

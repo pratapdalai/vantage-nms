@@ -72,3 +72,24 @@ func TestSelectorCriteriaAreConjunctive(t *testing.T) {
 		t.Error("a device with no site must not match a site-scoped selector")
 	}
 }
+
+// A type of 0 is what is stored when the device was not asked for it yet, or when that part of
+// its answer was lost. It says nothing about the port, and must not take it out of a rule.
+func TestATypeThatIsNotKnownDoesNotTakeAPortOutOfARule(t *testing.T) {
+	sel := Selector{PhysicalOnly: true}
+	for _, c := range []struct {
+		iftype                 int
+		sampled, pushed, plain bool
+	}{{0, false, true, true}, {6, true, true, true}, {53, false, false, true}} {
+		i := Interface{IfType: c.iftype, Monitored: true, AdminStatus: IfUp}
+		if got := sel.MatchesInterface(i); got != c.sampled {
+			t.Errorf("type %d, a sample: %v", c.iftype, got)
+		}
+		if got := sel.MatchesPushedInterface(i); got != c.pushed {
+			t.Errorf("type %d, an event: %v", c.iftype, got)
+		}
+		if got := (Selector{}).MatchesInterface(i); got != c.plain {
+			t.Errorf("type %d, a rule for all ports: %v", c.iftype, got)
+		}
+	}
+}

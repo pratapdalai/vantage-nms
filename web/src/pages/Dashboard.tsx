@@ -77,7 +77,7 @@ export function DashboardPage() {
         <Stat
           label="Unreachable"
           value={d.unreachable}
-          sub="Blocked by something upstream"
+          sub="Another device on the way is down"
           tone={d.unreachable > 0 ? 'warning' : 'neutral'}
           glyph="⇡"
         />

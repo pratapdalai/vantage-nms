@@ -49,8 +49,6 @@ type Metadata struct {
 	ScopesSupported       []string `json:"scopes_supported"`
 	ClaimsSupported       []string `json:"claims_supported"`
 	PKCEMethods           []string `json:"code_challenge_methods_supported"`
-	// IssParameter says that the provider names itself when it sends people back.
-	IssParameter bool `json:"authorization_response_iss_parameter_supported"`
 }
 
 type cached struct {
@@ -373,7 +371,16 @@ func (c *Client) SignIn(ctx context.Context, p model.SSOProvider, secret, redire
 	if missing && m.UserinfoEndpoint != "" && t.AccessToken != "" {
 		more, err := c.userinfo(ctx, m, t.AccessToken)
 		if err != nil {
-			return who, err
+			// Who the person is, the token has shown. Whether they can be let in without the
+			// rest is for the store to say, and for an administrator the answer can be yes: it
+			// may be a claim whose name was mistyped that is missing.
+			who = personFrom(p, claims)
+			who.InfoErr = fmt.Errorf("the token does not have everything that is needed (check the names of the claims, "+
+				"and the scopes), and the user information could not be read: %w", err)
+			if p.DecidesRoles() && who.GroupsErr == nil && lookup(claims, p.GroupsClaim) == nil {
+				who.GroupsErr = who.InfoErr
+			}
+			return who, nil
 		}
 		// It is not signed, so it counts only for the person the token is about.
 		if more["sub"] != claims["sub"] {
@@ -389,7 +396,7 @@ func (c *Client) SignIn(ctx context.Context, p model.SSOProvider, secret, redire
 			}
 		}
 	}
-	return personFrom(p, claims)
+	return personFrom(p, claims), nil
 }
 
 func (c *Client) userinfo(ctx context.Context, m Metadata, access string) (map[string]any, error) {

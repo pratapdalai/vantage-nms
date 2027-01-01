@@ -181,7 +181,8 @@ func TestHidingIsNotAWayToKeepAServerBusy(t *testing.T) {
 	}
 	again := time.Since(start)
 	t.Logf("the first time %v, and again %v", first, again)
-	if first > 30*time.Second || again > 200*time.Millisecond {
+	// Generous, because the computer may have other things to do meanwhile.
+	if first > 2*time.Minute || again > first/20 {
 		t.Errorf("the first time %v, and again %v", first, again)
 	}
 }

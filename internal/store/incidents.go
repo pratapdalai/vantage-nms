@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -129,6 +130,19 @@ func (s *Store) OpenIncidentByTitle(ctx context.Context, tenantID int64, title s
 		return inc, false, err
 	}
 	return inc, true, nil
+}
+
+// IncidentEndedAt returns when the last incident with a title was closed: now if one is open still,
+// which is for a caller that is about to close it, and the zero time if there never was one.
+func (s *Store) IncidentEndedAt(ctx context.Context, tenantID int64, title string) (time.Time, error) {
+	var at *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT max(COALESCE(resolved_at, now())) FROM incidents WHERE tenant_id = $1 AND title = $2`,
+		tenantID, title).Scan(&at)
+	if err != nil || at == nil {
+		return time.Time{}, err
+	}
+	return *at, nil
 }
 
 // OpenIncident creates an incident, or updates the counts and evidence on the open one

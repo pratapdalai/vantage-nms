@@ -51,6 +51,9 @@ var (
 	ErrPromptNotFound = errors.New("connected, but the device never returned a prompt")
 	// ErrEnableFailed means privileged mode was refused.
 	ErrEnableFailed = errors.New("the device refused to enter privileged mode")
+	// errHungUp is a connection that ended where an answer should have been. Whether the
+	// command was carried out is not known, so it is not to be taken for an empty answer.
+	errHungUp = errors.New("the device closed the connection before it answered")
 )
 
 // Host-key policies.
@@ -433,6 +436,9 @@ func (s *Session) RunText(ctx context.Context, text []string) (string, error) {
 		}
 	}
 	raw, err := s.readReply(ctx, s.opts.CommandTimeout, text[len(text)-1])
+	if err == nil && s.hungUp(raw) {
+		err = errHungUp
+	}
 	if err != nil && s.echoes && echoOf(text[len(text)-1]).find(raw) == nil {
 		// It stopped in the middle of repeating the command. That is no answer, and nobody
 		// can tell that a piece of a password is one.
@@ -487,6 +493,11 @@ func (s *Session) ended() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readErr != nil && s.buf.Len() == 0
+}
+
+// hungUp reports a connection that ended before there was a prompt after an answer.
+func (s *Session) hungUp(raw string) bool {
+	return s.ended() && !s.prompt.MatchString(tailOf([]byte(raw), promptTail))
 }
 
 // echoTail is how much of the end of a long command is enough to know it by. A device that

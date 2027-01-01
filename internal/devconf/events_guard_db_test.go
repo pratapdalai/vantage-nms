@@ -101,7 +101,10 @@ func TestNoCopyOfAnEventIsForgotten(t *testing.T) {
 		l.tenant, "f"+now.String(), raised, l.device(9, "cisco_iosxe", "hostname sw9\n"))
 	l.exec(`INSERT INTO notify_outbox (tenant_id, channel_id, kind, alert_id, route_id, payload) VALUES ($1, $2, 'alert.fire', $3, $4, jsonb_build_object('title', $5::text))`,
 		l.tenant, l.chanID, alert, route, quoting)
-	if err := l.st.DeleteAlertRule(ctx, l.tenant, raised); err != nil {
+	last := store.LastWord{Message: func(s store.AlertSubject) model.OutboxItem {
+		return model.OutboxItem{Kind: model.NotifyAlertResolve, Severity: s.Alert.Severity, Payload: model.Notification{Title: s.Alert.Summary}}
+	}}
+	if err := l.st.DeleteAlertRule(ctx, l.tenant, raised, last); err != nil {
 		t.Fatal(err)
 	}
 	outbox := func() string {

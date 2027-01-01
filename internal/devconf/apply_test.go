@@ -237,6 +237,28 @@ func TestARefusalOnAStagingPlatformLeavesNothingBehind(t *testing.T) {
 	}
 }
 
+// A session that ends as the change is being committed says nothing about whether it was.
+func TestACommitWithoutAnAnswerMayHaveHappened(t *testing.T) {
+	for _, confirm := range []bool{false, true} {
+		for hang, unknown := range map[string]bool{"commit": true, "ge-0/0/9": false} {
+			d := planDriver(t, "juniper_junos")
+			dev := &sshsim.Device{Hostname: "sim-push-junos", Platform: "juniper_junos",
+				Username: "svc-vantage", Password: "a-long-enough-password", Behaviour: sshsim.Behaviour{HangUp: hang}}
+			_, host, port := startSim(t, dev, nil)
+			opts := model.DefaultPushOptions()
+			opts.Confirm = confirm
+			sess, ctx, done := dialSim(t, host, port, dev, d)
+			ap := newTestApplier(t, sess, d, "vantage-1-4", opts)
+			err := ap.Apply(ctx, snippet("set interfaces ge-0/0/9 description test"))
+			res := ap.Result()
+			done()
+			if err == nil || res.Dirty != unknown || res.Unanswered != unknown || res.Armed {
+				t.Errorf("confirm %v, cut off at %s: %v, dirty %v, unanswered %v, armed %v", confirm, hang, err, res.Dirty, res.Unanswered, res.Armed)
+			}
+		}
+	}
+}
+
 // The confirmed-commit path: a revert timer is armed on the way in, and confirming it
 // keeps the change.
 func TestAConfirmedChangeIsKept(t *testing.T) {

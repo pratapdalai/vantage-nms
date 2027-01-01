@@ -23,8 +23,10 @@ package alerting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,8 +63,19 @@ type Engine struct {
 	log *slog.Logger
 
 	// notifier is told about transitions. Never called for a suppressed or pending
-	// alert; see notifier.go for why the dependency points this way.
+	// alert; see notifier.go for who tells the routes that ask for withheld alerts, and for
+	// why the dependency points this way.
 	notifier Notifier
+
+	// What was found out last about the estate as a whole, and how long it has been that this
+	// could not be found out.
+	scope        collectorScopeAssessment
+	scopeAt      time.Time
+	scopeDoubt   doubt
+	dependencies doubt
+	// held is since when an alert is withheld although the reason for that is over, by its id. See
+	// lingers.
+	held map[int64]time.Time
 
 	mu         sync.Mutex
 	lastReport Report
@@ -70,7 +83,7 @@ type Engine struct {
 
 // New builds an alerting engine.
 func New(st *store.Store, cfg config.AlertingConfig, log *slog.Logger) *Engine {
-	return &Engine{st: st, cfg: cfg, log: log}
+	return &Engine{st: st, cfg: cfg, log: log, held: map[int64]time.Time{}}
 }
 
 // LastReport returns the most recent cycle summary.
@@ -102,7 +115,9 @@ func (e *Engine) Run(ctx context.Context) {
 			}
 			rep, err := e.EvaluateOnce(ctx, tenantID)
 			if err != nil {
-				e.log.Error("alert evaluation failed", "error", err)
+				if ctx.Err() == nil {
+					e.log.Error("alert evaluation failed", "error", err)
+				}
 				continue
 			}
 			e.mu.Lock()
@@ -130,6 +145,16 @@ type evalContext struct {
 	// visible rather than stopped working. Computed once per cycle, because it is a
 	// property of the whole estate and every per-device decision has to agree with it.
 	collectorScope collectorScopeAssessment
+
+	// tree and around are read when something is wrong, and not before. See look.
+	tree   *store.DependencyTree
+	around *circumstances
+	// answering is since when each device has answered. See fellSilent, which alone reads it.
+	answering map[int64]time.Time
+	// scopeEnded is when the last incident about the collector ended. See lingers.
+	scopeEnded *time.Time
+	// held are the alerts that lingers looked at in this cycle and found a reason to hold.
+	held map[int64]bool
 
 	// byIfIndex and byIfName resolve an event's grouping key onto an interface row.
 	// Built once, lazily, from the interfaces already loaded for the cycle: an event
@@ -206,9 +231,31 @@ type collectorScopeAssessment struct {
 	// Active means the thresholds were met and reachability alerts should be withheld
 	// in favour of one incident.
 	Active bool
+	// Unknown means that the evidence could not be read. Active is then what was found out last,
+	// and nothing is announced or taken back because of it.
+	Unknown bool
+	// GaveUp means that this has gone on for so long that nothing is assumed any more.
+	GaveUp bool
 	// Reason is a sentence stating the evidence, written for the operator who has to
 	// decide whether to believe it.
 	Reason string
+}
+
+// about says why the alert of one device is held back.
+//
+// It states the hypothesis and its alternative in the same breath. Whoever reads this has to
+// decide whether to trust it, and the honest answer is that the device may genuinely be down
+// -- so say which evidence pointed the other way, and say that this alert was kept rather than
+// discarded.
+func (a collectorScopeAssessment) about(dev model.Device) string {
+	return fmt.Sprintf(
+		"%s stopped answering, and so did %d of %d monitored devices at the same "+
+			"time, %d of them with nothing failed upstream to explain it. That "+
+			"pattern is more often the collector, its path or its credentials than "+
+			"that many simultaneous faults, so this alert is held under \"%s\" "+
+			"rather than sent on its own. It has not been discarded: if the "+
+			"collector proves healthy, treat this as a real outage.",
+		dev.Hostname, a.Unseen, a.Monitored, a.Unexplained, CollectorScopeTitle)
 }
 
 // CollectorScopeTitle is the title of the single incident this correlation raises. It
@@ -260,29 +307,31 @@ func collectorScopeTriggered(ev store.VisibilityEvidence, cfg config.CollectorSc
 	return ev.Unseen*100 >= ev.Monitored*cfg.MinPercent
 }
 
-func (e *Engine) assessCollectorScope(ctx context.Context, tenantID int64) collectorScopeAssessment {
+// assessCollectorScope makes that decision for this cycle. An error means that nothing at all can be
+// said, and the cycle has to be put off.
+func (e *Engine) assessCollectorScope(ctx context.Context, tenantID int64) (collectorScopeAssessment, error) {
 	var a collectorScopeAssessment
 	cfg := e.cfg.CollectorScope
 	if !cfg.Enabled {
-		return a
+		return a, nil
 	}
 
 	window := cfg.SNMPWindow
 	if window <= 0 {
 		window = 10 * time.Minute
 	}
-	ev, err := e.st.VisibilitySnapshot(ctx, tenantID, window)
+	ev, err := twice(ctx, func(ctx context.Context) (store.VisibilityEvidence, error) {
+		return e.st.VisibilitySnapshot(ctx, tenantID, window)
+	})
 	if err != nil {
-		// Without the evidence, say nothing. Failing closed here means the operator
-		// gets the per-device alerts they would have had anyway, which is noisy but
-		// never wrong; failing open would mean suppressing on a guess.
-		e.log.Warn("visibility snapshot failed", "error", err)
-		return a
+		return e.assumeCollectorScope(ctx, tenantID, err)
 	}
+	e.scopeDoubt = doubt{}
+	defer func() { e.scope, e.scopeAt = a, time.Now() }()
 	a.VisibilityEvidence = ev
 
 	if !collectorScopeTriggered(ev, cfg) {
-		return a
+		return a, nil
 	}
 
 	a.Active = true
@@ -294,7 +343,40 @@ func (e *Engine) assessCollectorScope(ctx context.Context, tenantID int64) colle
 			"outages. Check the collector first; every device alert is still recorded "+
 			"under this incident if it turns out to be real.",
 		ev.Unseen, ev.Monitored, ev.Unexplained, ev.Unexplained)
-	return a
+	return a, nil
+}
+
+// assumeCollectorScope is for when the evidence cannot be read.
+//
+// Not to know is not the same as that it is over. Taken for that, one query that failed would
+// close the incident, announce that the estate is visible again, and send out every alert that
+// was held back -- and a query fails most easily while the network does. So what was found out
+// last goes on being assumed, for a while. After that the alerts go out: noise is the lesser
+// fault then, because nobody would ever hear of them.
+func (e *Engine) assumeCollectorScope(ctx context.Context, tenantID int64, why error) (collectorScopeAssessment, error) {
+	now := time.Now()
+	if ctx.Err() != nil {
+		return collectorScopeAssessment{}, why
+	}
+	if e.scopeDoubt.lasts(now) {
+		e.log.Error("it has not been possible for some time to tell how much of the estate can be seen; "+
+			"alerts about devices that do not answer go out one by one", "error", why)
+		return collectorScopeAssessment{Unknown: true, GaveUp: true}, nil
+	}
+	e.log.Warn("cannot tell how much of the estate can be seen; assuming that nothing has changed", "error", why)
+	a := e.scope
+	if e.scopeAt.IsZero() || now.Sub(e.scopeAt) > benefitOfDoubt {
+		// This server has only just taken over. What the one before it found out is recorded.
+		inc, open, err := e.st.OpenIncidentByTitle(ctx, tenantID, CollectorScopeTitle)
+		if err != nil {
+			return a, fmt.Errorf("tell how much of the estate can be seen: %w", why)
+		}
+		a = collectorScopeAssessment{Active: open}
+		count := func(key string) int { n, _ := inc.Enrichment[key].(float64); return int(n) }
+		a.Monitored, a.Unseen, a.Unexplained = count("monitored_devices"), count("unseen_devices"), count("without_upstream_cause")
+	}
+	a.Unknown = true
+	return a, nil
 }
 
 // EvaluateOnce runs a full evaluation cycle.
@@ -302,12 +384,28 @@ func (e *Engine) EvaluateOnce(ctx context.Context, tenantID int64) (Report, erro
 	start := time.Now()
 	rep := Report{}
 
+	// First, and also where no rule is enabled any more.
+	if n, err := e.st.ResolveAlertsOfDisabledRules(ctx, tenantID); err != nil {
+		e.log.Warn("cannot close the alerts of disabled rules", "error", err)
+	} else if n > 0 {
+		rep.Resolved += int(n)
+		e.log.Info("closed alerts that were open although their rule is disabled", "count", n)
+	}
+
 	rules, err := e.st.ListAlertRules(ctx, tenantID, true)
 	if err != nil {
 		return rep, fmt.Errorf("list rules: %w", err)
 	}
 	if len(rules) == 0 {
-		return rep, nil
+		// Nothing is held back any more, but an incident that says so may be open.
+		if _, open, err := e.st.OpenIncidentByTitle(ctx, tenantID, CollectorScopeTitle); err != nil || !open {
+			return rep, err
+		}
+		a, err := e.assessCollectorScope(ctx, tenantID)
+		if err == nil && !a.Active && !a.Unknown {
+			e.endCollectorScope(ctx, tenantID, start)
+		}
+		return rep, err
 	}
 
 	// Every device, not a page of them. A device missing from this map is never
@@ -318,6 +416,7 @@ func (e *Engine) EvaluateOnce(ctx context.Context, tenantID int64) (Report, erro
 		devices:    map[int64]model.Device{},
 		interfaces: map[int64]model.Interface{},
 		now:        start,
+		held:       map[int64]bool{},
 	}
 	if err := e.st.EachDevice(ctx, tenantID, func(d model.Device) error {
 		ec.devices[d.ID] = d
@@ -358,14 +457,29 @@ func (e *Engine) EvaluateOnce(ctx context.Context, tenantID int64) (Report, erro
 	// Before any rule runs, so every device in this cycle is judged against the same
 	// picture of the estate. Deciding per device would let the verdict change halfway
 	// through a cycle and leave half the alerts attributed one way and half the other.
-	ec.collectorScope = e.assessCollectorScope(ctx, tenantID)
+	if ec.collectorScope, err = e.assessCollectorScope(ctx, tenantID); err != nil {
+		return rep, err
+	}
 
+	all := true
 	for _, rule := range rules {
 		rep.RulesEvaluated++
-		if err := e.evaluateRule(ctx, ec, rule, &rep); err != nil {
+		if err := e.evaluateRule(ctx, ec, rule, &rep); errors.Is(err, store.ErrRuleChanged) {
+			e.log.Info("a rule was changed while it was evaluated; the next cycle takes it as it is now",
+				"rule", rule.Name)
+		} else if errors.Is(err, store.ErrLeaseLost) || ctx.Err() != nil {
+			// Somebody else evaluates now, or nobody is to.
+			return rep, err
+		} else if err != nil {
+			all = false
 			e.log.Warn("rule evaluation failed",
 				"rule", rule.Name, "error", err)
 		}
+	}
+
+	if all {
+		// What was not held in this cycle has ended, gone out, or is withheld for a reason again.
+		maps.DeleteFunc(e.held, func(id int64, _ time.Time) bool { return !ec.held[id] })
 	}
 
 	e.reconcileCollectorScope(ctx, ec, &rep)
@@ -382,28 +496,11 @@ func (e *Engine) EvaluateOnce(ctx context.Context, tenantID int64) (Report, erro
 // cycle the alerts are withheld, and the alerts themselves stay on record with their
 // reason, queryable under the Suppressed view.
 func (e *Engine) reconcileCollectorScope(ctx context.Context, ec *evalContext, rep *Report) {
-	if !e.cfg.CollectorScope.Enabled {
+	if ec.collectorScope.Unknown {
 		return
 	}
-
 	if !ec.collectorScope.Active {
-		// Read before closing: once resolved there is no open incident by this title
-		// to look up, and the recovery message has to name what recovered.
-		was, found, lookupErr := e.st.OpenIncidentByTitle(ctx, ec.tenantID, CollectorScopeTitle)
-		closed, err := e.st.ResolveIncidentByTitle(ctx, ec.tenantID, CollectorScopeTitle)
-		if err != nil {
-			e.log.Warn("collector-scope incident resolve failed", "error", err)
-			return
-		}
-		if closed {
-			e.log.Info("collector visibility restored", "subsystem", "alerting")
-			if found && lookupErr == nil {
-				was.State = model.AlertResolved
-				at := ec.now
-				was.ResolvedAt = &at
-				e.notify().NotifyIncident(ctx, model.NotifyIncidentResolve, was)
-			}
-		}
+		e.endCollectorScope(ctx, ec.tenantID, ec.now)
 		return
 	}
 
@@ -459,27 +556,72 @@ func (e *Engine) reconcileCollectorScope(ctx context.Context, ec *evalContext, r
 		"unseen", ev.Unseen, "monitored", ev.Monitored, "unexplained", ev.Unexplained)
 }
 
-// evaluateRule evaluates one rule across all of its targets.
-func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.AlertRule, rep *Report) error {
-	if rule.Kind == model.RuleEvent {
-		return e.evaluateEventRule(ctx, ec, rule, rep)
+// endCollectorScope closes the incident, if it is open, and says so. Also where the check has been
+// switched off meanwhile: nothing else can close it, and a pager would go on about it for ever.
+func (e *Engine) endCollectorScope(ctx context.Context, tenantID int64, at time.Time) {
+	// Read before closing: once resolved there is no open incident by this title
+	// to look up, and the recovery message has to name what recovered.
+	was, open, err := e.st.OpenIncidentByTitle(ctx, tenantID, CollectorScopeTitle)
+	if err == nil && open {
+		open, err = e.st.ResolveIncidentByTitle(ctx, tenantID, CollectorScopeTitle)
 	}
+	if err != nil {
+		e.log.Warn("collector-scope incident resolve failed", "error", err)
+		return
+	}
+	if !open {
+		return
+	}
+	e.log.Info("closed the incident about the collector's view of the estate", "subsystem", "alerting",
+		"check_enabled", e.cfg.CollectorScope.Enabled)
+	was.State, was.ResolvedAt = model.AlertResolved, &at
+	if !e.cfg.CollectorScope.Enabled {
+		if was.Enrichment == nil {
+			was.Enrichment = map[string]any{}
+		}
+		was.Enrichment["evidence"] = "none. The check was switched off in the configuration, so it is not known whether the devices answer again."
+	}
+	e.notify().NotifyIncident(ctx, model.NotifyIncidentResolve, was)
+}
+
+// evaluateRule evaluates one rule across all of its targets, and then settles what is left of its
+// open alerts.
+func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.AlertRule, rep *Report) error {
+	run := &ruleRun{rule: rule, seen: map[string]bool{}}
+	var err error
+	if run.open, err = e.st.OpenAlertsForRule(ctx, ec.tenantID, rule.ID); err != nil {
+		return fmt.Errorf("open alerts: %w", err)
+	}
+	if rule.Kind == model.RuleEvent {
+		err = e.evaluateEventRule(ctx, ec, run, rep)
+	} else {
+		err = e.evaluateMetricRule(ctx, ec, run, rep)
+	}
+	if err == nil {
+		err = e.settle(ctx, ec, run, rep)
+	}
+	if run.refused > 0 {
+		e.log.Warn("the database refused what was to be stored about some alerts; the next cycle tries again",
+			"rule", rule.Name, "alerts", run.refused, "error", run.why)
+	}
+	return err
+}
+
+func (e *Engine) evaluateMetricRule(ctx context.Context, ec *evalContext, run *ruleRun, rep *Report) error {
+	rule := run.rule
 	switch rule.TargetKind {
 	case model.TargetDevice:
 		samples, err := e.st.LatestDeviceMetricAll(ctx, ec.tenantID, rule.Metric, e.cfg.DataWindow)
 		if err != nil {
 			return err
 		}
-		seen := make(map[int64]bool, len(samples))
+		ec.around = nil // see look
 		for _, s := range samples {
 			dev, ok := ec.devices[s.DeviceID]
-			if !ok || !matchesDevice(rule.Selector, dev) {
+			if !ok || !dev.Monitored || !matchesDevice(rule.Selector, dev) {
 				continue
 			}
-			seen[s.DeviceID] = true
-			rep.TargetsEvaluated++
-			obs := metricObservation(rule, dev, nil, s.Value)
-			if err := e.applyCondition(ctx, ec, rule, dev, nil, obs, rep); err != nil {
+			if err := e.judge(ctx, ec, run, dev, nil, metricObservation(rule, dev, nil, s.Value, s.Time), rep); err != nil {
 				return err
 			}
 		}
@@ -489,15 +631,29 @@ func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.A
 		// absent reachability data means collection has stopped entirely.
 		if rule.Metric == model.MetricICMPReachable {
 			for id, dev := range ec.devices {
-				if seen[id] || !dev.Monitored || !matchesDevice(rule.Selector, dev) {
+				fp := Fingerprint(rule.ID, id, nil)
+				if run.seen[fp] || !dev.Monitored || !matchesDevice(rule.Selector, dev) {
 					continue
 				}
-				if dev.Status == model.StatusDown || dev.Status == model.StatusUnreachable {
-					rep.TargetsEvaluated++
-					obs := metricObservation(rule, dev, nil, 0)
-					if err := e.applyCondition(ctx, ec, rule, dev, nil, obs, rep); err != nil {
-						return err
+				answers := 0.0
+				switch dev.Status {
+				case model.StatusDown, model.StatusUnreachable:
+				case model.StatusUp, model.StatusDegraded:
+					// Where the server may not ping, nothing else says that the device is back.
+					// It matters only to one that has an alert, and only if it was polled since.
+					if a, open := run.open[fp]; !open || !polledSince(dev, a) {
+						continue
 					}
+					answers = 1
+				default:
+					continue
+				}
+				obs := metricObservation(rule, dev, nil, answers, ec.now)
+				if dev.LastPolled != nil {
+					obs.heard = *dev.LastPolled
+				}
+				if err := e.judge(ctx, ec, run, dev, nil, obs, rep); err != nil {
+					return err
 				}
 			}
 		}
@@ -507,6 +663,7 @@ func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.A
 		if err != nil {
 			return err
 		}
+		ec.around = nil
 		for _, s := range samples {
 			if s.IfID == nil {
 				continue
@@ -516,15 +673,18 @@ func (e *Engine) evaluateRule(ctx context.Context, ec *evalContext, rule model.A
 				continue
 			}
 			dev, ok := ec.devices[iface.DeviceID]
-			if !ok || !matchesDevice(rule.Selector, dev) {
+			if !ok || !dev.Monitored || !matchesDevice(rule.Selector, dev) {
 				continue
 			}
 			if !matchesInterface(rule.Selector, iface) {
+				if matchesPushedInterface(rule.Selector, iface) {
+					// It is only not known whether the port is meant to be up, or whether it is
+					// a real one. What is open stays as it is until that is known again.
+					run.seen[Fingerprint(rule.ID, dev.ID, &iface)] = true
+				}
 				continue
 			}
-			rep.TargetsEvaluated++
-			obs := metricObservation(rule, dev, &iface, s.Value)
-			if err := e.applyCondition(ctx, ec, rule, dev, &iface, obs, rep); err != nil {
+			if err := e.judge(ctx, ec, run, dev, &iface, metricObservation(rule, dev, &iface, s.Value, s.Time), rep); err != nil {
 				return err
 			}
 		}
@@ -553,15 +713,28 @@ type observation struct {
 	summary string
 	// extra is merged into the alert's enrichment at open time.
 	extra map[string]any
+
+	// at is the time the verdict is about. A measurement goes on being the latest one until the
+	// next, and must not prove that the condition lasted for as long as nothing was measured.
+	at time.Time
+	// heard is when the device last let us know what this is about.
+	heard time.Time
+	// key is the group of an event rule. Its events matter from since on, unless they had arrived
+	// when a person closed the last alert about them.
+	key    string
+	since  time.Time
+	closed *time.Time
 }
 
 // metricObservation evaluates a threshold rule against one sample.
-func metricObservation(rule model.AlertRule, dev model.Device, iface *model.Interface, value float64) observation {
+func metricObservation(rule model.AlertRule, dev model.Device, iface *model.Interface, value float64, at time.Time) observation {
 	return observation{
 		value:       value,
 		breaching:   rule.Comparison.Eval(value, rule.Threshold),
 		fingerprint: Fingerprint(rule.ID, dev.ID, iface),
 		summary:     summarise(rule, dev, iface, value),
+		at:          at,
+		heard:       at,
 	}
 }
 
@@ -583,7 +756,8 @@ func metricObservation(rule model.AlertRule, dev model.Device, iface *model.Inte
 //   - A rule that cannot be evaluated is reported, not skipped quietly. A pattern
 //     PostgreSQL rejects would otherwise turn into a rule that looks enabled, looks
 //     healthy, and has never once fired.
-func (e *Engine) evaluateEventRule(ctx context.Context, ec *evalContext, rule model.AlertRule, rep *Report) error {
+func (e *Engine) evaluateEventRule(ctx context.Context, ec *evalContext, run *ruleRun, rep *Report) error {
+	rule := run.rule
 	if rule.Event == nil {
 		return fmt.Errorf("rule %q is an event rule with nothing to match", rule.Name)
 	}
@@ -594,15 +768,18 @@ func (e *Engine) evaluateEventRule(ctx context.Context, ec *evalContext, rule mo
 		return fmt.Errorf("rule %q has an empty match and was not evaluated", rule.Name)
 	}
 
-	// How far back to look for a clearing event: from the oldest alert this rule
-	// still has open, since one that arrived before that cannot be about it.
+	// How far back to look: to the events of the oldest alert that still has to be judged. Where a
+	// clearing event ends it, that is every one that is open. Where only a person does, it is one
+	// that is withheld, because the reason for that will be over at some time.
 	var oldestOpen *time.Time
-	if rule.Event.Clear == model.ClearMatch {
-		t, err := e.st.OldestOpenAlertFor(ctx, ec.tenantID, rule.ID)
-		if err != nil {
-			return fmt.Errorf("oldest open alert: %w", err)
+	for _, a := range run.open {
+		if rule.Event.Clear == model.ClearManual && (a.State != model.AlertSuppressed || announced(rule, a)) {
+			continue
 		}
-		oldestOpen = t
+		if oldestOpen == nil || a.StartsAt.Before(*oldestOpen) {
+			at := a.StartsAt
+			oldestOpen = &at
+		}
 	}
 
 	win := store.EventWindowFor(rule, ec.now, oldestOpen)
@@ -611,21 +788,9 @@ func (e *Engine) evaluateEventRule(ctx context.Context, ec *evalContext, rule mo
 		return err
 	}
 
-	// The alerts this rule already holds open, for every clearing mode.
-	//
-	// A group only exists where at least one matching event is still inside the
-	// window, so an alert whose window has emptied entirely has no group to drive the
-	// state machine from. It was tempting to load these only for the modes that
-	// outlive their window -- and wrong: without them a rule that closes on its window
-	// never closes at all, because the moment the last event ages out, the alert stops
-	// being visited. The harness caught exactly that.
-	open, err := e.st.OpenAlertsForRule(ctx, ec.tenantID, rule.ID)
-	if err != nil {
-		return fmt.Errorf("open alerts: %w", err)
-	}
+	ec.around = nil // see look
 
 	occurrences := rule.Occurrences()
-	seen := make(map[string]bool, len(groups))
 
 	for _, g := range groups {
 		dev, ok := ec.devices[g.DeviceID]
@@ -650,9 +815,7 @@ func (e *Engine) evaluateEventRule(ctx context.Context, ec *evalContext, rule mo
 		}
 
 		fp := EventFingerprint(rule.ID, g.DeviceID, g.Key)
-		seen[fp] = true
-		rep.TargetsEvaluated++
-
+		existing, open := run.open[fp]
 		breaching := g.Count >= occurrences
 		switch rule.Event.Clear {
 		case model.ClearMatch:
@@ -663,59 +826,66 @@ func (e *Engine) evaluateEventRule(ctx context.Context, ec *evalContext, rule mo
 				// that the fault ended, rather than on the absence of evidence that
 				// it continues.
 				breaching = false
-			case openHas(open, fp):
+			case open:
 				breaching = true
 			}
 		case model.ClearManual:
-			if openHas(open, fp) {
+			if open {
 				breaching = true
 			}
 		}
 
+		// What happened before the window, or before the fault was over the last time, is not what
+		// this is about. How far back the rule looks depends on its other alerts.
+		since := win.WindowStart
+		value := float64(g.Count)
+		if open {
+			// But not further back than the rule reads at all.
+			first, floor := existing.StartsAt.Add(-rule.Event.Window), ec.now.Add(-store.MaxEventLookback)
+			if first.Before(floor) {
+				first = floor
+			}
+			if first.Before(since) {
+				since = first
+			}
+			if g.Count == 0 {
+				value = existing.Value // The window is empty by now, and the alert is not.
+			}
+		}
+		if g.LastClear != nil && g.LastClear.After(since) {
+			since = *g.LastClear
+		}
+
 		obs := observation{
-			value:       float64(g.Count),
+			value:       value,
 			breaching:   breaching,
 			fingerprint: fp,
 			summary:     eventSummary(rule, dev, iface, g),
 			extra:       eventEnrichment(rule, g, iface),
+			at:          ec.now,
+			heard:       g.Received,
+			key:         g.Key,
+			since:       since,
+			closed:      g.Closed,
 		}
-		if err := e.applyCondition(ctx, ec, rule, dev, iface, obs, rep); err != nil {
+		if err := e.judge(ctx, ec, run, dev, iface, obs, rep); err != nil {
 			return err
 		}
 	}
 
-	// Alerts with no group at all this cycle: every matching event has aged out of the
-	// window, so there is nothing left to count.
-	//
-	// What that means depends entirely on the clearing mode, and getting it wrong is
-	// invisible in both directions. Resolving a paired or manual alert here would make
-	// the product close a linkDown because the network went quiet, which is the exact
-	// mistake those modes exist to avoid; not resolving a window-mode alert leaves it
-	// open for ever, and within a week the alert list is useless.
-	if rule.Event.Clear == model.ClearWindow {
-		for fp, a := range open {
-			if seen[fp] {
-				continue
-			}
-			var iface *model.Interface
-			if a.IfID != nil {
-				if i, ok := ec.interfaces[*a.IfID]; ok {
-					iface = &i
-				}
-			}
-			if err := e.resolve(ctx, ec, rule, ec.devices[a.DeviceID], iface, a, rep); err != nil {
-				return err
-			}
-		}
-	}
+	// An alert with no group at all this cycle has had every matching event age out of the
+	// window, so there is nothing left to count. settle decides what that means.
 	return nil
 }
 
 // resolve closes an alert because its condition is over, and tells those who were told of it.
+// because is a sentence for when it is not known to be over, and there is another reason.
 func (e *Engine) resolve(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device,
-	iface *model.Interface, a model.Alert, rep *Report) error {
+	iface *model.Interface, a model.Alert, because string, rep *Report) error {
 
-	if err := e.st.ResolveAlert(ctx, a.ID); err != nil {
+	if err := e.st.EndAlert(ctx, a.ID, because); errors.Is(err, store.ErrNotFound) {
+		return nil // Closed by somebody else since it was read, who tells of it too.
+	} else if err != nil {
 		return err
 	}
 	rep.Resolved++
@@ -725,18 +895,12 @@ func (e *Engine) resolve(ctx context.Context, ec *evalContext, rule model.AlertR
 	// about, which reads as the product having hidden something. One that was announced
 	// and is withheld by now is left to store.UntoldEndings, which knows who was told.
 	if dev.ID != 0 && (a.State == model.AlertFiring || a.State == model.AlertAcknowledged) {
-		a.State = model.AlertResolved
+		a.State, a.EndedBecause = model.AlertResolved, because
 		at := ec.now
 		a.ResolvedAt = &at
 		e.notify().NotifyAlert(ctx, model.NotifyAlertResolve, a, dev, iface, rule.Name, "")
 	}
 	return nil
-}
-
-// openHas reports whether a rule already holds an alert under this fingerprint.
-func openHas(open map[string]model.Alert, fp string) bool {
-	_, ok := open[fp]
-	return ok
 }
 
 // eventSummary writes the line an operator reads first about an event alert.
@@ -827,102 +991,142 @@ func eventEnrichment(rule model.AlertRule, g store.EventRuleGroup, iface *model.
 	return enr
 }
 
-// applyCondition advances the alert state machine for one target.
-func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device, iface *model.Interface, obs observation, rep *Report) error {
-	breaching := obs.breaching
-	value := obs.value
-	fp := obs.fingerprint
-
-	existing, err := e.st.GetOpenAlertByFingerprint(ctx, ec.tenantID, fp)
-	hasExisting := err == nil
-	if err != nil && err != store.ErrNotFound {
-		return err
-	}
-
-	if !breaching {
-		if !hasExisting {
-			return nil
-		}
-		// Hysteresis: require recovery to hold before declaring it over, so a metric
-		// hovering at the threshold does not open and close every cycle.
-		if ec.now.Sub(existing.LastSeenAt) < rule.ClearDuration {
-			return nil
-		}
-		return e.resolve(ctx, ec, rule, dev, iface, existing, rep)
-	}
+// breachesStill is for a condition that is met and has an alert.
+func (e *Engine) breachesStill(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device,
+	iface *model.Interface, existing model.Alert, obs observation, rep *Report) error {
 
 	// The condition is breaching. Decide whether anyone should hear about it.
-	reason, suppressedBy, rootCause := e.suppressionFor(ctx, ec, rule, dev, iface)
+	v, err := e.suppressionFor(ctx, ec, rule, dev, iface, obs)
+	if err != nil {
+		return err
+	}
+	if announced(rule, existing) && v.reason != model.SuppressMaintenance &&
+		(!obs.heard.After(existing.LastSeenAt) || obs.value < float64(rule.Occurrences())) {
+		return nil // Since the work ended, nothing has happened for which the rule would raise an alert.
+	}
+	before := verdict{reason: existing.SuppressReason, suppressedBy: existing.SuppressedBy, rootCause: existing.RootCauseDeviceID}
+	switch v.reason {
+	case model.SuppressNone:
+		if waits, err := e.lingers(ctx, ec, ec.around, rule, dev, iface, existing, obs); err != nil {
+			return err
+		} else if waits {
+			v = before
+		}
+	case model.SuppressMaintenance:
+		// What was withheld for another reason before the work began is not what the work was
+		// announced for, and is to be heard of when both are over. See announced.
+		if rule.Kind == model.RuleEvent && rule.Event.Clear == model.ClearManual &&
+			existing.State == model.AlertSuppressed && before.reason != model.SuppressNone {
+			v = before
+		}
+	}
+	return e.advance(ctx, ec, rule, dev, iface, existing, obs, v, rep)
+}
 
-	state := model.AlertFiring
-	if reason != model.SuppressNone {
-		state = model.AlertSuppressed
-	} else if rule.ForDuration > 0 {
-		// Only newly opened alerts start pending; an existing one is promoted below.
-		state = model.AlertPending
+// advance stores what was decided about an alert whose condition is met, and has it announced if it
+// fires.
+func (e *Engine) advance(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device,
+	iface *model.Interface, existing model.Alert, obs observation, v verdict, rep *Report) error {
+
+	var next model.AlertState
+	switch {
+	case v.reason != model.SuppressNone:
+		next = model.AlertSuppressed
+	case existing.State == model.AlertAcknowledged || existing.AckedAt != nil:
+		// Keep an acknowledged alert acknowledged; re-firing it would undo the operator's
+		// decision and re-notify. Also if it was withheld in between, or was acknowledged
+		// while it was.
+		next = model.AlertAcknowledged
+	case existing.FiredAt != nil || obs.at.Sub(existing.StartsAt) >= rule.ForDuration:
+		next = model.AlertFiring
+	default:
+		next = model.AlertPending
 	}
 
-	if hasExisting {
-		next := state
-		switch {
-		case reason != model.SuppressNone:
-			next = model.AlertSuppressed
-		case existing.State == model.AlertAcknowledged:
-			// Keep an acknowledged alert acknowledged; re-firing it would undo the
-			// operator's decision and re-notify.
-			next = model.AlertAcknowledged
-		case ec.now.Sub(existing.StartsAt) >= rule.ForDuration:
-			next = model.AlertFiring
-		default:
-			next = model.AlertPending
-		}
-
-		if err := e.st.RefreshAlert(ctx, existing.ID, value, next, reason, suppressedBy, rootCause); err != nil {
-			return err
-		}
-		rep.Refreshed++
-		if next == model.AlertFiring && existing.State != model.AlertFiring {
-			rep.Fired++
-			// The transition into firing, which is the only moment this is news. An
-			// alert that stays firing across a hundred cycles is reported once.
-			fired := existing
-			fired.State = model.AlertFiring
-			fired.Value = value
-			fired.SuppressReason = model.SuppressNone
-			fired.RootCauseDeviceID = rootCause
-			if fired.FiredAt == nil {
-				at := ec.now
-				fired.FiredAt = &at
-			}
-			e.notify().NotifyAlert(ctx, model.NotifyAlertFire, fired,
-				dev, iface, rule.Name, "")
-		}
-		if next == model.AlertSuppressed {
-			rep.Suppressed++
-			if reason == model.SuppressCollectorScope {
-				rep.CollectorScopeSuppressed++
-			}
-		}
-		e.reflectDeviceStatus(ctx, rule, dev, reason)
+	if err := e.st.RefreshAlert(ctx, existing.ID, obs.value, next, v.reason, v.suppressedBy, v.rootCause); errors.Is(err, store.ErrNotFound) {
+		// It has been closed, acknowledged or deleted since it was read. The next cycle
+		// starts from that.
 		return nil
+	} else if err != nil {
+		return err
+	}
+	rep.Refreshed++
+	if v.reason != existing.SuppressReason || !sameID(v.rootCause, existing.RootCauseDeviceID) {
+		// Or a device that is a cause by now would go on being explained as a victim.
+		if err := e.st.ExplainAlert(ctx, existing.ID, withheldBecause(ec, v)); err != nil {
+			e.log.Warn("cannot store why an alert is withheld", "alert", existing.ID, "error", err)
+		}
+	}
+	if next == model.AlertFiring && existing.State != model.AlertFiring {
+		rep.Fired++
+		// The transition into firing, which is the only moment this is news. An
+		// alert that stays firing across a hundred cycles is reported once.
+		fired := existing
+		fired.State = model.AlertFiring
+		fired.Value = obs.value
+		fired.SuppressReason = model.SuppressNone
+		fired.RootCauseDeviceID = nil
+		if fired.FiredAt == nil {
+			at := ec.now
+			fired.FiredAt = &at
+		}
+		e.notify().NotifyAlert(ctx, model.NotifyAlertFire, fired,
+			dev, iface, rule.Name, "")
+	}
+	if next == model.AlertSuppressed {
+		rep.withheld(v)
+	}
+	e.reflectDeviceStatus(ctx, ec, rule, dev, v)
+	return nil
+}
+
+func sameID(a, b *int64) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+func (r *Report) withheld(v verdict) {
+	r.Suppressed++
+	if v.reason == model.SuppressCollectorScope {
+		r.CollectorScopeSuppressed++
+	}
+}
+
+// breaches is for a condition that is met and has no alert yet.
+func (e *Engine) breaches(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device,
+	iface *model.Interface, obs observation, rep *Report) error {
+
+	v, err := e.suppressionFor(ctx, ec, rule, dev, iface, obs)
+	if err != nil {
+		return err
+	}
+	state := model.AlertFiring
+	switch {
+	case v.reason != model.SuppressNone:
+		state = model.AlertSuppressed
+	case rule.ForDuration > 0:
+		state = model.AlertPending
 	}
 
 	alert := model.Alert{
 		TenantID:          ec.tenantID,
 		RuleID:            rule.ID,
 		DeviceID:          dev.ID,
-		Fingerprint:       fp,
+		Fingerprint:       obs.fingerprint,
 		Severity:          rule.Severity,
 		State:             state,
 		Metric:            rule.Metric,
-		Value:             value,
+		Value:             obs.value,
 		Threshold:         rule.Threshold,
 		Summary:           obs.summary,
-		SuppressReason:    reason,
-		SuppressedBy:      suppressedBy,
-		RootCauseDeviceID: rootCause,
-		StartsAt:          ec.now,
-		LastSeenAt:        ec.now,
+		SuppressReason:    v.reason,
+		SuppressedBy:      v.suppressedBy,
+		RootCauseDeviceID: v.rootCause,
+		// Since when it is known. ForDuration counts from the first measurement to the last.
+		StartsAt:   obs.at,
+		LastSeenAt: ec.now,
+	}
+	if obs.at.After(ec.now) {
+		alert.LastSeenAt = obs.at
 	}
 	if iface != nil {
 		id := iface.ID
@@ -932,22 +1136,29 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 		t := ec.now
 		alert.FiredAt = &t
 	}
-	alert.Enrichment = e.enrich(ctx, ec, dev, iface, reason, rootCause)
+	alert.Enrichment = e.enrich(ctx, ec, dev, iface, v)
 	for k, v := range obs.extra {
 		alert.Enrichment[k] = v
 	}
 
-	stored, err := e.st.InsertAlert(ctx, alert)
+	stored, err := e.st.InsertAlert(ctx, alert, rule.UpdatedAt)
 	if err != nil {
 		// A concurrent evaluator may have inserted the same fingerprint; the unique
-		// index makes that safe to ignore rather than something to retry.
-		if isUniqueViolation(err) {
+		// index makes that safe to ignore rather than something to retry. And there is
+		// nothing to say about a device that has just been deleted.
+		if isUniqueViolation(err) || errors.Is(err, store.ErrNotFound) {
 			return nil
 		}
 		return err
 	}
 
 	rep.Opened++
+	if ec.around.states != nil && ec.around.states[dev.ID].OpenAlert == nil {
+		// For the devices behind this one, which may come next.
+		st := ec.around.states[dev.ID]
+		st.OpenAlert = &stored.ID
+		ec.around.states[dev.ID] = st
+	}
 	if state == model.AlertFiring {
 		rep.Fired++
 		// The stored alert, not the one built above: it is the row that carries the
@@ -958,143 +1169,14 @@ func (e *Engine) applyCondition(ctx context.Context, ec *evalContext, rule model
 			dev, iface, rule.Name, "")
 	}
 	if state == model.AlertSuppressed {
-		rep.Suppressed++
-		if reason == model.SuppressCollectorScope {
-			rep.CollectorScopeSuppressed++
-		}
+		rep.withheld(v)
 	}
-	e.reflectDeviceStatus(ctx, rule, dev, reason)
+	e.reflectDeviceStatus(ctx, ec, rule, dev, v)
 	return nil
 }
 
-// inMaintenanceNow re-asks the database whether this device is inside a window,
-// matching with the same Go selector the snapshot path uses rather than a second
-// implementation in SQL.
-//
-// A read that fails answers "no". The alternative -- treating a database error as
-// grounds for silence -- would have a product that cannot reach its own database stop
-// reporting faults, which is the one direction this decision must never fail in.
-func (e *Engine) inMaintenanceNow(ctx context.Context, ec *evalContext, dev model.Device) bool {
-	windows, err := e.st.ListActiveMaintenance(ctx, ec.tenantID)
-	if err != nil {
-		e.log.Warn("could not re-check maintenance windows; judging on this cycle's snapshot",
-			"device", dev.Hostname, "error", err)
-		return false
-	}
-	for _, w := range windows {
-		if matchesDevice(w.Selector, dev) {
-			return true
-		}
-	}
-	return false
-}
-
-// suppressionFor decides whether an alert should be withheld, and why.
-func (e *Engine) suppressionFor(ctx context.Context, ec *evalContext, rule model.AlertRule, dev model.Device, iface *model.Interface) (model.SuppressReason, *int64, *int64) {
-	// Maintenance first: an operator who declared a window has already said they do
-	// not want to hear about it, whatever the cause.
-	for _, w := range ec.maintenance {
-		if matchesDevice(w.Selector, dev) {
-			return model.SuppressMaintenance, nil, nil
-		}
-	}
-	if dev.Status == model.StatusMaintenance {
-		return model.SuppressMaintenance, nil, nil
-	}
-	// And then again, against the database rather than this cycle's snapshot.
-	//
-	// The snapshot above is up to one cycle out of date, and for maintenance that is
-	// exactly the wrong thing to be. The sequence an engineer actually performs is:
-	// open a window, then start work. The first condition the work causes arises
-	// seconds later -- inside a cycle whose picture of the estate was taken before the
-	// window existed. The alert fires, somebody is paged, and the next cycle quietly
-	// reclassifies it as suppressed. The window was active the whole time; the engine
-	// just had not looked again. That is the precise failure a maintenance window
-	// exists to prevent, and "declare it a cycle in advance" is not a requirement a
-	// product may impose silently.
-	//
-	// Only maintenance is re-read. Dependency attribution and the collector-scope
-	// judgement are deliberately frozen for the cycle, because they are statements
-	// about the estate as a whole and letting them change halfway through would
-	// attribute half the alerts one way and half the other. A window is a per-device
-	// fact declared by a person: there is nothing for it to be consistent with, and a
-	// window that became active mid-cycle should apply to everything raised after it.
-	//
-	// The cost is one indexed query per breaching, unsuppressed device per cycle --
-	// the same cost model as FailedAncestor below, which is already paid on this path.
-	if e.inMaintenanceNow(ctx, ec, dev) {
-		return model.SuppressMaintenance, nil, nil
-	}
-
-	if !e.cfg.DependencySuppression {
-		return model.SuppressNone, nil, nil
-	}
-
-	up, found, err := e.st.FailedAncestor(ctx, dev.ID)
-	if err != nil {
-		e.log.Warn("dependency lookup failed", "device", dev.Hostname, "error", err)
-		return model.SuppressNone, nil, nil
-	}
-	if !found {
-		// Nothing upstream explains this device. Normally that makes it a cause and
-		// the alert goes out -- unless this cycle found the whole estate in the same
-		// position, in which case a common cause is the better explanation.
-		//
-		// Only reachability alerts qualify. A threshold alert on CPU or interface
-		// errors came from a sample that arrived, which is itself proof the collector
-		// could see the device, so no theory about lost visibility can explain it.
-		if ec.collectorScope.Active && model.ReachabilityMetrics[rule.Metric] {
-			return model.SuppressCollectorScope, nil, nil
-		}
-		return model.SuppressNone, nil, nil
-	}
-
-	// Dependency suppression wins wherever it applies, even during a suspected
-	// collector-scope failure. It is the stronger answer: it names a device, and if it
-	// is right the operator has somewhere to go. The collector-scope verdict only
-	// covers what nothing else can account for.
-
-	// Something upstream is down, so this device is unreachable rather than broken.
-	//
-	// The alert is attributed to the TOP of the failed chain, not to the device
-	// immediately above: during a core outage every access switch's nearest failed
-	// ancestor is its own distribution switch, which is itself a casualty, and sending
-	// the responder there wastes the first move of an incident.
-	rootCause := up.RootID
-
-	// suppressedBy links to the immediate parent's alert instead, so the chain can be
-	// walked one hop at a time when someone wants the detail.
-	var suppressedBy *int64
-	if parentAlerts, _, err := e.st.ListAlerts(ctx, ec.tenantID, store.AlertFilter{
-		DeviceID: &up.NearestID, State: "open", Limit: 1,
-	}); err == nil && len(parentAlerts) > 0 {
-		id := parentAlerts[0].ID
-		suppressedBy = &id
-	}
-
-	e.log.Debug("alert suppressed by dependency",
-		"device", dev.Hostname, "rule", rule.Name,
-		"upstream", up.NearestHostname, "root_cause", up.RootHostname)
-
-	return model.SuppressDependency, suppressedBy, &rootCause
-}
-
-// reflectDeviceStatus marks a device unreachable rather than down when its failure is
-// explained by something upstream. The distinction is what stops the dashboard from
-// claiming four hundred devices failed when one did.
-func (e *Engine) reflectDeviceStatus(ctx context.Context, rule model.AlertRule, dev model.Device, reason model.SuppressReason) {
-	if rule.Metric != model.MetricICMPReachable {
-		return
-	}
-	if reason == model.SuppressDependency && dev.Status == model.StatusDown {
-		if err := e.st.MarkPolled(ctx, dev.ID, model.StatusUnreachable); err != nil {
-			e.log.Debug("cannot mark device unreachable", "device", dev.Hostname, "error", err)
-		}
-	}
-}
-
 // enrich attaches the context a responder would otherwise have to go and find.
-func (e *Engine) enrich(ctx context.Context, ec *evalContext, dev model.Device, iface *model.Interface, reason model.SuppressReason, rootCause *int64) map[string]any {
+func (e *Engine) enrich(ctx context.Context, ec *evalContext, dev model.Device, iface *model.Interface, v verdict) map[string]any {
 	enr := map[string]any{
 		"device_hostname": dev.Hostname,
 		"device_ip":       dev.MgmtIP.String(),
@@ -1115,9 +1197,11 @@ func (e *Engine) enrich(ctx context.Context, ec *evalContext, dev model.Device, 
 		}
 	}
 
-	if dep, err := e.st.GetDependency(ctx, dev.ID); err == nil {
+	if tree, err := e.tree(ctx, ec); err != nil {
+		e.log.Warn("cannot say in an alert what depends on the device", "device", dev.Hostname, "error", err)
+	} else if dep, ok := tree.Of(dev.ID); ok {
 		enr["topology_depth"] = dep.Depth
-		enr["devices_behind_this_one"] = dep.DownstreamCount
+		enr[model.EnrichmentBehind] = dep.DownstreamCount
 		if dep.ParentDeviceID != nil {
 			if parent, ok := ec.devices[*dep.ParentDeviceID]; ok {
 				enr["upstream_device"] = parent.Hostname
@@ -1131,53 +1215,35 @@ func (e *Engine) enrich(ctx context.Context, ec *evalContext, dev model.Device, 
 		}
 	}
 
-	if reason != model.SuppressNone {
-		enr["suppressed_because"] = string(reason)
+	maps.Copy(enr, withheldBecause(ec, v))
+	return enr
+}
+
+// withheldBecause is what an alert says about why it is withheld. store.ExplainAlert knows these
+// keys.
+func withheldBecause(ec *evalContext, v verdict) map[string]any {
+	why := map[string]any{}
+	if v.reason == model.SuppressNone {
+		return why
 	}
-	if reason == model.SuppressCollectorScope {
-		// State the hypothesis and its alternative in the same breath. Whoever reads
-		// this has to decide whether to trust it, and the honest answer is that the
-		// device may genuinely be down -- so say which evidence pointed the other way,
-		// and say that this alert was kept rather than discarded.
+	why["suppressed_because"] = string(v.reason)
+	if v.explanation != "" {
+		why["explanation"] = v.explanation
+	}
+	if v.reason == model.SuppressCollectorScope {
 		ev := ec.collectorScope.VisibilityEvidence
-		enr["collector_scope_evidence"] = map[string]any{
+		why["collector_scope_evidence"] = map[string]any{
 			"monitored_devices":      ev.Monitored,
 			"unseen_devices":         ev.Unseen,
 			"without_upstream_cause": ev.Unexplained,
 		}
-		enr["explanation"] = fmt.Sprintf(
-			"%s stopped answering, and so did %d of %d monitored devices at the same "+
-				"time, %d of them with nothing failed upstream to explain it. That "+
-				"pattern is more often the collector, its path or its credentials than "+
-				"that many simultaneous faults, so this alert is held under \"%s\" "+
-				"rather than sent on its own. It has not been discarded: if the "+
-				"collector proves healthy, treat this as a real outage.",
-			dev.Hostname, ev.Unseen, ev.Monitored, ev.Unexplained, CollectorScopeTitle)
 	}
-	if rootCause != nil {
-		if rc, ok := ec.devices[*rootCause]; ok {
-			enr["root_cause_device"] = rc.Hostname
-
-			// Name the immediate upstream device too when it differs from the root
-			// cause. Saying only "fix the core" to someone staring at an access switch
-			// three hops away leaves them to reconstruct the chain themselves.
-			upstream, _ := enr["upstream_device"].(string)
-			switch {
-			case upstream == "" || upstream == rc.Hostname:
-				enr["explanation"] = fmt.Sprintf(
-					"%s is unreachable because %s upstream of it is down; "+
-						"fixing %s should restore both.",
-					dev.Hostname, rc.Hostname, rc.Hostname)
-			default:
-				enr["explanation"] = fmt.Sprintf(
-					"%s is unreachable because the path to it runs through %s, "+
-						"which is also down. The fault originates at %s — fix that and "+
-						"this clears with it.",
-					dev.Hostname, upstream, rc.Hostname)
-			}
+	if v.rootCause != nil {
+		if rc, ok := ec.devices[*v.rootCause]; ok {
+			why["root_cause_device"] = rc.Hostname
 		}
 	}
-	return enr
+	return why
 }
 
 // Fingerprint identifies a (rule, target) pair so repeat breaches update one row.

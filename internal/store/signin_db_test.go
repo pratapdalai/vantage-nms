@@ -169,19 +169,24 @@ func TestTriesAtTheSameMomentAreAllCounted(t *testing.T) {
 	if through.Load()+refused.Load() != 60 {
 		t.Errorf("%d got through and %d were refused, of 60", through.Load(), refused.Load())
 	}
+	took := time.Since(began)
 	// One more for each wait that ended meanwhile, on a very slow computer.
-	want := pairFree + int64(time.Since(began)/firstWait)
+	want := pairFree + int64(took/firstWait)
 	if n := through.Load(); n < pairFree || n > want {
 		t.Errorf("%d got through, want %d", n, want)
 	}
-	// Refusals that ran into the block as it was made are counted by the statement after it.
-	if n := l.id(`SELECT unlogged FROM sign_in_limits WHERE tenant_id = $1 AND scope = 'pair'`, l.tenant); n != refused.Load() {
+	// Refusals that ran into the block as it was made are counted by the statement after it,
+	// unless the wait was over by then.
+	n := l.id(`SELECT unlogged FROM sign_in_limits WHERE tenant_id = $1 AND scope = 'pair'`, l.tenant)
+	if n > refused.Load() || (n < refused.Load() && took < firstWait) {
 		t.Errorf("%d refusals were counted, want %d", n, refused.Load())
 	}
-	for _, scope := range []string{"account", "address", "everyone"} {
+	for scope, limit := range map[string]float64{"account": accountLimit, "address": addressLimit, "everyone": everyoneLimit} {
+		// A total sinks while the tries come in, and is rounded here.
+		sunk := took.Hours()*limit + 0.5
 		n := l.id(`SELECT round(failures) FROM sign_in_limits WHERE tenant_id = $1 AND scope = $2`, l.tenant, scope)
-		if n != through.Load() {
-			t.Errorf("the total for %s is %d, want %d", scope, n, through.Load())
+		if n > through.Load() || float64(n) < float64(through.Load())-sunk {
+			t.Errorf("the total for %s is %d after %s, want %d", scope, n, took, through.Load())
 		}
 	}
 	if n := l.audits(model.AuditLoginFailed); n != through.Load() {

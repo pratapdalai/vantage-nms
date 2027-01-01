@@ -108,8 +108,8 @@ func TestTheShippedExampleActuallyLoads(t *testing.T) {
 	if got := cfg.Notify.Tick; got != 15*time.Second {
 		t.Errorf("notify.tick = %v, want 15s as the example says", got)
 	}
-	if got := cfg.Notify.MaxAttempts; got != 5 {
-		t.Errorf("notify.max_attempts = %d, want 5", got)
+	if got := cfg.Notify.MaxAttempts; got != 8 {
+		t.Errorf("notify.max_attempts = %d, want 8", got)
 	}
 	if got := cfg.Notify.BaseBackoff; got != 30*time.Second {
 		t.Errorf("notify.base_backoff = %v, want 30s", got)

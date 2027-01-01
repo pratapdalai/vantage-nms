@@ -172,6 +172,44 @@ func TestClaimsFromUserinfo(t *testing.T) {
 	}
 }
 
+// The user information cannot be had, because the token for it is for something else or the
+// answer is signed. Who the person is, the token has shown, so that is not lost with it.
+func TestWithoutTheUserinfo(t *testing.T) {
+	for _, how := range []oidcsim.Misbehaviour{oidcsim.UserinfoNo, oidcsim.UserinfoJWT} {
+		t.Run(string(how), func(t *testing.T) {
+			r := newRig(t)
+			r.idp.Behave(how)
+			who := func() model.SSOPerson {
+				t.Helper()
+				who, _, err := r.signIn(t, nil)
+				if err != nil || who.Subject != "u-1" {
+					t.Fatalf("got %+v, %v", who, err)
+				}
+				return who
+			}
+			all := map[string]any{"sub": "u-1", "email": "a@example.invalid", "email_verified": true, "groups": []string{"net-admins"}}
+			r.idp.SetPerson(all)
+			if got := who(); got.InfoErr != nil || got.GroupsErr != nil || len(got.Groups) != 1 {
+				t.Errorf("nothing was missing: %+v", got)
+			}
+
+			r.p.GroupsClaim = "gruops"
+			if got := who(); got.GroupsErr == nil || !errors.Is(got.GroupsErr, ErrProvider) || !got.EmailTrusted {
+				t.Errorf("without the groups: %+v", got)
+			}
+			r.p.RoleMap = nil
+			if got := who(); got.GroupsErr != nil {
+				t.Errorf("the groups decide nothing: %+v", got)
+			}
+
+			r.p.RoleMap, r.p.GroupsClaim, r.p.EmailClaim = []model.RoleGrant{{Group: "net-admins", Role: "admin"}}, "groups", "maill"
+			if got := who(); got.InfoErr == nil || got.Email != "" || got.GroupsErr != nil || len(got.Groups) != 1 {
+				t.Errorf("without the address: %+v", got)
+			}
+		})
+	}
+}
+
 func TestIssuerMustNameItself(t *testing.T) {
 	r := newRig(t)
 	r.p.Issuer += "/"
@@ -207,8 +245,8 @@ func TestPersonFromClaims(t *testing.T) {
 		for _, v := range []any{false, "false", nil, 1.0, "TRUE "} {
 			c := base()
 			c["email_verified"] = v
-			if who, err := personFrom(p, c); err != nil || who.EmailTrusted {
-				t.Errorf("email_verified %v: trusted, or %v", v, err)
+			if personFrom(p, c).EmailTrusted {
+				t.Errorf("email_verified %v: trusted", v)
 			}
 		}
 	})
@@ -218,7 +256,7 @@ func TestPersonFromClaims(t *testing.T) {
 		q.EmailClaim = "upn"
 		c := base()
 		c["upn"] = "admin@example.invalid"
-		if who, _ := personFrom(q, c); who.EmailTrusted || who.Email != "admin@example.invalid" {
+		if who := personFrom(q, c); who.EmailTrusted || who.Email != "admin@example.invalid" {
 			t.Errorf("got %+v", who)
 		}
 	})
@@ -227,8 +265,8 @@ func TestPersonFromClaims(t *testing.T) {
 		q.GroupsClaim = "realm_access.roles"
 		c := base()
 		c["realm_access"] = map[string]any{"roles": []any{"g", 7.0, ""}}
-		if who, err := personFrom(q, c); err != nil || len(who.Groups) != 1 {
-			t.Errorf("got %+v, %v", who, err)
+		if who := personFrom(q, c); who.GroupsErr != nil || len(who.Groups) != 1 {
+			t.Errorf("got %+v", who)
 		}
 	})
 	t.Run("a name with dots", func(t *testing.T) {
@@ -236,22 +274,40 @@ func TestPersonFromClaims(t *testing.T) {
 		q.GroupsClaim = "https://example.invalid/groups"
 		c := base()
 		c["https://example.invalid/groups"] = "g"
-		if who, err := personFrom(q, c); err != nil || len(who.Groups) != 1 {
-			t.Errorf("got %+v, %v", who, err)
+		if who := personFrom(q, c); who.GroupsErr != nil || len(who.Groups) != 1 {
+			t.Errorf("got %+v", who)
 		}
 	})
 	t.Run("too many groups", func(t *testing.T) {
 		c := base()
 		c["_claim_names"] = map[string]any{"groups": "src1"}
-		if _, err := personFrom(p, c); !errors.Is(err, ErrGroupsLeftOut) {
-			t.Errorf("got %v", err)
+		if who := personFrom(p, c); !errors.Is(who.GroupsErr, ErrGroupsLeftOut) || who.Subject != "1" {
+			t.Errorf("got %+v", who)
 		}
 	})
 	t.Run("not a list", func(t *testing.T) {
-		c := base()
-		c["groups"] = map[string]any{"g": true}
-		if _, err := personFrom(p, c); err == nil {
-			t.Error("accepted")
+		for _, v := range []any{map[string]any{"g": true}, 7.0, true, []any{map[string]any{"name": "g"}}} {
+			c := base()
+			c["groups"] = v
+			who := personFrom(p, c)
+			if !errors.Is(who.GroupsErr, ErrProvider) || len(who.Groups) != 0 || who.Email != "a@example.invalid" {
+				t.Errorf("%v: got %+v", v, who)
+			}
+			// Where roles are managed here, nothing depends on them.
+			free := p
+			free.RoleMap = nil
+			if who := personFrom(free, c); who.GroupsErr != nil {
+				t.Errorf("%v: got %v although groups decide nothing", v, who.GroupsErr)
+			}
+		}
+	})
+	t.Run("no groups", func(t *testing.T) {
+		for _, v := range []any{nil, "", []any{}, []any{""}} {
+			c := base()
+			c["groups"] = v
+			if who := personFrom(p, c); who.GroupsErr != nil || len(who.Groups) != 0 {
+				t.Errorf("%v: got %+v", v, who)
+			}
 		}
 	})
 }

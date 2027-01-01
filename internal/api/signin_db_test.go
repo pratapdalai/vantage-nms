@@ -11,12 +11,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/pratapdalai/vantage-nms/internal/auth"
@@ -228,6 +230,15 @@ func TestTheAddressInTheAuditLog(t *testing.T) {
 	if n := strings.Count(l.log.String(), "only a proxy should send"); n != 1 {
 		t.Errorf("the log says %d times that somebody who is not a proxy sent the header, want once", n)
 	}
+	for _, consequence := range []string{"shares one limit on wrong passwords", "cookies are not marked Secure"} {
+		if !strings.Contains(l.log.String(), consequence) {
+			t.Errorf("the log does not say what follows from it: %s", consequence)
+		}
+	}
+	login(l.a, theProxy, "nobody", "wrong", map[string]string{"X-Real-IP": "192.0.2.9"})
+	if n := strings.Count(l.log.String(), "shares one limit on wrong passwords"); n != 2 {
+		t.Errorf("the log does not say what follows when the proxy sends another header than the one that is read")
+	}
 	if !strings.Contains(l.log.String(), "client=192.0.2.9") {
 		t.Error("the access log does not have the address")
 	}
@@ -235,8 +246,8 @@ func TestTheAddressInTheAuditLog(t *testing.T) {
 	for i := range 30 {
 		do(l.a, call{method: http.MethodGet, path: "/health", from: fmt.Sprintf("192.0.2.%d:1", 100+i), header: map[string]string{"X-Forwarded-For": "1.1.1.1"}})
 	}
-	if n := strings.Count(l.log.String(), "only a proxy should send"); n != maxStrangers {
-		t.Errorf("the log says it %d times, want no more than %d", n, maxStrangers)
+	if n := strings.Count(l.log.String(), "shares one limit on wrong passwords"); n != maxStrangers {
+		t.Errorf("the log warns %d times, want no more than %d", n, maxStrangers)
 	}
 }
 
@@ -414,7 +425,7 @@ func TestSingleSignOnBehindAProxy(t *testing.T) {
 	if _, err := l.st.SaveSSOProvider(l.ctx, p, &secret, l.a.d.Vault); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.st.SaveAuthSettings(l.ctx, l.tenant, model.AuthSettings{PublicURL: "https://nms.example.invalid"}); err != nil {
+	if err := l.st.SaveAuthSettings(l.ctx, l.tenant, l.root.ID, model.AuthSettings{PublicURL: "https://nms.example.invalid"}); err != nil {
 		t.Fatal(err)
 	}
 	// The proxy does not say that it is HTTPS.
@@ -434,7 +445,10 @@ func TestSingleSignOnBehindAProxy(t *testing.T) {
 		r = do(s, at)
 		l.want("start again", r, http.StatusFound)
 		in := kept(r)
-		if len(in) != 1 || !in[0].Secure {
+		// The prefix is what keeps another host of the same domain from planting it, and a
+		// browser takes it only like this.
+		if len(in) != 1 || !strings.HasPrefix(in[0].Name, "__Host-"+ssoCookiePrefix) || in[0].Path != "/" || in[0].Domain != "" ||
+			!in[0].Secure || !in[0].HttpOnly {
 			t.Fatalf("the cookie for the sign-in is %v", in)
 		}
 		noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -466,6 +480,23 @@ func TestSingleSignOnBehindAProxy(t *testing.T) {
 		t.Errorf("recorded as from %s", got)
 	}
 
+	// What another host of the same domain can plant is not taken for it.
+	path, cookies = flow(l.a)
+	planted := *cookies[0]
+	planted.Name = strings.TrimPrefix(planted.Name, "__Host-")
+	at.path, at.cookies = path, []*http.Cookie{&planted}
+	r = do(l.b, at)
+	l.want("planted", r, http.StatusFound)
+	if to := r.Header.Get("Location"); to != "/?sso_error=expired" || len(kept(r)) != 0 {
+		t.Fatalf("with a planted cookie, sent to %q with %v", to, kept(r))
+	}
+	at.cookies = cookies
+	r = do(l.b, at)
+	l.want("the real one", r, http.StatusFound)
+	if to := r.Header.Get("Location"); to != "/alerts" {
+		t.Fatalf("with the real one, sent to %q", to)
+	}
+
 	// Somebody who is turned away, over and over with the same cookie.
 	path, cookies = flow(l.a)
 	u, err := url.Parse(path)
@@ -479,6 +510,356 @@ func TestSingleSignOnBehindAProxy(t *testing.T) {
 	}
 	if n := l.text(`SELECT count(*)::text FROM audit_log WHERE action = $1`, model.AuditLoginFailed); len(n) != 3 || n > "110" {
 		t.Errorf("%s entries, want 100", n)
+	}
+}
+
+// companyLab is a signInLab with an identity provider and the browsers of the people there.
+type companyLab struct {
+	*signInLab
+	idp *oidcsim.Provider
+}
+
+func newCompanyLab(t *testing.T) *companyLab {
+	l := &companyLab{signInLab: newSignInLab(t)}
+	var err error
+	if l.idp, err = oidcsim.Start("127.0.0.1:0", "vantage", "client-secret"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.idp.Close() })
+	if err := l.st.SaveAuthSettings(l.ctx, l.tenant, l.root.ID, model.AuthSettings{PublicURL: "https://nms.example.invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// provider adds one in which the group admins gives the administrator role.
+func (l *companyLab) provider(key, everybodyElse string) model.SSOProvider {
+	l.t.Helper()
+	secret := "client-secret"
+	p := model.SSOProvider{TenantID: l.tenant, Key: key, Name: key, Issuer: l.idp.Issuer(), ClientID: "vantage",
+		Enabled: true, CreateAccounts: true, DefaultRole: everybodyElse, RoleMap: []model.RoleGrant{{Group: "admins", Role: "admin"}}}
+	p.Normalise()
+	p, err := l.st.SaveSSOProvider(l.ctx, p, &secret, l.a.d.Vault)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return p
+}
+
+func (l *companyLab) call(method, path string, body any, cookies []*http.Cookie) *http.Response {
+	return do(l.a, call{method: method, path: path, body: body, cookies: cookies, from: theProxy, host: "nms.example.invalid",
+		header: map[string]string{"X-Forwarded-Proto": "https"}})
+}
+
+// signIn returns where somebody ends up who comes back from the provider, and with what.
+func (l *companyLab) signIn(key, sub string, claims map[string]any) (string, []*http.Cookie) {
+	l.t.Helper()
+	all := map[string]any{"sub": sub, "email": sub + "@example.invalid", "email_verified": true}
+	for k, v := range claims {
+		all[k] = v
+	}
+	l.idp.SetPerson(all)
+	r := l.call(http.MethodGet, "/auth/sso/"+key+"/start?return=/alerts", nil, nil)
+	l.want("start", r, http.StatusFound)
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	back, err := noFollow.Get(r.Header.Get("Location"))
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	_ = back.Body.Close()
+	u, err := url.Parse(back.Header.Get("Location"))
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	r = l.call(http.MethodGet, strings.TrimPrefix(u.RequestURI(), "/api/v1"), nil, kept(r))
+	l.want("callback", r, http.StatusFound)
+	return r.Header.Get("Location"), kept(r)
+}
+
+func groups(g ...string) map[string]any { return map[string]any{"groups": g} }
+
+// onlyRepairs fails unless a request is refused because the session is only for correcting a
+// provider, in a way that the page can tell from every other refusal.
+func (l *companyLab) onlyRepairs(what string, r *http.Response) {
+	l.t.Helper()
+	b, _ := io.ReadAll(r.Body)
+	var a errorBody
+	if _ = json.Unmarshal(b, &a); r.StatusCode != http.StatusForbidden || a.Code != "repair_only" || !strings.Contains(a.Error, "let in only") {
+		l.t.Errorf("%s: HTTP %d: %.200s", what, r.StatusCode, b)
+	}
+}
+
+// The provider sends something for the groups that is not a list of them, or a note that there
+// are too many. The only administrator is let in to put it right, and nobody else is.
+func TestSingleSignOnWithGroupsThatCannotBeRead(t *testing.T) {
+	l := newCompanyLab(t)
+	l.provider("work", "viewer")
+	object := map[string]any{"groups": map[string]any{"roles": []string{"admins"}}}
+	tooMany := map[string]any{"_claim_names": map[string]any{"groups": "src1"}}
+
+	to, in := l.signIn("work", "asha", groups("admins"))
+	if to != "/alerts" || len(in) != 1 || time.Until(in[0].Expires) < 2*time.Hour {
+		t.Fatalf("sent to %q with %v", to, in)
+	}
+	// The one with the password is still there.
+	for _, claims := range []map[string]any{object, tooMany} {
+		if to, in := l.signIn("work", "asha", claims); to != "/?sso_error=groups" || len(in) != 0 {
+			t.Errorf("with %v: sent to %q with %v", claims, to, in)
+		}
+	}
+	l.exec(`DELETE FROM users WHERE id = $1`, l.root.ID)
+	for why, claims := range map[string]map[string]any{"not a list of groups": object, "too many groups": tooMany} {
+		to, in := l.signIn("work", "asha", claims)
+		if to != "/sign-on" || len(in) != 1 || time.Until(in[0].Expires) > auth.RepairTTL {
+			t.Fatalf("with %v the only administrator is sent to %q with %v", claims, to, in)
+		}
+		l.want("the settings", l.call(http.MethodGet, "/sso", nil, in), http.StatusOK)
+		if got := l.text(`SELECT detail->>'reason' FROM audit_log WHERE action = $1 AND detail ? 'repair_only' ORDER BY id DESC LIMIT 1`,
+			model.AuditLogin); !strings.Contains(got, why) {
+			t.Errorf("recorded because of %q, want %q", got, why)
+		}
+		if to, in := l.signIn("work", "stranger", claims); to != "/?sso_error=groups" || len(in) != 0 {
+			t.Errorf("a stranger with %v is sent to %q with %v", claims, to, in)
+		}
+	}
+	if n := l.text(`SELECT count(*)::text FROM users`); n != "1" {
+		t.Errorf("%s accounts, want 1", n)
+	}
+}
+
+// The groups are in the token under another name than the one that was typed, and the provider
+// does not answer when asked for the rest. The token has shown who it is all the same.
+func TestSingleSignOnWithoutTheUserInformation(t *testing.T) {
+	l := newCompanyLab(t)
+	p := l.provider("work", "")
+	l.signIn("work", "asha", groups("admins"))
+	l.exec(`DELETE FROM users WHERE id = $1`, l.root.ID)
+	p.GroupsClaim = "gruops"
+	if _, err := l.st.SaveSSOProvider(l.ctx, p, nil, l.a.d.Vault); err != nil {
+		t.Fatal(err)
+	}
+	l.idp.Behave(oidcsim.UserinfoNo)
+	to, in := l.signIn("work", "asha", groups("admins"))
+	if to != "/sign-on" || len(in) != 1 {
+		t.Fatalf("sent to %q with %v", to, in)
+	}
+	if me := l.want("me", l.call(http.MethodGet, "/auth/me", nil, in), http.StatusOK); !strings.Contains(me, "user information could not be read") {
+		t.Errorf("the page does not learn why: %s", me)
+	}
+	if to, _ := l.signIn("work", "otto", groups("noc")); to != "/?sso_error=groups" {
+		t.Errorf("somebody else is sent to %q", to)
+	}
+}
+
+// What the page advises after a change: to sign in in another window, with the first one open.
+func TestTryingOutSettingsThatAreWrong(t *testing.T) {
+	for _, everybodyElse := range []string{"", "viewer"} {
+		t.Run("everybody else is "+everybodyElse, func(t *testing.T) {
+			l := newCompanyLab(t)
+			p := l.provider("work", everybodyElse)
+			_, open := l.signIn("work", "asha", groups("admins"))
+			good := p.RoleMap
+			p.RoleMap = []model.RoleGrant{{Group: "admisn", Role: "admin"}}
+			path := fmt.Sprintf("/sso/providers/%d", p.ID)
+			l.want("save", l.call(http.MethodPut, path, asRequest(p), open), http.StatusOK)
+
+			// It cannot be required any more by a session from before.
+			require := map[string]any{"require_sso": true, "public_url": "https://nms.example.invalid"}
+			if said := l.want("require", l.call(http.MethodPut, "/sso/settings", require, open), http.StatusConflict); !strings.Contains(said, "once more") {
+				t.Errorf("requiring it is refused with %s", said)
+			}
+			if said := l.want("list", l.call(http.MethodGet, "/sso", nil, open), http.StatusOK); !strings.Contains(said, `"signed_in_by_sso":false`) {
+				t.Errorf("the page offers it: %s", said)
+			}
+
+			if to, in := l.signIn("work", "asha", groups("admins")); to != "/?sso_error=undecided" || len(in) != 0 {
+				t.Fatalf("sent to %q with %v", to, in)
+			}
+			p.RoleMap = good
+			l.want("undo it in the first window", l.call(http.MethodPut, path, asRequest(p), open), http.StatusOK)
+			if to, in := l.signIn("work", "asha", groups("admins")); to != "/alerts" || len(in) != 1 {
+				t.Fatalf("sent to %q with %v", to, in)
+			}
+			if said := l.want("list", l.call(http.MethodGet, "/sso", nil, open), http.StatusOK); !strings.Contains(said, `"signed_in_by_sso":true`) {
+				t.Errorf("the page does not offer it: %s", said)
+			}
+		})
+	}
+}
+
+func asRequest(p model.SSOProvider) ssoProviderRequest {
+	return ssoProviderRequest{Key: p.Key, Name: p.Name, Issuer: p.Issuer, ClientID: p.ClientID, Enabled: p.Enabled,
+		Scopes: p.Scopes, EmailClaim: p.EmailClaim, GroupsClaim: p.GroupsClaim, RoleMap: p.RoleMap,
+		DefaultRole: p.DefaultRole, AllowedDomains: p.AllowedDomains, TrustEmail: p.TrustEmail,
+		CreateAccounts: p.CreateAccounts, SessionHours: p.SessionHours}
+}
+
+// Whoever is let in against the settings may correct them, and nothing else. It may be somebody
+// whom the provider has removed on purpose.
+func TestASessionThatIsOnlyForCorrectingAProvider(t *testing.T) {
+	l := newCompanyLab(t)
+	p, other := l.provider("work", ""), l.provider("other", "viewer")
+	l.signIn("work", "asha", groups("admins"))
+	l.exec(`DELETE FROM users WHERE id = $1`, l.root.ID)
+	to, in := l.signIn("work", "asha", groups("platform", "staff"))
+	if to != "/sign-on" || len(in) != 1 {
+		t.Fatalf("sent to %q with %v", to, in)
+	}
+
+	// Every route there is, and not a list of them, or a new one would be forgotten.
+	refused := 0
+	err := chi.Walk(l.a.router, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		path, ok := strings.CutPrefix(route, "/api/v1")
+		if !ok || repairMay[method+" "+route] {
+			return nil
+		}
+		path = regexp.MustCompile(`\{[^}]*\}|\*`).ReplaceAllString(path, "1")
+		if r := l.call(method, path, nil, nil); r.StatusCode != http.StatusUnauthorized {
+			switch path {
+			case "/health", "/ready", "/auth/login", "/auth/methods", "/auth/sso/1/start", "/auth/sso/1/callback":
+			default:
+				t.Errorf("%s %s is answered without a session: HTTP %d", method, route, r.StatusCode)
+			}
+			return nil
+		}
+		l.onlyRepairs(method+" "+route, l.call(method, path, nil, in))
+		refused++
+		return nil
+	})
+	if err != nil || refused < 50 {
+		t.Fatalf("only %d routes were tried, %v", refused, err)
+	}
+
+	var me struct {
+		Role   string
+		Repair *auth.Repair
+	}
+	if err := json.Unmarshal([]byte(l.want("me", l.call(http.MethodGet, "/auth/me", nil, in), http.StatusOK)), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me.Role != "admin" || me.Repair == nil || me.Repair.ProviderID != p.ID || me.Repair.Why == "" ||
+		strings.Join(me.Repair.Groups, " ") != "platform staff" {
+		t.Errorf("the page is told %+v", me)
+	}
+	var list struct {
+		Providers []model.SSOProvider
+		Shown     bool `json:"signed_in_by_sso"`
+	}
+	if err := json.Unmarshal([]byte(l.want("list", l.call(http.MethodGet, "/sso", nil, in), http.StatusOK)), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Providers) != 1 || list.Providers[0].ID != p.ID || list.Shown {
+		t.Errorf("the page is told %+v", list)
+	}
+
+	// Of the provider only what decides who is let in, and as what.
+	save := func(id int64, edit func(*ssoProviderRequest)) *http.Response {
+		req := asRequest(p)
+		req.RoleMap = []model.RoleGrant{{Group: "platform", Role: "admin"}}
+		if edit != nil {
+			edit(&req)
+		}
+		return l.call(http.MethodPut, fmt.Sprintf("/sso/providers/%d", id), req, in)
+	}
+	secret := "another"
+	l.onlyRepairs("the other provider", save(other.ID, nil))
+	for what, edit := range map[string]func(*ssoProviderRequest){
+		"the secret":    func(r *ssoProviderRequest) { r.ClientSecret = &secret },
+		"the name":      func(r *ssoProviderRequest) { r.Name = "Other" },
+		"the client":    func(r *ssoProviderRequest) { r.ClientID = "other" },
+		"off":           func(r *ssoProviderRequest) { r.Enabled = false },
+		"the hours":     func(r *ssoProviderRequest) { r.SessionHours = 12 },
+		"more accounts": func(r *ssoProviderRequest) { r.CreateAccounts = false },
+	} {
+		l.onlyRepairs(what, save(p.ID, edit))
+	}
+	if now, err := l.st.GetSSOProvider(l.ctx, l.tenant, p.ID); err != nil || !now.UpdatedAt.Equal(p.UpdatedAt) {
+		t.Fatalf("something was saved: %+v, %v", now, err)
+	}
+	l.want("the group", save(p.ID, nil), http.StatusOK)
+	if got := l.text(`SELECT actor || ': ' || (detail->>'reason') FROM audit_log WHERE action = $1 AND detail ? 'repair_only'`,
+		model.AuditSSOProviderSave); !strings.HasPrefix(got, "asha@example.invalid: ") {
+		t.Errorf("recorded as %q", got)
+	}
+
+	// It is over once there is an administrator again who gets in in the ordinary way.
+	l.want("and still", l.call(http.MethodGet, "/sso", nil, in), http.StatusOK)
+	to, ordinary := l.signIn("work", "asha", groups("platform"))
+	if to != "/alerts" || len(ordinary) != 1 {
+		t.Fatalf("sent to %q with %v", to, ordinary)
+	}
+	l.want("afterwards", l.call(http.MethodGet, "/sso", nil, in), http.StatusUnauthorized)
+	l.want("the new session", l.call(http.MethodGet, "/users", nil, ordinary), http.StatusOK)
+}
+
+// The address was taken from the wrong claim. The one who is let in to correct that is known by
+// the wrong address from then on, and cannot set a password first.
+func TestCorrectingTheClaimWithTheAddress(t *testing.T) {
+	l := newCompanyLab(t)
+	p := l.provider("work", "")
+	p.AllowedDomains, p.EmailClaim = []string{"example.invalid"}, "email"
+	save := func() {
+		t.Helper()
+		var err error
+		if p, err = l.st.SaveSSOProvider(l.ctx, p, nil, l.a.d.Vault); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	who := map[string]any{"groups": []string{"admins"}, "upn": "asha@corp.invalid"}
+	l.signIn("work", "asha", who)
+	l.exec(`DELETE FROM users WHERE id = $1`, l.root.ID)
+	p.EmailClaim = "upn"
+	save()
+	to, in := l.signIn("work", "asha", who)
+	if to != "/sign-on" || len(in) != 1 {
+		t.Fatalf("sent to %q with %v", to, in)
+	}
+	p.EmailClaim = "email"
+	l.want("the claim", l.call(http.MethodPut, fmt.Sprintf("/sso/providers/%d", p.ID), asRequest(p), in), http.StatusOK)
+	if to, in := l.signIn("work", "asha", who); to != "/alerts" || len(in) != 1 {
+		t.Errorf("sent to %q with %v", to, in)
+	}
+}
+
+// Somebody at a second provider who has been given the address of the only administrator.
+func TestAStrangerWithTheAddressOfTheOnlyAdministrator(t *testing.T) {
+	l := newCompanyLab(t)
+	l.provider("work", "")
+	l.provider("other", "viewer")
+	l.signIn("work", "asha", groups("admins"))
+	l.exec(`DELETE FROM users WHERE id = $1`, l.root.ID)
+	stranger := map[string]any{"email": "asha@example.invalid", "groups": []string{"staff"}}
+	if to, in := l.signIn("other", "somebody", stranger); to != "/?sso_error=only_admin" || len(in) != 0 {
+		t.Errorf("sent to %q with %v", to, in)
+	}
+}
+
+func TestSSOCookie(t *testing.T) {
+	state := "abcdefghijkl"
+	for _, c := range []struct {
+		secure     bool
+		name, path string
+	}{
+		{true, "__Host-vantage_sso_abcdefgh", "/"},
+		// Without HTTPS a browser throws a cookie with that prefix away.
+		{false, "vantage_sso_abcdefgh", "/api/v1/auth/sso/"},
+	} {
+		if name, path := ssoCookie(state, c.secure); name != c.name || path != c.path {
+			t.Errorf("secure %v: got %s at %s", c.secure, name, path)
+		}
+	}
+}
+
+// Whoever hangs up at the right moment is still in the audit log.
+func TestASignInIsRecordedWithoutAnybodyWaiting(t *testing.T) {
+	l := newSignInLab(t)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	ctx, cancel := context.WithCancel(r.Context())
+	cancel()
+	l.a.auditSignIn(r.WithContext(ctx), store.AuditEntry{TenantID: l.tenant, Actor: rootEmail, Action: model.AuditLogin})
+	if n := l.text(`SELECT count(*)::text FROM audit_log WHERE action = $1`, model.AuditLogin); n != "1" {
+		t.Errorf("%s entries, want 1", n)
 	}
 }
 

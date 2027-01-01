@@ -32,7 +32,9 @@ type Stats struct {
 	AvgPollMillis    float64 `json:"avg_poll_ms"`
 	CountersCached   int     `json:"counters_cached"`
 	ICMPAvailable    bool    `json:"icmp_available"`
-	Running          bool    `json:"running"`
+	// ICMPChecked is whether that has been tried. Until then it is only assumed.
+	ICMPChecked bool `json:"icmp_checked"`
+	Running     bool `json:"running"`
 }
 
 // Poller schedules and executes device polls.
@@ -48,6 +50,7 @@ type Poller struct {
 	node     string
 	sight    *sight
 	aside    atomic.Bool // stepped aside, and not known to see the devices again
+	noPing   sync.Once   // said that this process may not send any
 	// measure asks a device for everything, and reach only whether it is there. Replaced in tests.
 	measure func(context.Context, model.Device) (reading, error)
 	reach   func(context.Context, model.Device) (bool, error)
@@ -93,6 +96,7 @@ func (p *Poller) Stats() Stats {
 		AvgPollMillis:    avg,
 		CountersCached:   p.counters.size(),
 		ICMPAvailable:    p.ping.Available(),
+		ICMPChecked:      p.ping.Checked(),
 		Running:          p.running.Load(),
 	}
 }
@@ -286,6 +290,13 @@ func (p *Poller) ask(ctx context.Context, dev model.Device) (reading, error) {
 		case err == icmpx.ErrUnavailable:
 			// Privilege lost or never present; stop counting ICMP as evidence.
 			icmpTried = false
+			p.noPing.Do(func() {
+				p.log.Warn("this process may not send pings",
+					"effect", "devices are watched by SNMP alone; those without an SNMP credential are not watched "+
+						"at all, alert rules about loss and round-trip time never fire, and a rule about ping goes by "+
+						"whether the device answers over SNMP",
+					"fix", "give the program cap_net_raw, or its group a place in net.ipv4.ping_group_range")
+			})
 		default:
 			add(model.MetricICMPReachable, 0, nil)
 			add(model.MetricICMPLossPct, 100, nil)
@@ -338,34 +349,35 @@ func (p *Poller) ask(ctx context.Context, dev model.Device) (reading, error) {
 		add(model.MetricSNMPReachable, boolToFloat(snmpOK), nil)
 	}
 
-	// --- Status -------------------------------------------------------------
-	//
-	// SNMP success is the strongest evidence of life. ICMP is treated as
-	// corroborating rather than authoritative, because plenty of estates filter ICMP
-	// to management interfaces while SNMP works perfectly well — and calling such a
-	// device "down" would be a false alarm on every poll.
-	status := model.StatusUnknown
-	switch {
-	case snmpOK:
-		status = model.StatusUp
-		if icmpTried && !icmpOK {
-			status = model.StatusDegraded
-		}
-	case icmpTried && icmpOK:
-		// Answers ping but not SNMP: alive, but we cannot see inside it.
-		status = model.StatusDegraded
-	case icmpTried && !icmpOK:
-		status = model.StatusDown
-	case !icmpTried && !snmpOK:
-		status = model.StatusDown
-	}
-
+	status := statusFrom(icmpTried, icmpOK, dev.CredentialID != nil, snmpOK)
 	add(model.MetricPollDurationMs, float64(time.Since(now).Milliseconds()), nil)
 
 	if snmpOK {
 		snmpErr = nil
 	}
 	return reading{dev: dev, samples: samples, status: status, err: snmpErr}, nil
+}
+
+// statusFrom works out from the answers what a device is.
+//
+// SNMP success is the strongest evidence of life. ICMP is treated as corroborating rather than
+// authoritative, because plenty of estates filter ICMP to management interfaces while SNMP
+// works perfectly well -- and calling such a device "down" would be a false alarm on every poll.
+func statusFrom(pinged, pong, credential, snmp bool) model.DeviceStatus {
+	switch {
+	case snmp && pinged && !pong:
+		return model.StatusDegraded
+	case snmp:
+		return model.StatusUp
+	case pong:
+		// Answers ping but not SNMP: alive, but we cannot see inside it.
+		return model.StatusDegraded
+	case pinged || credential:
+		return model.StatusDown
+	}
+	// It has no credential and cannot be pinged from here. Nobody asked it anything, so there
+	// is nothing to say about it.
+	return model.StatusUnknown
 }
 
 // answers finds out whether a device is there, in as few packets as that takes. It goes by

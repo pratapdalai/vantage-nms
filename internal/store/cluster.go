@@ -449,13 +449,14 @@ func (s *Store) Recover(ctx context.Context, o RecoverOptions) (Recovered, error
 		                                        FROM config_push_tasks t WHERE t.job_id = j.id))
 		                < now() - 3 * $1::interval)`, o.Push.String())
 	// A plan can be asked of a server that has configuration push switched off. If that one is
-	// gone and no other takes up changes, nobody would ever finish it. The wait is for a
-	// server that is only being restarted.
+	// gone and no other takes up changes, nobody would ever finish it. A change that was
+	// approved and is in the same position is ended by ClaimPushEndings, because devices
+	// may have been written to, and somebody has to say what became of them.
 	count(&r.PlansGivenUp, `
 		UPDATE config_push_jobs SET state = 'failed', finished_at = now(), redact_seq = redact_seq + 1,
 		       error = 'The server that was planning this change stopped, and no other server has configuration push switched on. Ask for the change again.'
 		 WHERE state = 'planning' AND claimed_by IS NULL AND requested_at < now() - interval '15 minutes'
-		   AND NOT EXISTS (SELECT 1 FROM cluster_nodes WHERE `+nodeAlive+` AND 'push' = ANY(roles))`)
+		   AND `+nobodyPushes)
 	count(&r.Notifications, `
 		UPDATE notify_outbox SET claimed_at = NULL, claimed_by = ''
 		 WHERE state = 'pending' AND claimed_at IS NOT NULL AND node_gone(claimed_by, $1::interval)`, o.Notify.String())
@@ -775,7 +776,8 @@ func (r Refusal) Error() string { return string(r) }
 // asked.
 func Broken(err error) bool {
 	// These are answers, and asking again would only get the same one.
-	for _, answer := range []error{pgx.ErrNoRows, ErrNotFound, ErrNoConfigBody, ErrPushClaimLost, ErrPushUnfinished, ErrLeaseLost} {
+	for _, answer := range []error{pgx.ErrNoRows, ErrNotFound, ErrNoConfigBody, ErrPushClaimLost, ErrPushLapsed, ErrDeviceBusy, ErrPushUnfinished,
+		ErrLeaseLost, ErrRuleChanged} {
 		if errors.Is(err, answer) {
 			return false
 		}

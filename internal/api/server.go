@@ -386,6 +386,7 @@ func (s *Server) routes() chi.Router {
 				wr.Post("/push/templates", s.handleSaveTemplate)
 				wr.Put("/push/templates/{id}", s.handleSaveTemplate)
 				wr.Delete("/push/templates/{id}", s.handleDeleteTemplate)
+				wr.Post("/push/scope", s.handlePushScope)
 				wr.Post("/push/jobs", s.handleCreatePushJob)
 				// Stopping a change is always allowed at this tier. It is the safe
 				// direction, and a product that needs an administrator to be found
@@ -587,6 +588,9 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 
 		claims.Role = string(user.Role)
 		claims.Email = user.Email
+		if claims.Repair != nil && !s.limitRepair(w, r, claims) {
+			return
+		}
 
 		ctx := context.WithValue(r.Context(), claimsKey, claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -655,6 +659,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // code path for failures.
 type errorBody struct {
 	Error string `json:"error"`
+	// Code is for the few that the UI answers with more than the words.
+	Code string `json:"code,omitempty"`
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

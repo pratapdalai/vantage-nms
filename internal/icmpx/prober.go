@@ -1,9 +1,10 @@
 // Package icmpx performs ICMP reachability and latency probes.
 //
-// ICMP requires a raw socket, which needs root on Linux (or the
-// net.ipv4.ping_group_range sysctl) and Administrator on Windows. Rather than
-// demanding privilege, the prober degrades: if a raw socket cannot be opened it
-// reports Unavailable, and the poller falls back to treating a successful SNMP
+// ICMP requires a raw socket, which needs root or cap_net_raw on Linux and Administrator on
+// Windows. Without one, Linux can still send pings through a socket of another kind, for the
+// groups in the net.ipv4.ping_group_range sysctl. Docker allows that to everybody in its
+// containers. Rather than demanding privilege, the prober tries the one and then the other: if
+// neither can be opened it reports Unavailable, and the poller falls back to treating a successful SNMP
 // exchange as proof of reachability. Requiring root to monitor anything is a
 // deployment-friction problem, and deployment friction is the second-worst complaint
 // about every incumbent (research/01-COMPETITIVE-LANDSCAPE.md §H.9).
@@ -20,7 +21,7 @@ import (
 )
 
 // ErrUnavailable means ICMP probing is not possible in this environment.
-var ErrUnavailable = errors.New("icmp: raw socket unavailable (needs elevated privileges)")
+var ErrUnavailable = errors.New("icmp: this process may not send pings (it needs cap_net_raw)")
 
 // Result is the outcome of a probe.
 type Result struct {
@@ -42,8 +43,8 @@ type Options struct {
 	Interval time.Duration
 	// Timeout bounds the whole probe.
 	Timeout time.Duration
-	// Privileged selects a raw socket rather than an unprivileged UDP ping. On
-	// Windows a raw socket is the only option that works.
+	// Privileged tries a raw socket first, and an unprivileged one if that is not allowed. On
+	// Windows a raw socket is the only one that works.
 	Privileged bool
 }
 
@@ -61,7 +62,11 @@ func DefaultOptions() Options {
 type Prober struct {
 	opts Options
 
+	// send does one probe. Replaced in tests.
+	send func(ctx context.Context, target netip.Addr, raw bool) (Result, error)
+
 	mu          sync.RWMutex
+	raw         bool
 	unavailable bool
 	checked     bool
 }
@@ -77,7 +82,9 @@ func New(opts Options) *Prober {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 3 * time.Second
 	}
-	return &Prober{opts: opts}
+	p := &Prober{opts: opts, raw: opts.Privileged}
+	p.send = p.ping
+	return p
 }
 
 // Available reports whether ICMP probing has been found to work. It is only
@@ -97,17 +104,38 @@ func (p *Prober) Checked() bool {
 
 // Probe pings a target.
 func (p *Prober) Probe(ctx context.Context, target netip.Addr) (Result, error) {
-	var res Result
-
-	p.mu.RLock()
-	skip := p.unavailable
-	p.mu.RUnlock()
-	if skip {
-		return res, ErrUnavailable
+	for {
+		p.mu.RLock()
+		raw, skip := p.raw, p.unavailable
+		p.mu.RUnlock()
+		if skip {
+			return Result{}, ErrUnavailable
+		}
+		res, err := p.send(ctx, target, raw)
+		p.mu.Lock()
+		if !isPermissionError(err) {
+			p.checked = p.checked || err == nil
+			p.mu.Unlock()
+			return res, err
+		}
+		// A socket that cannot be opened is about this computer and not about the device, so it
+		// is remembered, and the other devices do not find out again. Another probe may have
+		// gone on to the second kind of socket meanwhile; that one is not to be ruled out
+		// because the first failed here.
+		if p.raw == raw {
+			p.unavailable = !raw
+			p.checked = p.unavailable
+			p.raw = false
+		}
+		p.mu.Unlock()
 	}
+}
 
+// ping sends the packets of one probe and waits for the answers.
+func (p *Prober) ping(ctx context.Context, target netip.Addr, raw bool) (Result, error) {
+	var res Result
 	pinger := probing.New(target.String())
-	pinger.SetPrivileged(p.opts.Privileged)
+	pinger.SetPrivileged(raw)
 	pinger.Count = p.opts.Count
 	pinger.Interval = p.opts.Interval
 	pinger.Timeout = p.opts.Timeout
@@ -129,22 +157,9 @@ func (p *Prober) Probe(ctx context.Context, target netip.Addr) (Result, error) {
 		return res, runCtx.Err()
 	case err := <-done:
 		if err != nil {
-			// A socket-creation failure is environmental, not per-device: record it
-			// once so every subsequent device does not pay the same timeout.
-			if isPermissionError(err) {
-				p.mu.Lock()
-				p.unavailable = true
-				p.checked = true
-				p.mu.Unlock()
-				return res, ErrUnavailable
-			}
 			return res, err
 		}
 	}
-
-	p.mu.Lock()
-	p.checked = true
-	p.mu.Unlock()
 
 	st := pinger.Statistics()
 	res.Sent = st.PacketsSent
@@ -163,6 +178,11 @@ func isPermissionError(err error) bool {
 		return false
 	}
 	msg := err.Error()
+	// A firewall on this computer that blocks one address answers with the same words, but to
+	// the packet and not to the opening of the socket.
+	if containsFold(msg, "sendto") || containsFold(msg, "sendmsg") {
+		return false
+	}
 	for _, frag := range []string{
 		"operation not permitted",
 		"socket: permission denied",

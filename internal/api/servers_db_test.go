@@ -231,12 +231,27 @@ func TestPagesSayTheSameOnEveryServer(t *testing.T) {
 		t.Errorf("the second person that one server demands can be avoided on the other: %d %v", code, got)
 	}
 	e.as = "bob@example.com"
-	if code, got := e.ask(b, "POST", apply, ""); code != http.StatusAccepted {
-		t.Errorf("a change cannot be approved on a server that does not apply it: %d %v", code, got)
+	if code, got := e.ask(b, "POST", apply, ""); code != http.StatusAccepted || got["waiting"] != true {
+		t.Errorf("a change cannot be approved on a server that does not apply it, or it does not say that it waits for one: %d %v", code, got)
 	}
-	jobs, err := e.st.ClaimPushJobs(e.ctx, 5, "a")
+	waits := func() any {
+		_, got := e.ask(b, "GET", fmt.Sprintf("/push/jobs/%d", id), "")
+		_, all := e.ask(b, "GET", "/push/jobs?state=applying", "")
+		one, listed := got["job"].(map[string]any)["waiting"], all["jobs"].([]any)[0].(map[string]any)["waiting"]
+		if one != listed {
+			t.Errorf("the page of the change says %v and the list %v", one, listed)
+		}
+		return one
+	}
+	if waits() != true {
+		t.Error("nothing says that no server has taken up the change")
+	}
+	jobs, err := e.st.ClaimPushJobs(e.ctx, 5, "a", time.Hour)
 	if err != nil || len(jobs) != 1 || jobs[0].ID != id || jobs[0].State != model.PushJobApplying || jobs[0].ApprovedBy != e.as {
 		t.Errorf("nothing for the other server to take up: %+v, %v", jobs, err)
+	}
+	if waits() != nil {
+		t.Error("it still waits for a server after one has taken it up")
 	}
 	e.as = "ann@example.com"
 

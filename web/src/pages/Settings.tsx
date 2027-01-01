@@ -192,11 +192,10 @@ export function SettingsPage({ user }: { user: User }) {
             {poller && !poller.icmp_available && (
               <div style={{ marginTop: 14 }}>
                 <Banner tone="warn">
-                  ICMP probing is unavailable — raw sockets need elevated privileges.
-                  Reachability is being proved by SNMP alone, which is usually enough and
-                  is often more reliable, since many estates filter ICMP at the edge.
-                  To enable it, run the collector with the capability granted rather than
-                  as root.
+                  This server may not send pings, so it watches devices by SNMP alone. Devices
+                  without an SNMP credential are not watched at all, alert rules about loss and
+                  round-trip time never fire, and a rule about ping goes by whether the device
+                  answers over SNMP. To change that, give the program the capability cap_net_raw rather than running it as root.
                 </Banner>
               </div>
             )}

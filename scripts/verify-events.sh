@@ -347,11 +347,13 @@ ahead="$(sql "SELECT count(*) FROM events
   && ok "no event is filed ahead of when it was received" \
   || bad "${ahead} event(s) are stamped in the future — the year inference is wrong"
 
-# And the message is findable in the window a human would look in.
-req GET "/events?window=1h&q=new%20year%20message"
+# And the message is findable among the recent ones. In the first two days of January it is where
+# it says it is, on the last day of the year before, and otherwise at the moment it arrived. So the
+# window is three days, which is more than the two a sender's clock is believed for.
+req GET "/events?window=72h&q=new%20year%20message"
 expect "the December-dated message is queryable" 200
 has "new year message" \
-  && ok "it is visible in the last hour despite its December date" \
+  && ok "it is among the recent ones despite its December date" \
   || bad "a yearless December timestamp hid the message from the recent window"
 
 say "8. SNMP traps"

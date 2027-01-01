@@ -57,7 +57,9 @@ func (s *Store) UpsertInterfaces(ctx context.Context, deviceID, tenantID int64, 
 					name         = EXCLUDED.name,
 					alias        = EXCLUDED.alias,
 					description  = EXCLUDED.description,
-					iftype       = EXCLUDED.iftype,
+					-- 0 is no type. It means that this column was lost on the way, and
+					-- a port does not stop being a real one because of that.
+					iftype       = CASE WHEN EXCLUDED.iftype = 0 THEN interfaces.iftype ELSE EXCLUDED.iftype END,
 					phys_addr    = COALESCE(NULLIF(EXCLUDED.phys_addr,''), interfaces.phys_addr),
 					speed_bps    = EXCLUDED.speed_bps,
 					mtu          = EXCLUDED.mtu,

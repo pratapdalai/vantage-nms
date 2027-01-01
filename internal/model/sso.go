@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -180,6 +181,54 @@ func (p SSOProvider) Validate() error {
 // DecidesRoles reports whether the provider and not this product manages roles.
 func (p SSOProvider) DecidesRoles() bool { return len(p.RoleMap) > 0 }
 
+// MayShutOutAdmins reports whether with p, somebody can be turned away or lose the
+// administrator role whom the settings before let in with it. The other way round it says
+// whether p may let in an administrator whom those turned away.
+//
+// It is about what could happen to anybody and not to the people there are, since what the
+// provider would say about them now is not known. A new name or secret, one more group or one
+// more domain take nothing from anybody.
+func (p SSOProvider) MayShutOutAdmins(before SSOProvider) bool {
+	lost := func(old, now []string) bool {
+		return slices.ContainsFunc(old, func(s string) bool { return !slices.Contains(now, s) })
+	}
+	if !p.DecidesRoles() && len(p.AllowedDomains) == 0 {
+		return false // Nothing is asked of anybody who is known.
+	}
+	// What the provider sends depends on the scopes, and one more can change it as well.
+	if lost(before.Scopes, p.Scopes) || lost(p.Scopes, before.Scopes) {
+		return true
+	}
+	if p.DecidesRoles() {
+		if !before.DecidesRoles() || p.GroupsClaim != before.GroupsClaim ||
+			(before.DefaultRole == "admin" && p.DefaultRole != "admin") ||
+			lost(before.adminGroups(), p.adminGroups()) {
+			return true
+		}
+	}
+	return len(p.AllowedDomains) > 0 && (len(before.AllowedDomains) == 0 ||
+		lost(before.AllowedDomains, p.AllowedDomains) ||
+		p.EmailClaim != before.EmailClaim || (before.TrustEmail && !p.TrustEmail))
+}
+
+// OnlyCorrects reports whether p differs from before in nothing but what decides who is let in
+// and as what. That is all that somebody may change who was let in only to correct it: not where
+// the provider is, whether it is on, or who gets an account.
+func (p SSOProvider) OnlyCorrects(before SSOProvider) bool {
+	return p.ID == before.ID && p.Key == before.Key && p.Name == before.Name && p.Issuer == before.Issuer &&
+		p.ClientID == before.ClientID && p.Enabled == before.Enabled &&
+		p.CreateAccounts == before.CreateAccounts && p.SessionHours == before.SessionHours
+}
+
+func (p SSOProvider) adminGroups() (out []string) {
+	for _, g := range p.RoleMap {
+		if g.Role == "admin" {
+			out = append(out, g.Group)
+		}
+	}
+	return out
+}
+
 // RoleFor is the highest role any of the groups has, else the default. It is empty for
 // somebody who has none and is therefore not to be let in.
 //
@@ -227,6 +276,13 @@ type SSOPerson struct {
 	EmailTrusted bool
 	Name         string
 	Groups       []string
+	// GroupsErr is why the groups are not known, where the provider decides roles by them and
+	// sent something that cannot be read as a list. That is not the same as having none, which
+	// would take the role away from everybody.
+	GroupsErr error
+	// InfoErr is why the provider's user information could not be read, where something that is
+	// needed was not in the token.
+	InfoErr error
 }
 
 // NormalisePublicURL checks and tidies the address people reach this product at.

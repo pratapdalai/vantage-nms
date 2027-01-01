@@ -7,8 +7,10 @@ name: vantage
 
 services:
   db:
-    # TimescaleDB if you want it; swap for postgres:18-alpine and nothing breaks.
-    # The schema uses native declarative partitioning either way.
+    # TimescaleDB if you want it. Plain PostgreSQL works too, since the schema uses native
+    # declarative partitioning either way: postgres:16-alpine with the volume as it is below, or
+    # postgres:18-alpine with the volume at /var/lib/postgresql. Choose before the first start:
+    # what another major version or TimescaleDB has written has to be moved by dump and restore.
     image: timescale/timescaledb:2.17.2-pg16
     environment:
       POSTGRES_USER: vantage
@@ -49,7 +51,7 @@ services:
       # change with it: vantaged is then no longer on the network where the database is
       # called db, so publish 127.0.0.1:5432:5432 there and put 127.0.0.1 into
       # VANTAGE_DATABASE_URL. And it does not run as root, so have it listen for syslog and
-      # traps above port 1023 and send them there, or give it cap_net_bind_service.
+      # traps above port 1023, and send them there or redirect the usual ports to those.
       # - "514:514/udp"
       # - "162:162/udp"
       # - "2055:2055/udp"
@@ -63,7 +65,7 @@ services:
     # minutes unless told otherwise, and some more. It takes a few seconds when there is none.
     stop_grace_period: 12m
     cap_add:
-      - NET_RAW          # ICMP probing; the poller degrades to SNMP-only without it
+      - NET_RAW          # for pings; see the Dockerfile before taking it away
     restart: unless-stopped
 
 volumes:

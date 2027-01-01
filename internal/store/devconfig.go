@@ -41,7 +41,7 @@ func (s *Store) RedactionKey(ctx context.Context, tenantID int64, vlt *vault.Vau
 	if err == nil {
 		sec, err := vlt.Open(blob)
 		if err != nil {
-			return nil, fmt.Errorf("the key that secrets are masked with was sealed with a credential key that is not here; %s: %w", LostKeyRemedy, err)
+			return nil, Refusal(fmt.Sprintf("the key that secrets are masked with was sealed with a credential key that is not here; %s: %v", LostKeyRemedy, err))
 		}
 		return []byte(sec.Token), nil
 	}
@@ -76,7 +76,7 @@ func (s *Store) RedactionKey(ctx context.Context, tenantID int64, vlt *vault.Vau
 	}
 	sec, err := vlt.Open(stored)
 	if err != nil {
-		return nil, fmt.Errorf("open redaction key: %w", err)
+		return nil, Refusal(fmt.Sprintf("open redaction key: %v", err))
 	}
 	return []byte(sec.Token), nil
 }

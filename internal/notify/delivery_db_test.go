@@ -59,6 +59,7 @@ func newLab(t *testing.T) *lab {
 	l := &lab{Store: st, t: t, ctx: ctx, rx: rx, cfg: DefaultConfig()}
 	l.cfg.AllowPrivateTargets, l.cfg.AllowHosts = true, []string{"127.0.0.1"}
 	l.cfg.Tick = 20 * time.Millisecond
+	l.cfg.MaxAttempts = 5
 	l.enq = NewEnqueuer(st, l.cfg, quiet)
 	l.tenant = one[int64](l, `INSERT INTO tenants (name, slug) VALUES ('delivery lab', $1) RETURNING id`, fmt.Sprintf("delivery-%d", time.Now().UnixNano()))
 	t.Cleanup(func() { l.exec(`DELETE FROM tenants WHERE id = $1`, l.tenant) })
@@ -112,8 +113,8 @@ func (l *lab) alert(fire string) int64 {
 
 func (l *lab) fire(alert int64, state string) {
 	l.t.Helper()
-	l.exec(`INSERT INTO notify_outbox (tenant_id, channel_id, route_id, kind, alert_id, payload, state, created_at, sent_at, next_attempt_at)
-		VALUES ($1, $2, $3, 'alert.fire', $4, '{"kind":"alert.fire"}', $5, now() - interval '5 days',
+	l.exec(`INSERT INTO notify_outbox (tenant_id, channel_id, route_id, kind, alert_id, dedup_key, payload, state, created_at, sent_at, next_attempt_at)
+		VALUES ($1, $2, $3, 'alert.fire', $4, 'vantage-alert-' || $4::bigint, '{"kind":"alert.fire"}', $5, now() - interval '5 days',
 		        CASE WHEN $5 = 'sent' THEN now() - interval '5 days' END, now() + interval '1 hour')`,
 		l.tenant, l.channel, l.route, alert, state)
 }
@@ -210,6 +211,10 @@ func TestAResolveThatWasNeverRecordedIsSentLater(t *testing.T) {
 	})
 	add("announcement failed", none, "failed", l.resolve)
 	add("announcement dropped", none, "dropped", l.resolve)
+	add("announcement failed, and may have arrived", resolve, "failed", func(id int64) {
+		l.exec(`UPDATE notify_outbox SET sent_at = now() - interval '1 hour' WHERE alert_id = $1`, id)
+		l.resolve(id)
+	})
 	add("over long ago", none, "sent", func(id int64) {
 		l.exec(`UPDATE alerts SET state = 'resolved', resolved_at = now() - interval '3 hours' WHERE id = $1`, id)
 	})
@@ -233,8 +238,8 @@ func TestAResolveThatWasNeverRecordedIsSentLater(t *testing.T) {
 			}
 		}
 	}
-	if n := d.reconcile(l.ctx); n != 5 {
-		t.Errorf("queued %d messages, want 5", n)
+	if n := d.reconcile(l.ctx); n != 6 {
+		t.Errorf("queued %d messages, want 6", n)
 	}
 	verify()
 	if n := d.reconcile(l.ctx); n != 0 {
@@ -251,8 +256,8 @@ func TestAResolveThatWasNeverRecordedIsSentLater(t *testing.T) {
 
 	// And they are sent, with the name of the person who acknowledged.
 	l.dispatch(d)
-	if got := strings.Count(l.got(), "alert.resolve"); got != 5 {
-		t.Errorf("%d resolves were sent, want 5: %s", got, l.got())
+	if got := strings.Count(l.got(), "alert.resolve"); got != 6 {
+		t.Errorf("%d resolves were sent, want 6: %s", got, l.got())
 	}
 	var acks int
 	for _, r := range l.rx.Received() {
@@ -264,20 +269,43 @@ func TestAResolveThatWasNeverRecordedIsSentLater(t *testing.T) {
 		t.Errorf("%d acknowledgements were sent, want 1: %s", acks, l.got())
 	}
 	l.dispatch(d)
-	if n := l.rx.Count(); n != 6 {
-		t.Errorf("%d messages were sent, want 6: %s", n, l.got())
+	if n := l.rx.Count(); n != 7 {
+		t.Errorf("%d messages were sent, want 7: %s", n, l.got())
 	}
 }
 
+// page turns the lab's channel into one that pages somebody.
+func (l *lab) page(url string) {
+	l.t.Helper()
+	l.exec(`UPDATE notify_channels SET kind = 'pagerduty', config = jsonb_build_object('pagerduty_url', $2::text) WHERE id = $1`, l.channel, url)
+}
+
 func TestTheAlertsOfAnEditedRuleAreResolvedForThePagerToo(t *testing.T) {
-	l := newLab(t)
-	id := l.alert("sent")
-	if err := l.ResolveAlertsForRule(l.ctx, l.rule); err != nil {
-		t.Fatal(err)
-	}
-	l.dispatch(l.dispatcher("a"))
-	if got := l.got(); got != "alert.resolve" {
-		t.Errorf("sent %q for alert %d", got, id)
+	for _, c := range []struct {
+		fire, want string
+		pager      bool
+	}{
+		{fire: "sent", want: "alert.resolve@ops"},
+		{fire: "failed"},
+		{fire: "failed", pager: true, want: "alert.resolve@ops"}, // it may have the request
+		{fire: "dropped", pager: true},
+	} {
+		l := newLab(t)
+		if c.pager {
+			l.page(l.rx.URL())
+		}
+		id := l.alert(c.fire)
+		rule, err := l.GetAlertRule(l.ctx, l.tenant, l.rule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.SaveAlertRule(l.ctx, rule); err != nil {
+			t.Fatal(err)
+		}
+		l.dispatch(l.dispatcher("a"))
+		if got := l.rows(id); got != c.want || (l.rx.Count() == 1) != (c.want != "") {
+			t.Errorf("announcement %s, pager %v: recorded %q and sent %d, want %q", c.fire, c.pager, got, l.rx.Count(), c.want)
+		}
 	}
 }
 
@@ -417,6 +445,557 @@ func TestAMessageIsGivenUpByItsOwnCount(t *testing.T) {
 	}
 }
 
+// notify reports a change of an alert, as the engine and the pages do.
+func (l *lab) notify(kind model.NotifyKind, id int64) {
+	l.t.Helper()
+	s, err := l.AlertForNotify(l.ctx, l.tenant, id)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.enq.NotifyAlert(l.ctx, kind, s.Alert, s.Device, nil, "r", "")
+}
+
+func TestNobodyHearsTheEndOfWhatTheyWereNotTold(t *testing.T) {
+	l := newLab(t)
+	pager := one[int64](l, `INSERT INTO notify_channels (tenant_id, name, kind) VALUES ($1, 'pager', 'pagerduty') RETURNING id`, l.tenant)
+	for _, c := range []struct {
+		what, fire, route string
+		channel           int64
+		maybe, told       bool
+	}{
+		{what: "announced", fire: "sent", told: true},
+		{what: "about to be announced", fire: "pending", told: true},
+		{what: "firing since before there was a route"},
+		{what: "announcement failed", fire: "failed"},
+		{what: "announcement dropped", fire: "dropped"},
+		{what: "a route that asks for endings alone", route: "on_fire = false, on_incident = false", told: true},
+		{what: "a route that asks for incidents alone", route: "on_fire = false"},
+		{what: "a route that announced it, and asks for incidents alone since", fire: "sent", route: "on_fire = false", told: true},
+		{what: "a message that failed and may have arrived", fire: "failed", route: "name = 'ops'", maybe: true, told: true},
+		{what: "announced to a channel the route no longer has", fire: "sent", channel: pager},
+		{what: "a pager that may have the request that failed", fire: "failed", route: "channel_id = (SELECT max(id) FROM notify_channels WHERE kind = 'pagerduty')", channel: pager, told: true},
+		{what: "a pager that was sent nothing", fire: "dropped", route: "channel_id = (SELECT max(id) FROM notify_channels WHERE kind = 'pagerduty')", channel: pager},
+	} {
+		l.exec(`UPDATE notify_routes SET on_fire = true, on_incident = true, channel_id = $2 WHERE id = $1`, l.route, l.channel)
+		if c.route != "" {
+			l.exec(`UPDATE notify_routes SET `+c.route+` WHERE id = $1`, l.route)
+		}
+		id := l.alert(c.fire)
+		if c.channel != 0 {
+			l.exec(`UPDATE notify_outbox SET channel_id = $2 WHERE alert_id = $1`, id, c.channel)
+		}
+		if c.maybe {
+			l.exec(`UPDATE notify_outbox SET sent_at = now() WHERE alert_id = $1`, id)
+		}
+		if err := l.AckAlert(l.ctx, l.tenant, id, "asha@example.net"); err != nil {
+			t.Fatal(err)
+		}
+		l.notify(model.NotifyAlertAck, id)
+		l.resolve(id)
+		l.notify(model.NotifyAlertResolve, id)
+		want := ""
+		if c.told {
+			want = "alert.ack@ops alert.resolve@ops"
+		}
+		if got := l.rows(id); got != want {
+			t.Errorf("%s: recorded %q, want %q", c.what, got, want)
+		}
+	}
+	l.exec(`UPDATE notify_routes SET on_fire = true, on_incident = true, channel_id = $2 WHERE id = $1`, l.route, l.channel)
+
+	for _, told := range []bool{false, true} {
+		inc, _, err := l.OpenIncident(l.ctx, model.Incident{TenantID: l.tenant, Title: fmt.Sprint(told), Severity: model.SevCritical})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if told {
+			l.enq.NotifyIncident(l.ctx, model.NotifyIncidentOpen, inc)
+		}
+		l.enq.NotifyIncident(l.ctx, model.NotifyIncidentResolve, inc)
+		if got := one[bool](l, `SELECT EXISTS (SELECT 1 FROM notify_outbox WHERE incident_id = $1 AND kind = 'incident.resolve')`, inc.ID); got != told {
+			t.Errorf("the end of an incident is recorded: %v, and its beginning: %v", got, told)
+		}
+	}
+}
+
+// The end can be recorded while the announcement is still being tried.
+func TestWhatFollowsUpOnAnAnnouncementThatFailedIsDropped(t *testing.T) {
+	for what, c := range map[string]struct {
+		pager     bool
+		behaviour notifysim.Behaviour
+		want      string
+	}{
+		"refused":              {behaviour: notifysim.Behaviour{Status: 503}, want: "failed dropped"},
+		"refused, to a pager":  {behaviour: notifysim.Behaviour{Status: 503}, pager: true, want: "failed pending"},
+		"taken and unanswered": {behaviour: notifysim.Behaviour{Delay: 5 * time.Minute}, want: "failed pending"},
+	} {
+		l := newLab(t)
+		l.rx.SetBehaviour(c.behaviour)
+		if c.behaviour.Delay > 0 {
+			l.cfg.HTTPTimeout = 2 * time.Second
+		}
+		if c.pager {
+			l.page(l.rx.URL())
+		}
+		id, other := l.alert("pending"), l.alert("sent")
+		for _, a := range []int64{id, other} {
+			l.resolve(a)
+			l.notify(model.NotifyAlertResolve, a)
+		}
+		l.exec(`UPDATE notify_outbox SET next_attempt_at = now(), attempts = 4 WHERE alert_id = $1 AND kind = 'alert.fire'`, id)
+		l.exec(`UPDATE notify_outbox SET next_attempt_at = now() + interval '1 hour' WHERE tenant_id = $1 AND kind = 'alert.resolve'`, l.tenant)
+		l.dispatch(l.dispatcher("a"))
+		states := func(id int64) string {
+			return one[string](l, `SELECT string_agg(state, ' ' ORDER BY id) FROM notify_outbox WHERE alert_id = $1`, id)
+		}
+		if got := states(id); got != c.want {
+			t.Errorf("%s: the announcement and the resolve are %q, want %q", what, got, c.want)
+		}
+		if got := states(other); got != "sent pending" {
+			t.Errorf("%s: the resolve of another alert is %q", what, got)
+		}
+	}
+}
+
+// An acknowledgement that is late must not have the last word about an alert that is over.
+func TestAnAcknowledgementIsNotSentAfterTheEnd(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		l := newLab(t)
+		d := l.dispatcher("a")
+		id := l.alert("sent")
+		if err := l.AckAlert(l.ctx, l.tenant, id, "asha@example.net"); err != nil {
+			t.Fatal(err)
+		}
+		l.notify(model.NotifyAlertAck, id)
+		l.rx.SetBehaviour(notifysim.Behaviour{Status: 503, FailTimes: 1})
+		l.dispatch(d) // fails, and is due again in half a minute
+		if deleted {
+			if err := l.DeleteAlertRule(l.ctx, l.tenant, l.rule, l.enq.LastWord(l.ctx, l.tenant, "", "")); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			l.resolve(id)
+			l.notify(model.NotifyAlertResolve, id)
+		}
+		l.dispatch(d)
+		l.exec(`UPDATE notify_outbox SET next_attempt_at = now() WHERE tenant_id = $1`, l.tenant)
+		l.dispatch(d)
+		if got := l.got(); got != "alert.ack alert.resolve" {
+			t.Errorf("deleted %v: sent %q", deleted, got)
+		}
+		if got := one[string](l, `SELECT string_agg(state, ' ' ORDER BY id) FROM notify_outbox WHERE tenant_id = $1`, l.tenant); got != "sent dropped sent" {
+			t.Errorf("deleted %v: recorded %q", deleted, got)
+		}
+	}
+}
+
+// A channel is switched off to correct it, and on again.
+func TestAChannelThatWasSwitchedOffIsToldWhatIsStillTrue(t *testing.T) {
+	l := newLab(t)
+	d := l.dispatcher("a")
+	enable := func(on bool) {
+		t.Helper()
+		l.exec(`UPDATE notify_channels SET enabled = $2 WHERE id = $1`, l.channel, on)
+		l.dispatch(d)
+	}
+	firing, over, told, before, partly := l.alert("pending"), l.alert("pending"), l.alert("sent"), l.alert("sent"), l.alert("pending")
+	l.exec(`UPDATE alerts SET starts_at = now(), fired_at = now() WHERE tenant_id = $1`, l.tenant)
+	l.resolve(told)
+	l.notify(model.NotifyAlertResolve, told)
+	l.exec(`UPDATE notify_outbox SET next_attempt_at = now() + interval '1 hour' WHERE tenant_id = $1 AND kind = 'alert.resolve'`, l.tenant)
+	l.exec(`UPDATE notify_outbox SET retry_to = '{b@example.net}', sent_at = now() WHERE alert_id = $1`, partly)
+	l.exec(`INSERT INTO notify_outbox (tenant_id, channel_id, kind, payload, next_attempt_at) VALUES ($1, $2, 'test', '{}', now() + interval '1 hour')`, l.tenant, l.channel)
+
+	enable(false)
+	if got := one[string](l, `SELECT string_agg(kind || ' ' || state, ', ' ORDER BY id) FROM notify_outbox WHERE tenant_id = $1`, l.tenant); got != "alert.fire sent, alert.fire sent, alert.fire sent, test dropped" {
+		t.Errorf("while the channel is off there is %q", got)
+	}
+	l.resolve(over)
+	l.resolve(before)
+	enable(true)
+	for _, c := range []struct {
+		what  string
+		alert int64
+		want  string
+	}{
+		{"was to be announced and is still firing", firing, "alert.fire sent"},
+		{"was to be announced and is over", over, ""},
+		{"was announced, and its end was to be told", told, "alert.fire sent, alert.resolve sent"},
+		{"was announced, and ended while the channel was off", before, "alert.fire sent, alert.resolve sent"},
+		{"was announced to all but one recipient", partly, "alert.fire sent"},
+	} {
+		if got := l.all(c.alert); got != c.want {
+			t.Errorf("%s: %q, want %q", c.what, got, c.want)
+		}
+	}
+}
+
+// The far end was given an announcement and did not answer, and then the channel was switched off.
+func TestAnAnnouncementThatMayHaveArrivedOutlivesTheSwitch(t *testing.T) {
+	for _, c := range []struct{ kind, tried string }{
+		{"webhook", `attempts = 1, sent_at = now()`},
+		{"pagerduty", `attempts = 1`}, // tried, and the answer was an error
+	} {
+		l := newLab(t)
+		d := l.dispatcher("a")
+		if c.kind == "pagerduty" {
+			l.exec(`UPDATE notify_channels SET kind = 'pagerduty', config = jsonb_build_object('pagerduty_url', $2::text) WHERE id = $1`, l.channel, l.rx.URL())
+		}
+		enable := func(on bool) {
+			t.Helper()
+			l.exec(`UPDATE notify_channels SET enabled = $2 WHERE id = $1`, l.channel, on)
+			l.exec(`UPDATE notify_outbox SET next_attempt_at = now() WHERE tenant_id = $1`, l.tenant)
+			l.dispatch(d)
+		}
+		ends, goesOn := l.alert("pending"), l.alert("pending")
+		l.exec(`UPDATE alerts SET starts_at = now(), fired_at = now() WHERE tenant_id = $1`, l.tenant)
+		l.exec(`UPDATE notify_outbox SET `+c.tried+` WHERE tenant_id = $1`, l.tenant)
+		enable(false)
+		if got := l.all(ends) + ", " + l.all(goesOn); got != "alert.fire pending, alert.fire pending" {
+			t.Errorf("%s: while both are firing there is %q", c.kind, got)
+		}
+		l.resolve(ends)
+		l.dispatch(d)
+		if got := l.all(ends); got != "alert.fire failed" {
+			t.Errorf("%s: of the one that has ended there is %q", c.kind, got)
+		}
+		if n := l.rx.Count(); n != 0 {
+			t.Fatalf("%s: %d messages were sent to a channel that is off", c.kind, n)
+		}
+		enable(true)
+		l.dispatch(d)
+		if got := l.all(ends); got != "alert.fire failed, alert.resolve sent" {
+			t.Errorf("%s: the one that ended meanwhile: %q", c.kind, got)
+		}
+		if got := l.all(goesOn); got != "alert.fire sent" {
+			t.Errorf("%s: the one that goes on: %q", c.kind, got)
+		}
+		if n := l.rx.Count(); n != 2 {
+			t.Errorf("%s: %d messages were sent, want 2", c.kind, n)
+		}
+	}
+}
+
+// What is on its way when the channel is switched off is recorded for what it was, and what has
+// not been sent by then is not sent.
+func TestSwitchingAChannelOffDuringADelivery(t *testing.T) {
+	l := newLab(t)
+	l.due(2)
+	items, err := l.ClaimDue(l.ctx, l.tenant, l.channel, 10, "a")
+	if err != nil || len(items) != 2 {
+		t.Fatal(len(items), err)
+	}
+	l.exec(`UPDATE notify_channels SET enabled = false WHERE id = $1`, l.channel)
+	if n, err := l.DropForDisabledChannels(l.ctx, l.tenant); n != 0 || err != nil {
+		t.Errorf("%d messages were taken from whoever delivers them, %v", n, err)
+	}
+	if err := l.MarkSent(l.ctx, []int64{items[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := l.KeepClaims(l.ctx, []int64{items[1].ID}, "a"); len(kept) != 0 || err != nil {
+		t.Errorf("%v, %v", kept, err)
+	}
+	if n, err := l.DropForDisabledChannels(l.ctx, l.tenant); n != 1 || err != nil {
+		t.Errorf("%d messages were given up, want 1, %v", n, err)
+	}
+	if got := l.outbox(); got != "sent 1 " {
+		t.Errorf("%q is left", got)
+	}
+}
+
+func TestAnAlertThatWasWithheldForHoursIsNewsWhenItFires(t *testing.T) {
+	l := newLab(t)
+	const ago = `now() - interval '4 hours'`
+	var ids [3]int64
+	for i, was := range []string{
+		`state = 'suppressed', fired_at = NULL`,   // fires now for the first time
+		`state = 'suppressed', fired_at = ` + ago, // and this one again
+		`state = 'firing', fired_at = ` + ago,     // and this has been going on all the time
+	} {
+		ids[i] = l.alert("")
+		l.exec(`UPDATE alerts SET starts_at = `+ago+`, `+was+` WHERE id = $1`, ids[i])
+		if err := l.RefreshAlert(l.ctx, ids[i], 1, model.AlertFiring, model.SuppressNone, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.dispatcher("a").reconcile(l.ctx)
+	if a, b, c := l.all(ids[0]), l.all(ids[1]), l.all(ids[2]); a != "alert.fire pending" || b != a || c != "" {
+		t.Errorf("recorded %q for one that fires for the first time, %q for one that fires again and %q for an old one", a, b, c)
+	}
+}
+
+func TestWhoWasToldIsRememberedForAsLongAsTheAlertIsOpen(t *testing.T) {
+	l := newLab(t)
+	open, over, gone := l.alert("sent"), l.alert("sent"), l.alert("sent")
+	l.resolve(over)
+	l.exec(`DELETE FROM alerts WHERE id = $1`, gone)
+	inc, _, err := l.OpenIncident(l.ctx, model.Incident{TenantID: l.tenant, Title: "open", Severity: model.SevCritical})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.enq.NotifyIncident(l.ctx, model.NotifyIncidentOpen, inc)
+	l.exec(`UPDATE notify_outbox SET state = 'sent', sent_at = now(), created_at = now() - interval '100 years' WHERE tenant_id = $1`, l.tenant)
+	if _, err := l.PruneNotifications(l.ctx, 99*365*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := one[string](l, `SELECT string_agg(dedup_key, ' ' ORDER BY id) FROM notify_outbox WHERE tenant_id = $1`, l.tenant),
+		fmt.Sprintf("vantage-alert-%d vantage-incident-%d", open, inc.ID); got != want {
+		t.Errorf("kept %q, want %q", got, want)
+	}
+}
+
+// Where each route is for a few devices, nearly every pair of a route and an alert is one that
+// nobody wants.
+func TestTheSweepIsNotFilledByWhatNoRouteWants(t *testing.T) {
+	l := newLab(t)
+	const sites, alerts = 10, 25
+	scoped := func(selector string) int64 {
+		id := l.addRoute(selector, l.channel)
+		l.exec(`UPDATE notify_routes SET selector = $2 WHERE id = $1`, id, selector)
+		return id
+	}
+	l.exec(`UPDATE notify_routes SET selector = jsonb_build_object('device_ids', jsonb_build_array($2::bigint)) WHERE id = $1`, l.route, l.device)
+	for i := range sites {
+		scoped(fmt.Sprintf(`{"device_ids":[%d]}`, 1<<40+i))
+	}
+	for range alerts {
+		l.alert("sent")
+	}
+	l.exec(`UPDATE alerts SET starts_at = now() - interval '1 hour', fired_at = now() - interval '1 hour' WHERE tenant_id = $1`, l.tenant)
+
+	l.device = one[int64](l, `INSERT INTO devices (tenant_id, hostname, mgmt_ip, labels) VALUES ($1, 'r2', '10.0.0.2', '{"team":"night"}') RETURNING id`, l.tenant)
+	last := l.alert("")
+	l.exec(`UPDATE alerts SET starts_at = now(), fired_at = now() WHERE id = $1`, last)
+	want := scoped(`{"labels":{"team":"night"}}`)
+
+	got, err := l.UnnotifiedFiringAlerts(l.ctx, l.tenant, 2*time.Hour, sites)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != (store.PendingNotification{RouteID: want, Kind: model.NotifyAlertFire, AlertID: last}) {
+		t.Errorf("found %+v, want alert %d for route %d", got, last, want)
+	}
+	if n := l.dispatcher("a").reconcile(l.ctx); n != 1 {
+		t.Errorf("%d messages were queued, want 1", n)
+	}
+
+	// What is wanted counts, the most severe first.
+	l.exec(`DELETE FROM notify_outbox WHERE tenant_id = $1`, l.tenant)
+	l.exec(`UPDATE alerts SET severity = 'critical' WHERE id = $1`, last)
+	got, err = l.UnnotifiedFiringAlerts(l.ctx, l.tenant, 2*time.Hour, sites)
+	if err != nil || len(got) != sites || got[0].AlertID != last {
+		t.Errorf("%d found, want %d, with alert %d first: %+v, %v", len(got), sites, last, got, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Endpoints that do not answer
+// ---------------------------------------------------------------------------
+
+// queue has n messages of their own for a new route and channel at url.
+func (l *lab) queue(name, url string, n int) (channel int64) {
+	l.t.Helper()
+	was, wasRoute := l.channel, l.route
+	defer func() { l.channel, l.route = was, wasRoute }()
+	l.channel = l.addChannel(name)
+	l.exec(`UPDATE notify_channels SET config = jsonb_build_object('url', $2::text) WHERE id = $1`, l.channel, url)
+	l.route = l.addRoute(name, l.channel)
+	for range n {
+		l.alert("pending")
+	}
+	l.exec(`UPDATE notify_outbox SET next_attempt_at = now() WHERE channel_id = $1`, l.channel)
+	return l.channel
+}
+
+// of lists the states of a channel's messages.
+func (l *lab) of(channel int64) string {
+	l.t.Helper()
+	return one[string](l, `SELECT string_agg(state || ' ' || attempts || ' ' || claimed_by, ',' ORDER BY id) FROM notify_outbox WHERE channel_id = $1`, channel)
+}
+
+func TestAnEndpointThatDoesNotAnswerHoldsUpNobodyElse(t *testing.T) {
+	l := newLab(t)
+	silent, err := notifysim.NewReceiver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	silent.SetBehaviour(notifysim.Behaviour{Delay: 5 * time.Minute})
+	l.cfg.HTTPTimeout = time.Hour
+	l.cfg.StaleClaimAfter = 0 // anything that nobody is busy with counts as left behind
+	l.exec(`UPDATE notify_routes SET enabled = false WHERE id = $1`, l.route)
+	stuck := l.queue("stuck", silent.URL(), 3)
+	l.queue("first", l.rx.URL(), 1)
+
+	d := l.dispatcher("a")
+	d.sendFor = 100 * time.Millisecond
+	stop := l.start(d)
+	eventually(t, "both have a message", func() bool { return silent.Count() == 1 && l.rx.Count() == 1 })
+	l.queue("second", l.rx.URL(), 1)
+	eventually(t, "an alert that comes later is told while the first endpoint is still waited for", func() bool { return l.rx.Count() == 2 })
+	// Several cycles have passed, and took nothing from the one that is still at it.
+	if got := l.of(stuck); got != "pending 0 a,pending 0 a,pending 0 a" || silent.Count() != 1 {
+		t.Errorf("%d requests to the endpoint that does not answer, whose messages are %q", silent.Count(), got)
+	}
+	stop()
+	if got := l.of(stuck); got != "pending 0 ,pending 0 ,pending 0 " {
+		t.Errorf("after the stop its messages are %q, want them left for others", got)
+	}
+}
+
+func TestAnEndpointThatCannotBeReachedIsTriedOnceInACycle(t *testing.T) {
+	l := newLab(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	// With the end of the first alert, which has to wait for its announcement and is not tried.
+	l.exec(`UPDATE notify_routes SET enabled = false WHERE id = $1`, l.route)
+	gone := l.queue("gone", "http://"+ln.Addr().String(), 3)
+	first := one[int64](l, `SELECT min(alert_id) FROM notify_outbox WHERE channel_id = $1`, gone)
+	l.resolve(first)
+	l.notify(model.NotifyAlertResolve, first)
+	l.exec(`UPDATE notify_outbox SET attempts = 4 WHERE id = (SELECT max(id) FROM notify_outbox WHERE channel_id = $1 AND kind = 'alert.fire')`, gone)
+
+	rep := l.dispatch(l.dispatcher("a"))
+	if rep.Messages != 1 || rep.Claimed != 4 {
+		t.Errorf("%d requests for %d messages, want 1 for 4", rep.Messages, rep.Claimed)
+	}
+	if got := l.of(gone); got != "pending 1 ,pending 1 ,failed 5 ,pending 0 " {
+		t.Errorf("the messages are %q", got)
+	}
+	if n := one[int](l, `SELECT count(*) FROM notify_outbox WHERE channel_id = $1 AND kind = 'alert.fire' AND last_error LIKE '%dial tcp%'`, gone); n != 3 {
+		t.Errorf("%d messages say why they were not delivered, want 3", n)
+	}
+	// All of it can be read in the delivery log, and it was one failure.
+	if got := l.log(gone); got != "retrying 1 , failed 1 gave up, retrying 1 not tried" {
+		t.Errorf("the delivery log has %q", got)
+	}
+	if n := one[int](l, `SELECT consec_failures FROM notify_channels WHERE id = $1`, gone); n != 1 {
+		t.Errorf("%d consecutive failures for one connection that was refused", n)
+	}
+}
+
+// log lists the attempts of a channel: what came of them, with how many messages, and whether
+// they were attempts at all.
+func (l *lab) log(channel int64) string {
+	l.t.Helper()
+	return one[string](l, `SELECT string_agg(outcome || ' ' || batched || ' ' || COALESCE(substring(error FROM '^(gave up|not tried)'), ''), ', ' ORDER BY id) FROM notify_deliveries WHERE channel_id = $1`, channel)
+}
+
+func TestAPageThatIsLostCanBeFoundByItsName(t *testing.T) {
+	l := newLab(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	l.page("http://" + ln.Addr().String())
+	l.due(2)
+	l.exec(`UPDATE notify_outbox SET attempts = 4, payload = payload || jsonb_build_object('title', 'Page ' || alert_id) WHERE tenant_id = $1`, l.tenant)
+	l.dispatch(l.dispatcher("a"))
+	if n := one[int](l, `SELECT count(*) FROM notify_outbox o JOIN notify_deliveries d ON d.outbox_id = o.id
+		WHERE o.tenant_id = $1 AND o.state = 'failed' AND d.outcome = 'failed' AND d.error LIKE '%Page ' || o.alert_id`, l.tenant); n != 2 {
+		t.Errorf("%d of 2 lost pages are named in the delivery log: %s", n, l.log(l.channel))
+	}
+}
+
+func TestWhatHasNoLimitHasTheUsual(t *testing.T) {
+	if n := (Config{}).attempts(); n != DefaultConfig().MaxAttempts || n == 0 {
+		t.Errorf("%d attempts", n)
+	}
+	s := senders(Config{}, Guard{})
+	if s[model.ChannelEmail].(emailSender).timeout <= 0 || s[model.ChannelPagerDuty].(pagerDutySender).timeout <= 0 {
+		t.Error("an endpoint that never answers is waited for without end")
+	}
+}
+
+// A relay is slow for all the channels that use it, and there can be more of them than places.
+func TestSlowMailServersDoNotHoldUpAPage(t *testing.T) {
+	l := newLab(t)
+	l.cfg.Workers = 1
+	l.cfg.SMTPTimeout = time.Hour
+	asked := make(chan struct{}, 100)
+	at := mailServer(t, func(string) string { asked <- struct{}{}; return silence })
+	d := l.dispatcher("a")
+	d.sendFor = 100 * time.Millisecond
+	l.exec(`UPDATE notify_routes SET enabled = false WHERE id = $1`, l.route)
+	for _, name := range []string{"mail 1", "mail 2"} {
+		l.exec(`UPDATE notify_channels SET kind = 'email', config = $2 WHERE id = $1`, l.queue(name, "", 1), mailConfig(at.Port, "a@example.net"))
+	}
+	pager := l.queue("pager", "", 1)
+	l.exec(`UPDATE notify_channels SET kind = 'pagerduty', config = jsonb_build_object('pagerduty_url', $2::text) WHERE id = $1`, pager, l.rx.URL())
+	l.exec(`UPDATE notify_outbox SET next_attempt_at = now() + interval '1 hour' WHERE channel_id = $1`, pager)
+	l.start(d)
+	select {
+	case <-asked:
+	case <-time.After(30 * time.Second):
+		t.Fatal("no mail was begun")
+	}
+	l.exec(`UPDATE notify_outbox SET next_attempt_at = now() WHERE channel_id = $1`, pager)
+	eventually(t, "the page goes out while every place for mail is taken", func() bool { return l.rx.Count() == 1 })
+}
+
+func TestTheDatabaseComingBackIsAllThatAPageWaitsFor(t *testing.T) {
+	l := newLab(t)
+	name := fmt.Sprintf("refuse_renewal_%d", l.tenant)
+	l.exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'not now' USING ERRCODE = '25006'; END $$`, name))
+	l.exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE UPDATE ON notify_outbox FOR EACH ROW
+		WHEN (NEW.tenant_id = %d AND OLD.claimed_by = 'a' AND NEW.claimed_by = 'a') EXECUTE FUNCTION %s()`, name, l.tenant, name))
+	comesBack := sync.OnceFunc(func() { l.exec(fmt.Sprintf(`DROP FUNCTION %s CASCADE`, name)) })
+	t.Cleanup(comesBack)
+	l.due(3)
+	d := l.dispatcher("a")
+	l.dispatch(d)
+	if got := l.outbox(); got != "pending 0 a,pending 0 a,pending 0 a" {
+		t.Fatalf("the messages are %q, want them claimed and not sent", got)
+	}
+	comesBack()
+	l.dispatch(d)
+	if got := l.outbox(); got != "sent 1 ,sent 1 ,sent 1 " {
+		t.Errorf("with the database back the messages are %q", got)
+	}
+}
+
+func TestASlowEndpointLetsOthersHaveTheirTurn(t *testing.T) {
+	l := newLab(t)
+	l.due(3)
+	d := l.dispatcher("a")
+	d.turnFor = 0
+	for _, want := range []string{"sent 1 ,pending 0 ,pending 0 ", "sent 1 ,sent 1 ,pending 0 ", "sent 1 ,sent 1 ,sent 1 "} {
+		l.dispatch(d)
+		if got := l.outbox(); got != want {
+			t.Fatalf("the messages are %q, want %q", got, want)
+		}
+	}
+}
+
+func TestOnlyWhatWasNeverSeenCountsAsUnreached(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := Target{Kind: model.ChannelWebhook, Config: model.ChannelConfig{URL: "http://" + ln.Addr().String()}}
+	send := func() Result {
+		return webhookSender{guard: testGuard(), timeout: 5 * time.Second}.Send(t.Context(), hook, []model.Notification{sampleAlert(model.SevMajor, "x")})
+	}
+	go func() {
+		if conn, err := ln.Accept(); err == nil {
+			_, _ = conn.Read(make([]byte, 1))
+			conn.Close()
+		}
+	}()
+	if r := send(); r.Unreached || !r.Retryable {
+		t.Errorf("an endpoint that took the request and hung up: %+v", r)
+	}
+	ln.Close()
+	if r := send(); !r.Unreached || !r.Retryable {
+		t.Errorf("an endpoint that is not there: %+v", r)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Stopping
 // ---------------------------------------------------------------------------
@@ -514,6 +1093,44 @@ func TestADeliveryIsRecordedAlthoughTheDatabaseFailsRightAfterIt(t *testing.T) {
 	stop()
 	if got := l.outbox(); l.rx.Count() != 1 || got != "sent 1 " {
 		t.Errorf("%d messages sent, recorded as %q", l.rx.Count(), got)
+	}
+}
+
+func TestADeliveryThatIsNotedWhileOthersAreRecordedIsKept(t *testing.T) {
+	l := newLab(t)
+	l.due(2)
+	ids := one[[]int64](l, `SELECT array_agg(id ORDER BY id) FROM notify_outbox WHERE tenant_id = $1`, l.tenant)
+	d := l.dispatcher("a")
+	d.unrecorded = []delivery{{ids: ids[:1]}}
+
+	// Recording waits for this row, and meanwhile another channel's delivery cannot be recorded.
+	tx, err := l.Pool().Begin(l.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(l.ctx) }()
+	if _, err := tx.Exec(l.ctx, `SELECT 1 FROM notify_outbox WHERE id = $1 FOR UPDATE`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.recordDelivered(l.ctx) }()
+	eventually(t, "the recording waits", func() bool {
+		return one[bool](l, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%notify_outbox%')`)
+	})
+	d.mu.Lock()
+	d.unrecorded = append(d.unrecorded, delivery{ids: ids[1:]})
+	d.mu.Unlock()
+	if err := tx.Commit(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recordDelivered(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.outbox(); got != "sent 1 ,sent 1 " {
+		t.Errorf("the messages are %q, want both recorded as sent", got)
 	}
 }
 

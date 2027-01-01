@@ -233,6 +233,7 @@ func TestAWriteUnderALostLeaseIsRefused(t *testing.T) {
 	l := newLab(t)
 	dev := one[int64](l, `INSERT INTO devices (tenant_id, hostname, mgmt_ip) VALUES ($1, 'r1', '10.0.0.1') RETURNING id`, l.tenant)
 	rule := one[int64](l, `INSERT INTO alert_rules (tenant_id, name, target_kind, metric, comparison, threshold) VALUES ($1, 'r' || clock_timestamp(), 'device', 'm', 'gt', 1) RETURNING id`, l.tenant)
+	asOf := one[time.Time](l, `SELECT updated_at FROM alert_rules WHERE id = $1`, rule)
 	old, ok, err := l.AcquireLease(l.ctx, "alerting", "a", time.Minute)
 	if err != nil || !ok {
 		t.Fatal(ok, err)
@@ -242,7 +243,7 @@ func TestAWriteUnderALostLeaseIsRefused(t *testing.T) {
 	}
 	insert := func(lease store.Lease, fp string) (model.Alert, error) {
 		return l.InsertAlert(store.WithLease(l.ctx, lease), model.Alert{TenantID: l.tenant, RuleID: rule, DeviceID: dev, Fingerprint: fp,
-			Severity: model.SevMajor, State: model.AlertFiring, StartsAt: time.Now(), LastSeenAt: time.Now()})
+			Severity: model.SevMajor, State: model.AlertFiring, StartsAt: time.Now(), LastSeenAt: time.Now()}, asOf)
 	}
 	alert, err := insert(old, "one")
 	if err != nil || alert.ID == 0 {
@@ -486,12 +487,12 @@ func TestWorkOfAServerThatIsGone(t *testing.T) {
 
 		dev := one[int64](l, `INSERT INTO devices (tenant_id, hostname, mgmt_ip) VALUES ($1, 'push', '10.8.0.1') RETURNING id`, l.tenant)
 		task := one[int64](l, `INSERT INTO config_push_tasks (job_id, tenant_id, device_id, seq, hostname, platform, state) VALUES ($1,$2,$3,1,'push','x','planned') RETURNING id`, applying, l.tenant, dev)
-		if err := l.StartPushTask(l.ctx, task, "lost/1"); !errors.Is(err, store.ErrPushClaimLost) {
+		if err := l.StartPushTask(l.ctx, task, "lost/1", time.Hour); !errors.Is(err, store.ErrPushClaimLost) {
 			t.Errorf("a server that has lost the job may begin on a device: %v", err)
 		}
 		l.exec(`UPDATE config_push_jobs SET claimed_by = 'live/1' WHERE id = $1`, applying)
 		for range 2 { // the first answer may have been lost
-			if err := l.StartPushTask(l.ctx, task, "live/1"); err != nil {
+			if err := l.StartPushTask(l.ctx, task, "live/1", time.Hour); err != nil {
 				t.Errorf("the server that has the job may not begin: %v", err)
 			}
 		}
@@ -506,7 +507,7 @@ func TestWorkOfAServerThatIsGone(t *testing.T) {
 		}
 		l.exec(`UPDATE config_push_tasks SET state = 'planned' WHERE id = $1`, task)
 		l.exec(`UPDATE config_push_jobs SET state = 'cancelled' WHERE id = $1`, applying)
-		if err := l.StartPushTask(l.ctx, task, "live/1"); !errors.Is(err, store.ErrPushClaimLost) {
+		if err := l.StartPushTask(l.ctx, task, "live/1", time.Hour); !errors.Is(err, store.ErrPushClaimLost) {
 			t.Errorf("a device of a cancelled job may be begun on: %v", err)
 		}
 
@@ -560,7 +561,7 @@ func TestWorkOfAServerThatIsGone(t *testing.T) {
 			t.Error(s)
 		}
 		claimed := func() (ids []int64) {
-			jobs, err := l.ClaimPushJobs(l.ctx, 9, "live/1")
+			jobs, err := l.ClaimPushEndings(l.ctx, 9, "live/1", time.Hour, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -636,13 +637,19 @@ func TestWorkOfAServerThatIsGone(t *testing.T) {
 		if r := recover(); r.PlansGivenUp != 0 {
 			t.Errorf("given up although there is a server that will take it: %+v", r)
 		}
-		l.exec(`DELETE FROM cluster_nodes WHERE id = 'push/1'`)
+		// It is only being restarted, perhaps.
+		l.exec(`UPDATE cluster_nodes SET stopped_at = now() - interval '14 minutes', last_seen_at = now() - interval '14 minutes' WHERE id = 'push/1'`)
+		if r := recover(); r.PlansGivenUp != 0 {
+			t.Errorf("given up minutes after the server that would take it was stopped: %+v", r)
+		}
+		l.exec(`UPDATE cluster_nodes SET last_seen_at = now() - interval '16 minutes' WHERE id = 'push/1'`)
 		if r := recover(); r.PlansGivenUp != 1 {
 			t.Errorf("%+v", r)
 		}
 		if got := one[string](l, `SELECT string_agg(state, ' ' ORDER BY id) FROM config_push_jobs`); got != "failed planning planning" {
 			t.Error(got)
 		}
+		l.exec(`DELETE FROM cluster_nodes WHERE id = 'push/1'`)
 		l.exec(`DELETE FROM config_push_jobs`)
 	})
 
@@ -682,13 +689,13 @@ func TestWorkOfAServerThatIsGone(t *testing.T) {
 		}
 		ids := []int64{items[0].ID, items[1].ID, items[2].ID}
 		l.exec(`UPDATE notify_outbox SET claimed_at = now() - interval '10 minutes'`)
-		if n, err := l.ReleaseStaleClaims(l.ctx, 5*time.Minute, "other/1"); err != nil || n != 0 {
+		if n, err := l.ReleaseStaleClaims(l.ctx, l.tenant, 5*time.Minute, "other/1", nil); err != nil || n != 0 {
 			t.Errorf("a server that is there and slow has %d of its messages given to another: %v", n, err)
 		}
 		// One of them is somebody else's by now.
 		l.exec(`UPDATE notify_outbox SET claimed_by = 'other/1' WHERE id = $1`, ids[0])
 		kept, err := l.KeepClaims(l.ctx, ids, "live/1")
-		if err != nil || len(kept) != 2 || kept[ids[0]] {
+		if _, still := kept[ids[0]]; err != nil || len(kept) != 2 || still {
 			t.Error(kept, err)
 		}
 		if err := errors.Join(l.MarkRetry(l.ctx, "live/1", ids[:2], time.Now(), "why"),

@@ -904,7 +904,12 @@ func bootstrapAdmin(ctx context.Context, st *store.Store, tenantID int64, cfg co
 
 	email := cfg.BootstrapEmail
 	password := cfg.BootstrapPassword
-	if email == "" || password == "" {
+	if (email == "") != (password == "") {
+		// Somebody meant to have an account made, and would find out at the sign-in page.
+		return errors.New("there are no users yet, and only one of bootstrap_email and bootstrap_password " +
+			"(VANTAGE_BOOTSTRAP_EMAIL and VANTAGE_BOOTSTRAP_PASSWORD) is set; the first administrator needs both")
+	}
+	if email == "" {
 		log.Warn("no users exist and no bootstrap account is configured",
 			"fix", "set VANTAGE_BOOTSTRAP_EMAIL and VANTAGE_BOOTSTRAP_PASSWORD, then restart")
 		return nil

@@ -28,8 +28,8 @@ type VisibilityEvidence struct {
 	Unseen int
 
 	// Unexplained is how many of the unseen have no failed device above them in the
-	// dependency tree. Each one is, as far as the topology is concerned, its own
-	// separate root cause.
+	// dependency tree that accounts for it, see FailedAncestor. Each one is, as far as the
+	// topology is concerned, its own separate root cause.
 	Unexplained int
 }
 
@@ -65,13 +65,16 @@ func (s *Store) VisibilitySnapshot(ctx context.Context, tenantID int64, snmpWind
 			WHERE e.status IN ('down', 'unreachable') OR s.value = 0
 		),
 		chain AS (
-			SELECT u.id AS origin, dd.parent_device_id AS anc, 0 AS hops
+			-- answered is until when something below the ancestor has answered.
+			SELECT u.id AS origin, dd.parent_device_id AS anc, 0 AS hops, `+answeredSQL("d")+` AS answered
 			FROM unseen u
+			JOIN devices d ON d.id = u.id
 			JOIN device_dependencies dd ON dd.device_id = u.id
 			WHERE dd.parent_device_id IS NOT NULL
 		UNION ALL
-			SELECT c.origin, dd.parent_device_id, c.hops + 1
+			SELECT c.origin, dd.parent_device_id, c.hops + 1, GREATEST(c.answered, `+answeredSQL("d")+`)
 			FROM chain c
+			JOIN devices d ON d.id = c.anc
 			JOIN device_dependencies dd ON dd.device_id = c.anc
 			WHERE dd.parent_device_id IS NOT NULL AND c.hops < 64
 		),
@@ -80,6 +83,7 @@ func (s *Store) VisibilitySnapshot(ctx context.Context, tenantID int64, snmpWind
 			FROM chain c
 			JOIN devices a ON a.id = c.anc
 			WHERE a.status IN ('down', 'unreachable')
+			  AND (a.last_changed IS NULL OR c.answered <= a.last_changed)
 		)
 		SELECT
 			(SELECT count(*) FROM expected),

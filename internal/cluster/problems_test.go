@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -13,11 +14,14 @@ func TestProblems(t *testing.T) {
 	start := time.Now()
 	mk := func(name string, edit func(*store.ClusterNode)) store.ClusterNode {
 		n := store.ClusterNode{ID: name + "/1", Name: name, Alive: true, Version: "1", KeyID: "k", SessionID: "s",
-			StartedAt: start, Roles: []string{"poller", "alerting"}, Status: json.RawMessage(`{"poller":{"icmp_available":true}}`)}
+			StartedAt: start, Roles: []string{"poller", "alerting"}, Status: json.RawMessage(`{"poller":{"icmp_available":true,"icmp_checked":true}}`)}
 		if edit != nil {
 			edit(&n)
 		}
 		return n
+	}
+	pings := func(available, checked bool) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"poller":{"icmp_available":%t,"icmp_checked":%t}}`, available, checked))
 	}
 	as := func(roles ...string) func(*store.ClusterNode) {
 		return func(n *store.ClusterNode) { n.Roles = roles }
@@ -88,8 +92,10 @@ func TestProblems(t *testing.T) {
 			"No running server evaluates alerts"},
 		"between two": {[]store.ClusterNode{mk("a", nil)}, []store.LeaseView{{Name: LeaseAlerting}}, "No server is evaluating alerts at this moment"},
 		"everything differs": {[]store.ClusterNode{mk("a", nil), mk("b", func(n *store.ClusterNode) {
-			n.Version, n.KeyID, n.SessionID, n.ClockOffset, n.Status = "2", "x", "y", -90*time.Second, nil
+			n.Version, n.KeyID, n.SessionID, n.ClockOffset, n.Status = "2", "x", "y", -90*time.Second, pings(false, true)
 		})}, held, "different versions|different key files|different secrets|The clock of b is 90 seconds behind|Some servers can ping"},
+		"one has not pinged yet": {[]store.ClusterNode{mk("a", func(n *store.ClusterNode) { n.Status = pings(false, true) }),
+			mk("b", func(n *store.ClusterNode) { n.Status = pings(true, false) })}, held, ""},
 		"same name": {[]store.ClusterNode{mk("a", nil), mk("a", nil)}, held, "2 running servers are called a"},
 		"aside": {[]store.ClusterNode{mk("a", nil), mk("b", func(n *store.ClusterNode) {
 			n.PollingOffUntil, n.PollingOffReason = &stopped, "it lost sight"

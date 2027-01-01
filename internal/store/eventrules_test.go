@@ -246,9 +246,10 @@ func TestWindowClearingLooksBackExactlyOneWindow(t *testing.T) {
 	}
 }
 
-// A rule that clears on a matching event has to reach back to the oldest alert it
-// still holds open, or a linkUp that arrives an hour after its linkDown would never be
-// seen and the alert would stay open for ever.
+// A rule that clears on a matching event has to reach back to the first event of the oldest
+// alert it still holds open, which can have been sent a whole window before that was raised.
+// Otherwise a linkUp that arrives an hour after its linkDown would never be seen, and an alert
+// that is withheld never be judged again.
 func TestMatchClearingReachesBackToTheOldestOpenAlert(t *testing.T) {
 	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 	opened := now.Add(-3 * time.Hour)
@@ -258,9 +259,8 @@ func TestMatchClearingReachesBackToTheOldestOpenAlert(t *testing.T) {
 	}
 
 	w := EventWindowFor(rule, now, &opened)
-	if !w.LookbackStart.Equal(opened) {
-		t.Errorf("lookback started at %v, not at the open alert's %v",
-			w.LookbackStart, opened)
+	if want := opened.Add(-5 * time.Minute); !w.LookbackStart.Equal(want) {
+		t.Errorf("lookback started at %v, want %v", w.LookbackStart, want)
 	}
 	if !w.WindowStart.Equal(now.Add(-5 * time.Minute)) {
 		t.Errorf("the counting window was widened to %v", w.WindowStart)

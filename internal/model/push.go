@@ -94,7 +94,8 @@ const (
 	// PushJobPaused means the canary devices are done and the job is waiting for
 	// somebody to look at them before the rest go.
 	PushJobPaused PushJobState = "paused"
-	// PushJobApplied means every device that was going to change did, and verified.
+	// PushJobApplied means every device that was going to change did, and verified, unless
+	// the job asked for nothing to be read back.
 	PushJobApplied PushJobState = "applied"
 	// PushJobPartial means some succeeded and some did not. Distinct from failed
 	// because the estate is now in two states and that is the single most important
@@ -152,11 +153,18 @@ const (
 	// back and matches. Nothing reaches this state on the strength of the device not
 	// having complained.
 	PushTaskApplied PushTaskState = "applied"
-	// PushTaskUnverified means the commands were accepted and the device was then
-	// unreadable, so the product cannot say what state it is in. Deliberately not
-	// "applied": this is the outcome that most needs a human, and rounding it up to
-	// success is how a product loses the right to be believed.
+	// PushTaskUnverified means that something was sent and the product cannot say what
+	// state the device is in: it could not be read afterwards, or it took part of the
+	// change, or the session failed at the wrong moment. Deliberately not "applied": this
+	// is the outcome that most needs a human, and rounding it up to success is how a
+	// product loses the right to be believed.
+	//
+	// It is also what is recorded where nothing was to be read back, and then nothing has
+	// gone wrong. PushVerification.Waived tells the two apart.
 	PushTaskUnverified PushTaskState = "unverified"
+	// PushTaskUnchecked is the second of those, in the counts that decide how a job goes on
+	// and what it is called. No task is ever stored in it.
+	PushTaskUnchecked PushTaskState = "unchecked"
 	// PushTaskDrifted means the commands were accepted, the configuration was read
 	// back, and it is not what was intended. The residual difference is stored.
 	PushTaskDrifted PushTaskState = "drifted"
@@ -191,7 +199,7 @@ func (s PushTaskState) Valid() bool {
 // changed the device even though nobody can say into what.
 func (s PushTaskState) Changed() bool {
 	switch s {
-	case PushTaskApplied, PushTaskUnverified, PushTaskDrifted, PushTaskReverted:
+	case PushTaskApplied, PushTaskUnverified, PushTaskUnchecked, PushTaskDrifted, PushTaskReverted:
 		return true
 	}
 	return false
@@ -223,7 +231,8 @@ var taskStateHelp = map[PushTaskState]string{
 	PushTaskBlocked:    "The product refused to send this. The reason is on the task.",
 	PushTaskApplying:   "Being sent now.",
 	PushTaskApplied:    "Sent, and the configuration was read back and matches.",
-	PushTaskUnverified: "Sent, and the device could not then be read. What state it is in is unknown — this one needs a person.",
+	PushTaskUnverified: "Sent, or sent in part, and what state the device is in is not known. The reason is on the device — this one needs a person.",
+	PushTaskUnchecked:  "Sent, and every command was accepted. The configuration was not read back, as asked, so nothing shows that it took effect.",
 	PushTaskDrifted:    "Sent and accepted, but the configuration read back is not what was intended. The difference is below.",
 	PushTaskReverted:   "A revert timer was armed and deliberately let expire, so the device put its own configuration back.",
 	PushTaskFailed:     "A command was refused, or the device could not be reached.",
@@ -327,6 +336,8 @@ const (
 	NoteNoConfirm = "this platform cannot undo the change by itself: if it removes the collector's path to the device, nothing here can put it back"
 	// NoteConfirmArmed says a revert timer will be armed.
 	NoteConfirmArmed = "a revert timer will be armed, and the change confirmed only after the device is seen to still be reachable and the result verified"
+	// NoteConfirmUnread is the same for a job that is not to read anything back.
+	NoteConfirmUnread = "a revert timer will be armed, and the change confirmed once the device has answered a new connection, without reading back what it then holds"
 	// NoteNotSaved is on a plan that will not be written to non-volatile storage.
 	NoteNotSaved = "the change will not be saved, so it is lost at the next reload"
 	// NoteManagement is the one that stops outages.
@@ -345,6 +356,22 @@ const (
 	// NoteServerLost is on a device that a server was changing when it stopped.
 	NoteServerLost = "the server applying this change stopped in the middle of it, so nobody can say what state the device is in. " +
 		"If the platform has a revert timer and it was running, the device puts its own configuration back."
+	// NoteConfirmLost is on a device that was told to keep a change and did not answer.
+	NoteConfirmLost = "the session failed as the change was being confirmed, so nobody can say whether the device keeps the change " +
+		"or puts its own configuration back when the revert timer runs out. Look at the device after that."
+	// NoteNotChecked is why a device was not verified in a job that asked for that.
+	NoteNotChecked = "verification was turned off for this job"
+	// NoteLapsed is on a job that was approved and that no server went on with.
+	NoteLapsed = "No server went on with this change in time, so what had not been sent by then was left out: " +
+		"an approval does not hold for ever, and nothing is sent long after anybody expects it. Ask for the change again."
+	// NoteNobodyPushes follows it where that is because no server applies changes.
+	NoteNobodyPushes = "No running server applies changes: set push.enabled on at least one."
+	// NoteLeftOut is on the devices of such a job that nothing was sent to.
+	NoteLeftOut = "no server went on with the change in time, so nothing was sent to this device"
+	// NoteTimerShort is on a plan whose lines are typed while the revert timer runs, and may take
+	// longer than that.
+	NoteTimerShort = "the revert timer starts before the first line is typed, and at a careful guess this plan takes more than half of it: " +
+		"ask for the change with a longer timer, or the device puts its own configuration back before the change is complete"
 	// NoteResultLost is on a device whose outcome could not be stored.
 	NoteResultLost = "what became of this device could not be recorded, because the database did not answer. Look at the device."
 	// NoteSealed is on a target version whose raw body cannot be decrypted.
@@ -516,7 +543,8 @@ type PushOptions struct {
 	// Verify re-reads the configuration afterwards and compares it with the intent.
 	// Default true, and turning it off is recorded on the job: an unverified push is a
 	// claim rather than a fact, and six months later somebody will want to know which
-	// of the two this was.
+	// of the two this was. Without it a change is confirmed and saved once the device
+	// has let the product in again.
 	Verify bool `json:"verify"`
 }
 
@@ -566,8 +594,10 @@ func (o PushOptions) Summary() []string {
 	} else {
 		out = append(out, "not verified afterwards, by request")
 	}
-	if o.Save {
+	if o.Save && o.Verify {
 		out = append(out, "saved after it verifies")
+	} else if o.Save {
+		out = append(out, "saved once the device has answered a new connection")
 	} else {
 		out = append(out, "not saved, so lost at the next reload")
 	}
@@ -638,9 +668,13 @@ type PushJob struct {
 	Kind     PushKind `json:"kind"`
 
 	State PushJobState `json:"state"`
+	// Waiting reports a job that is approved and that no server is working on: the one it
+	// was approved on applies no changes, or the one that had it is gone. Nothing is being
+	// sent until a server that does takes it up.
+	Waiting bool `json:"waiting,omitempty"`
 
 	// TemplateID or SourceVersionID: a job is one or the other, never both, and the
-	// schema enforces it.
+	// schema enforces it. Empty once the template or the version has been deleted.
 	TemplateID      *int64 `json:"template_id,omitempty"`
 	SourceVersionID *int64 `json:"source_version_id,omitempty"`
 
@@ -693,18 +727,32 @@ type PushJob struct {
 
 // Outcome is the one-line result of a finished job.
 func (j PushJob) Outcome() string {
+	unread := ""
+	if !j.Options.Verify {
+		unread = ", not read back, as asked"
+	}
 	switch j.State {
 	case PushJobApplied:
 		switch {
 		case j.DevicesChanged == 0:
 			return fmt.Sprintf("every device already matched (%d)", j.DevicesNoChange)
 		case j.DevicesNoChange > 0:
-			return fmt.Sprintf("%d changed, %d already matched", j.DevicesChanged, j.DevicesNoChange)
+			return fmt.Sprintf("%d changed, %d already matched", j.DevicesChanged, j.DevicesNoChange) + unread
 		default:
-			return fmt.Sprintf("%d changed", j.DevicesChanged)
+			return fmt.Sprintf("%d changed", j.DevicesChanged) + unread
 		}
 	case PushJobPartial:
-		return fmt.Sprintf("%d changed, %d failed", j.DevicesChanged, j.DevicesFailed)
+		out := fmt.Sprintf("%d changed", j.DevicesChanged)
+		if j.DevicesFailed > 0 {
+			out += fmt.Sprintf(", %d failed", j.DevicesFailed)
+		}
+		if j.DevicesSkipped > 0 {
+			out += fmt.Sprintf(", %d not attempted", j.DevicesSkipped)
+		}
+		if j.DevicesFailed+j.DevicesSkipped == 0 {
+			out += ", not all as intended"
+		}
+		return out
 	case PushJobFailed:
 		if j.DevicesBlocked > 0 && j.DevicesChanged == 0 {
 			return fmt.Sprintf("nothing was sent: %d blocked", j.DevicesBlocked)
@@ -746,6 +794,11 @@ type PushVerification struct {
 
 	// Reason is why verification could not be done, in words, when Checked is false.
 	Reason string `json:"reason,omitempty"`
+
+	// Waived reports a device that accepted the whole change, answered a new connection
+	// after it, and was not read back because the job asked for that. Nothing went wrong
+	// with it, which is what sets it apart from the other devices nobody verified.
+	Waived bool `json:"waived,omitempty"`
 }
 
 // Verdict is the sentence a task's verification gets on screen.
@@ -800,12 +853,16 @@ type PushTask struct {
 	Rollback PushPlan `json:"rollback"`
 
 	ConfirmMode string `json:"confirm_mode"`
-	// ConfirmArmedAt records that a revert timer was started. Stored rather than
-	// inferred, because a collector that dies between arming and confirming leaves a
-	// device that is about to put its own configuration back, and the next operator
-	// needs to know that is what they are looking at.
+	// ConfirmArmedAt records that a revert timer was started, and ConfirmUntil when it runs
+	// out. Stored as the device is told to start it, because a collector that dies between
+	// arming and confirming leaves a device that is about to put its own configuration back,
+	// and the next operator needs to know that is what they are looking at. ConfirmUntil is
+	// not known for a change that was made before it was recorded.
 	ConfirmArmedAt *time.Time `json:"confirm_armed_at,omitempty"`
+	ConfirmUntil   *time.Time `json:"confirm_until,omitempty"`
 	ConfirmedAt    *time.Time `json:"confirmed_at,omitempty"`
+	// TimerRunning says that this is so now: started, not confirmed, and not over yet.
+	TimerRunning bool `json:"timer_running,omitempty"`
 
 	// PreVersionID is the configuration captured immediately before the change, and it
 	// is a precondition rather than a record: a device whose configuration cannot be
@@ -828,6 +885,23 @@ type PushTask struct {
 	// Withheld reports that what was planned, sent and answered was masked under rules this build knows to be
 	// incomplete and has not been masked again yet, so it is left out.
 	Withheld bool `json:"withheld,omitempty"`
+}
+
+// Unchecked reports a device that was not read back because that was asked for, and with
+// which nothing went wrong.
+func (t PushTask) Unchecked() bool { return t.State == PushTaskUnverified && t.Verification.Waived }
+
+// NeedsAttention reports whether somebody has to do something about this device.
+func (t PushTask) NeedsAttention() bool {
+	return !t.State.Succeeded() && !t.Unchecked() && t.State != PushTaskSkipped && t.State != PushTaskCancelled
+}
+
+// Describe explains what became of this device in one sentence.
+func (t PushTask) Describe() string {
+	if t.Unchecked() {
+		return PushTaskUnchecked.Describe()
+	}
+	return t.State.Describe()
 }
 
 // Caps on a push. Every one of these is a refusal rather than a truncation, except

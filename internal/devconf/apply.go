@@ -44,9 +44,44 @@ import (
 //     close, reconnect, read back, compare -- and only then confirm. Anything that goes
 //     wrong before the confirmation leaves the timer to expire, and the device puts its
 //     own configuration back without anybody having to reach it.
+//
+//     The timer is only that for as long as it runs. What is sent after it has run out is
+//     not undone by anything, so nothing is: neither a line of the change nor the command
+//     that confirms it, which some platforms accept when there is nothing left to confirm.
 
 // ErrCommandRefused is a device declining a configuration command.
 var ErrCommandRefused = errors.New("the device refused a configuration command")
+
+// heldBack is a command that was not sent, because it was too late for it or because it could
+// not be recorded.
+type heldBack struct{ why error }
+
+func (h *heldBack) Error() string { return h.why.Error() }
+func (h *heldBack) Unwrap() error { return h.why }
+
+func wasHeldBack(err error) bool {
+	var h *heldBack
+	return errors.As(err, &h)
+}
+
+var (
+	errTimerOver = errors.New("the device's revert timer was about to run out, or had")
+	errTooLong   = errors.New("the time allowed for one device was over (push.timeout)")
+)
+
+// revertTimer is one that a device has been told to start. The device starts to count a moment
+// after at, so it never puts its configuration back before over.
+type revertTimer struct {
+	at     time.Time // zero if there is none
+	length time.Duration
+}
+
+func (r revertTimer) set() bool            { return !r.at.IsZero() }
+func (r revertTimer) over() time.Time      { return r.at.Add(r.length) }
+func (r revertTimer) spare() time.Duration { return min(r.length/10, 30*time.Second) }
+
+// last is the last moment to send something. What is spared is for the answer.
+func (r revertTimer) last() time.Time { return r.over().Add(-r.spare()) }
 
 // ApplyResult is what happened in one configuration session.
 type ApplyResult struct {
@@ -62,11 +97,22 @@ type ApplyResult struct {
 	// confirm is not a silent one.
 	Armed bool
 
-	// Dirty reports that the device is holding part of a change. True when a command
-	// was refused on a platform where lines take effect as they are typed, false on a
-	// platform where nothing happens until a commit. The difference decides whether
-	// somebody has to go and look at the device tonight.
+	// Timer is the revert timer. It is also set when the answer to the command that starts it
+	// never came, and then it may be running.
+	Timer revertTimer
+
+	// Dirty reports that the device is holding part of a change, or may be. True when
+	// something went wrong after the first command was accepted on a platform where lines
+	// take effect as they are typed, and when nobody can say whether the first one was.
+	// False when the very first command was refused, and on a platform where nothing
+	// happens until a commit. The difference decides whether somebody has to go and look
+	// at the device tonight, and whether it counts as one of the canary devices.
 	Dirty bool
+
+	// Unanswered reports that the command that makes a staged change live was sent and
+	// that the session failed before the answer came. The device has all of the change or
+	// none of it. Dirty is set as well.
+	Unanswered bool
 }
 
 // Applier runs a plan against one open session.
@@ -86,11 +132,24 @@ type Applier struct {
 	// recognise.
 	scrub *scrubber
 
+	// now is the time of day. Not how long the program has been running, which on some systems
+	// leaves out the time for which the computer was suspended.
+	now func() time.Time
+	// limit is when nothing more may be sent whatever the platform, or zero.
+	limit time.Time
+	// minute is one minute of a revert timer.
+	minute time.Duration
+	// arming is called right before the command that starts the revert timer. If it returns an
+	// error, the command is not sent.
+	arming func(context.Context, time.Duration) error
+
+	timer   revertTimer
 	entered string // the last command on the way into configuration mode
 	tr      strings.Builder
 	sent    int
 	armed   bool
 	dirty   bool
+	lost    bool // the answer to a commit, see ApplyResult.Unanswered
 	trimmed bool
 }
 
@@ -108,7 +167,47 @@ func NewApplier(sess *Session, d *drivers.Driver, sessionName string, opts model
 	if sess != nil {
 		sess.proceed = d.AsksToProceed
 	}
-	return &Applier{sess: sess, d: d, session: sessionName, opts: opts, scrub: scrub}, nil
+	return &Applier{sess: sess, d: d, session: sessionName, opts: opts, scrub: scrub,
+		now: wallClock, minute: time.Minute}, nil
+}
+
+func wallClock() time.Time { return time.Now().Round(0) }
+
+// mayGoOn says whether there is time left to send something.
+func (a *Applier) mayGoOn() error {
+	switch now := a.now(); {
+	case a.timer.set() && !now.Before(a.timer.last()):
+		return &heldBack{errTimerOver}
+	case !a.limit.IsZero() && !now.Before(a.limit):
+		return &heldBack{errTooLong}
+	}
+	return nil
+}
+
+// arm sends what has the device start its revert timer. That it runs is noted before it is
+// sent, here and by whoever has asked to be told: afterwards may be too late for both.
+func (a *Applier) arm(ctx context.Context, send func() error) error {
+	if err := a.mayGoOn(); err != nil {
+		return err
+	}
+	length := time.Duration(max(a.opts.ConfirmMinutes, 1)) * a.minute
+	if a.arming != nil {
+		if err := a.arming(ctx, length); err != nil {
+			return &heldBack{err}
+		}
+	}
+	a.timer = revertTimer{at: a.now(), length: length}
+	err := send()
+	if errors.Is(err, ErrCommandRefused) || wasHeldBack(err) {
+		a.timer = revertTimer{} // there is none
+	}
+	a.armed = err == nil
+	return err
+}
+
+// within is a context that ends at a time of the clock.
+func (a *Applier) within(ctx context.Context, until time.Time) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, until.Sub(a.now()))
 }
 
 // Confirming reports whether this applier will arm a revert timer.
@@ -120,7 +219,9 @@ func (a *Applier) Result() ApplyResult {
 		Transcript: a.transcript(),
 		Sent:       a.sent,
 		Armed:      a.armed,
+		Timer:      a.timer,
 		Dirty:      a.dirty,
+		Unanswered: a.lost,
 	}
 }
 
@@ -136,21 +237,25 @@ func (a *Applier) Apply(ctx context.Context, p Plan) error {
 	if a.Confirming() && len(push.ConfirmEnter) > 0 {
 		enter = push.ConfirmEnter
 	}
-	for _, c := range enter {
-		a.entered = substitute(c, a.opts, a.session)
-		if err := a.send(ctx, substitute(c, a.opts, a.session)); err != nil {
-			return err
+	into := func() error {
+		for _, c := range enter {
+			a.entered = substitute(c, a.opts, a.session)
+			if err := a.send(ctx, a.entered); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
 	// Past this point a refusal may leave the device holding part of a change, unless
 	// the platform stages everything until a commit.
 	stages := push.Commit != "" || a.Confirming()
 
 	if a.Confirming() && len(push.ConfirmEnter) > 0 && push.ConfirmBegin == "" {
-		// The timer was armed by the enter command itself: IOS-XE's
+		// The timer is armed by the enter command itself: IOS-XE's
 		// "configure terminal revert timer 5" opens configuration mode and starts the
-		// clock in one command. Recorded now, because a failure from here on must leave
-		// the timer running rather than be tidied away.
+		// clock in one command. A failure from here on must leave the timer running
+		// rather than be tidied away, and a change that takes longer than the timer has
+		// to stop: the device has undone the first part of it by then.
 		//
 		// Only when the driver has nothing else that arms it. A platform with a
 		// confirm_begin -- Junos "commit confirmed 5", EOS "commit timer" -- arms on
@@ -158,7 +263,14 @@ func (a *Applier) Apply(ctx context.Context, p Plan) error {
 		// device. Recording it as armed at this point claimed a device was holding an
 		// unconfirmed change when it was untouched, which put it in the loudest banner
 		// in the product and reported a clean refusal as "reverted".
-		a.armed = true
+		if err := a.arm(ctx, into); err != nil {
+			return err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = a.within(ctx, a.timer.last())
+		defer cancel()
+	} else if err := into(); err != nil {
+		return err
 	}
 
 	if err := a.body(ctx, p, stages); err != nil {
@@ -168,14 +280,13 @@ func (a *Applier) Apply(ctx context.Context, p Plan) error {
 	if a.Confirming() && push.ConfirmBegin != "" {
 		// Junos arms on the way out: "commit confirmed 5" both applies the change and
 		// starts the clock.
-		if err := a.send(ctx, substitute(push.ConfirmBegin, a.opts, a.session)); err != nil {
-			// A refused commit on a staging platform has applied nothing, which is the
-			// cleanest failure in this subsystem: the device is exactly as it was.
+		if err := a.arm(ctx, func() error {
+			return a.commit(ctx, substitute(push.ConfirmBegin, a.opts, a.session))
+		}); err != nil {
 			return err
 		}
-		a.armed = true
 	} else if push.Commit != "" && !a.Confirming() {
-		if err := a.send(ctx, push.Commit); err != nil {
+		if err := a.commit(ctx, push.Commit); err != nil {
 			return err
 		}
 	}
@@ -187,6 +298,19 @@ func (a *Applier) Apply(ctx context.Context, p Plan) error {
 		a.record(c, a.runQuiet(ctx, c))
 	}
 	return nil
+}
+
+// commit sends the command that makes a staged change live.
+//
+// One that is refused has applied nothing, which is the cleanest failure in this
+// subsystem: the device is exactly as it was. One whose answer never came may have applied
+// everything.
+func (a *Applier) commit(ctx context.Context, cmd string) error {
+	err := a.send(ctx, cmd)
+	if err != nil && !errors.Is(err, ErrCommandRefused) && !wasHeldBack(err) {
+		a.lost, a.dirty = true, true
+	}
+	return err
 }
 
 // body sends the change itself, by whichever mechanism the strategy calls for.
@@ -205,6 +329,9 @@ func (a *Applier) body(ctx context.Context, p Plan, stages bool) error {
 			return err
 		}
 		for _, ln := range strings.Split(p.Payload, "\n") {
+			if err := a.mayGoOn(); err != nil {
+				return err
+			}
 			if _, err := io.WriteString(a.sess.stdin, ln+"\n"); err != nil {
 				return err
 			}
@@ -220,6 +347,9 @@ func (a *Applier) body(ctx context.Context, p Plan, stages bool) error {
 			}
 			reply, err := a.sess.readUntilPrompt(ctx, a.sess.opts.CommandTimeout)
 			a.record("<end of load>", reply)
+			if err == nil && a.sess.hungUp(reply) {
+				err = errHungUp
+			}
 			if err != nil {
 				return err
 			}
@@ -246,6 +376,7 @@ func (a *Applier) body(ctx context.Context, p Plan, stages bool) error {
 		return fmt.Errorf("%w: nothing was sent", ErrNoMode)
 	}
 	cmds := p.Commands()
+	accepted := false
 	for i := 0; i < len(cmds); i++ {
 		var err error
 		if planned && !isIndentedLine(cmds[i]) {
@@ -257,14 +388,17 @@ func (a *Applier) body(ctx context.Context, p Plan, stages bool) error {
 				end = last
 			}
 			err = a.sendText(ctx, cmds[i:end+1])
+			accepted = accepted || err == nil
 			i = end
 		}
 		if err == nil && planned && a.sess.mode == "" {
 			err = fmt.Errorf("%w after %s", ErrNoMode, a.showCommand(cmds[i]))
 		}
 		if err != nil {
-			// Whatever went wrong, what was sent before it is on the device.
-			a.dirty = !stages
+			// Whatever went wrong, what was sent before it is on the device. If nothing was,
+			// the device is as it was only if it said itself that it did not take this.
+			said := errors.Is(err, ErrCommandRefused) && !errors.Is(err, errTextNotTaken) || wasHeldBack(err)
+			a.dirty = !stages && (accepted || !said)
 			return err
 		}
 	}
@@ -327,14 +461,25 @@ func (a *Applier) late(cmd, said string) error {
 
 // Confirm makes an armed change permanent. Called only after a fresh connection has
 // read the configuration back and found what was intended.
+//
+// The answer has to come before the timer is over as well. After that nobody can say which of
+// the two the device did first.
 func (a *Applier) Confirm(ctx context.Context) error {
 	if !a.Confirming() {
 		return nil
 	}
+	if a.timer.set() {
+		var cancel context.CancelFunc
+		ctx, cancel = a.within(ctx, a.timer.over())
+		defer cancel()
+	}
 	if err := a.send(ctx, substitute(a.d.Config.Push.ConfirmCommit, a.opts, a.session)); err != nil {
 		return err
 	}
-	a.armed = false
+	if a.timer.set() && !a.now().Before(a.timer.over()) {
+		return errors.New("the device's revert timer had run out by the time it answered")
+	}
+	a.armed, a.timer = false, revertTimer{}
 	return nil
 }
 
@@ -379,6 +524,9 @@ func (a *Applier) send(ctx context.Context, cmd string) error {
 // sendText is send for a command that goes on over several lines, such as a banner. The
 // device prints no prompt until it has seen the end of it.
 func (a *Applier) sendText(ctx context.Context, text []string) error {
+	if err := a.mayGoOn(); err != nil {
+		return err
+	}
 	reply, err := a.sess.RunText(ctx, text)
 	if errors.Is(err, errTextNotTaken) {
 		a.record(text[0], reply)
@@ -412,6 +560,9 @@ func (a *Applier) refused(cmd, reply string) error {
 // sendLoose sends a command that does not return to a prompt, and reads until the
 // device falls silent instead. Used for the command that opens a terminal load.
 func (a *Applier) sendLoose(ctx context.Context, cmd string) error {
+	if err := a.mayGoOn(); err != nil {
+		return err
+	}
 	if _, err := io.WriteString(a.sess.stdin, cmd+"\n"); err != nil {
 		return err
 	}
@@ -602,13 +753,4 @@ func Verify(intent Plan, target, before []string, after Prepared, d *drivers.Dri
 // one that found no difference must never render alike.
 func Unverified(reason string) model.PushVerification {
 	return model.PushVerification{Checked: false, Reason: reason}
-}
-
-// confirmWindow is how long the product gives itself to reconnect, read back and
-// confirm, as a fraction of the revert timer. Verification that overruns the timer is
-// worse than useless: the device reverts underneath it and the product reports a
-// difference it caused itself.
-func confirmWindow(minutes int) time.Duration {
-	d := time.Duration(minutes) * time.Minute
-	return d * 2 / 3
 }

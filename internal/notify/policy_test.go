@@ -126,6 +126,21 @@ func TestAResolveMessageLeadsWithResolved(t *testing.T) {
 	}
 }
 
+// How much hangs on a device decides how fast somebody gets up.
+func TestAMessageSaysHowMuchIsBehindTheDevice(t *testing.T) {
+	a := model.Alert{ID: 1, Summary: "core-sw-1 does not answer"}
+	say := func(behind any) string {
+		a.Enrichment = map[string]any{"devices_behind_this_one": behind}
+		return renderAlert(model.NotifyAlertFire, a, model.Device{ID: 1, Hostname: "core-sw-1"}, nil, "", "", "", "").Body
+	}
+	if got := say(40.0); !strings.Contains(got, "Devices reached through this one: 40") {
+		t.Errorf("the message does not say it:\n%s", got)
+	}
+	if got := say(0.0); strings.Contains(got, "reached through") {
+		t.Errorf("the message speaks of no devices:\n%s", got)
+	}
+}
+
 // TestATestMessageSaysItIsATest. Somebody will always send one during an incident, and
 // a test that looks like a real alert teaches a room to distrust the channel.
 func TestATestMessageSaysItIsATest(t *testing.T) {

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 
 import {
   api, type Device, type PushCapabilities, type PushJob, type PushKind,
-  type PushOptions, type PushOverview, type PushTemplate, type Selector, type User,
+  type PushOptions, type PushOverview, type PushScope, type PushTemplate, type Selector,
+  type User,
 } from '../lib/api'
 import { Banner, Empty, Spinner, Stat } from '../components/Primitives'
 import { RiskBadge, JobStateBadge, shortTime, since } from '../components/PlanView'
@@ -124,7 +125,7 @@ function ArmedBanner({ overview }: { overview: PushOverview | null }) {
         {armed.map(a => (
           <li key={a.task_id}>
             <Link to={`/changes/${a.job_id}`}>{a.hostname}</Link>
-            {' — armed '}{since(a.since)}
+            {' — started '}{since(a.since)}{a.until ? `, runs out ${shortTime(a.until)}` : ''}
           </li>
         ))}
       </ul>
@@ -234,7 +235,7 @@ function JobsTab({ caps, canWrite, onChanged }: {
                       {j.template_name ? ` · ${j.template_name}` : ''}
                     </div>
                   </td>
-                  <td><JobStateBadge state={j.state} /></td>
+                  <td><JobStateBadge state={j.state} waiting={j.waiting} /></td>
                   <td><RiskBadge risk={j.risk} /></td>
                   <td className="num">{j.devices_total}</td>
                   <td>{outcomeOf(j)}</td>
@@ -252,17 +253,29 @@ function JobsTab({ caps, canWrite, onChanged }: {
 
 /** The outcome in the words the model uses, so the list and the job page agree. */
 function outcomeOf(j: PushJob): string {
+  const unread = j.options.verify ? '' : ', not read back, as asked'
   switch (j.state) {
     case 'planning': return 'reading the devices'
-    case 'planned': return `${j.devices_total} device${j.devices_total === 1 ? '' : 's'} in scope`
-    case 'applying': return 'in progress'
+    case 'planned': {
+      const n = j.devices_total - j.devices_no_change - j.devices_blocked
+      return `${n} of ${j.devices_total} device${j.devices_total === 1 ? '' : 's'} will be written to`
+    }
+    case 'applying':
+      return j.waiting ? 'approved, and no server is working on it yet'
+        : `in progress, ${j.devices_changed} changed so far`
     case 'paused': return `${j.devices_changed} done, paused for review`
     case 'applied':
       if (j.devices_changed === 0) return `every device already matched (${j.devices_no_change})`
       return j.devices_no_change > 0
-        ? `${j.devices_changed} changed, ${j.devices_no_change} already matched`
-        : `${j.devices_changed} changed`
-    case 'partial': return `${j.devices_changed} changed, ${j.devices_failed} failed`
+        ? `${j.devices_changed} changed, ${j.devices_no_change} already matched${unread}`
+        : `${j.devices_changed} changed${unread}`
+    case 'partial': {
+      const parts = [`${j.devices_changed} changed`]
+      if (j.devices_failed > 0) parts.push(`${j.devices_failed} failed`)
+      if (j.devices_skipped > 0) parts.push(`${j.devices_skipped} not attempted`)
+      if (parts.length === 1) parts.push('not all as intended')
+      return parts.join(', ')
+    }
     case 'failed':
       return j.devices_blocked > 0 && j.devices_changed === 0
         ? `nothing sent: ${j.devices_blocked} blocked`
@@ -281,8 +294,7 @@ function Composer({ caps, onDone }: { caps: PushCapabilities | null; onDone: () 
   const [templateID, setTemplateID] = useState<number | ''>('')
   const [sourceVersion, setSourceVersion] = useState('')
   const [templates, setTemplates] = useState<PushTemplate[]>([])
-  const [devices, setDevices] = useState<Device[]>([])
-  const [roles, setRoles] = useState<string[]>([])
+  const [scope, setScope] = useState<PushScope | null>(null)
   const [selector, setSelector] = useState<Selector>({})
   const [variables, setVariables] = useState<Record<string, string>>({})
   const [options, setOptions] = useState<PushOptions>(
@@ -296,13 +308,8 @@ function Composer({ caps, onDone }: { caps: PushCapabilities | null; onDone: () 
   useEffect(() => {
     void (async () => {
       try {
-        const [t, d] = await Promise.all([
-          api.pushTemplates(), api.devices({ limit: 1000 }),
-        ])
+        const t = await api.pushTemplates()
         setTemplates(t.templates ?? [])
-        const list = d.devices ?? []
-        setDevices(list)
-        setRoles([...new Set(list.map(x => x.role).filter(Boolean))].sort())
       } catch (e) {
         setError(String(e))
       }
@@ -317,16 +324,28 @@ function Composer({ caps, onDone }: { caps: PushCapabilities | null; onDone: () 
     return vars.filter(v => !(v in (caps?.variables ?? {})))
   }, [kind, chosen, body, caps])
 
-  // The device count, computed here so the operator sees the blast radius before the
-  // product does any work. Platforms this build cannot write to are left out, because
-  // telling somebody "forty devices" and then quietly blocking six is how a product
-  // loses an argument about what it did.
+  // What this comes to, asked of the server, so the operator sees the blast radius before the
+  // product does any work. It is not counted here: a page is given no more than a thousand
+  // devices at a time, and the change goes to all that match. While the answer to the last
+  // choice is on its way there is no number, and nothing can be planned.
+  const [asked, setAsked] = useState(0)
+  useEffect(() => {
+    let current = true
+    setScope(s => (s ? { ...s, devices: -1 } : null))
+    void (async () => {
+      try {
+        const s = await api.pushScope(selector)
+        if (current) setScope(s)
+      } catch (e) {
+        if (current) setError(String(e))
+      }
+    })()
+    return () => { current = false }
+  }, [selector, asked])
+  const inScope = scope && scope.devices >= 0 ? scope.devices : null
   const pushable = useMemo(
     () => new Set((caps?.platforms ?? []).filter(p => p.push).map(p => p.platform)),
     [caps])
-  const inScope = useMemo(
-    () => devices.filter(d => matches(selector, d) && pushable.has(d.platform)),
-    [devices, selector, pushable])
 
   const submit = async () => {
     setBusy(true)
@@ -354,8 +373,8 @@ function Composer({ caps, onDone }: { caps: PushCapabilities | null; onDone: () 
   }
 
   const ready = kind === 'restore'
-    ? sourceVersion.trim() !== '' && inScope.length > 0
-    : (templateID !== '' || body.trim() !== '') && inScope.length > 0 &&
+    ? sourceVersion.trim() !== '' && (inScope ?? 0) > 0
+    : (templateID !== '' || body.trim() !== '') && (inScope ?? 0) > 0 &&
       needed.every(v => (variables[v] ?? '').trim() !== '')
 
   return (
@@ -486,18 +505,19 @@ function Composer({ caps, onDone }: { caps: PushCapabilities | null; onDone: () 
         <Scope
           selector={selector}
           setSelector={setSelector}
-          roles={roles}
-          devices={devices}
+          scope={scope}
           inScope={inScope}
-          max={caps?.max_devices ?? 0}
           pushable={pushable}
+          onRetry={() => { setError(''); setAsked(n => n + 1) }}
         />
 
         <OptionsEditor options={options} setOptions={setOptions} />
 
         <div className="row">
           <button className="btn btn-primary" disabled={!ready || busy} onClick={() => void submit()}>
-            {busy ? 'Reading the devices…' : `Plan this change on ${inScope.length} device${inScope.length === 1 ? '' : 's'}`}
+            {busy ? 'Reading the devices…' : inScope === null
+              ? 'Counting the devices…'
+              : `Plan this change on ${inScope} device${inScope === 1 ? '' : 's'}`}
           </button>
           <span className="field-hint">
             This reads every device in scope and shows you what it would send. Nothing is
@@ -517,16 +537,6 @@ function variablesIn(body: string): string[] {
   return [...out].sort()
 }
 
-/** Does this device fall in the selector? Mirrors model.Selector.Matches, which the
- *  server applies for real — this copy only draws the count. */
-function matches(sel: Selector, d: Device): boolean {
-  if (sel.device_ids?.length && !sel.device_ids.includes(d.id)) return false
-  if (sel.site_ids?.length && !sel.site_ids.includes(d.site_id ?? 0)) return false
-  if (sel.roles?.length && !sel.roles.includes(d.role)) return false
-  if (sel.platforms?.length && !sel.platforms.includes(d.platform)) return false
-  return true
-}
-
 /**
  * Who this will be sent to.
  *
@@ -537,21 +547,20 @@ function matches(sel: Selector, d: Device): boolean {
  * forty at apply time is how a product loses an argument about what it did.
  */
 function Scope({
-  selector, setSelector, roles, devices, inScope, max, pushable,
+  selector, setSelector, scope, inScope, pushable, onRetry,
 }: {
   selector: Selector
   setSelector: (s: Selector) => void
-  roles: string[]
-  devices: Device[]
-  inScope: Device[]
-  max: number
+  scope: PushScope | null
+  inScope: number | null
   pushable: Set<string>
+  onRetry: () => void
 }) {
   const [picking, setPicking] = useState(false)
-
-  const platforms = useMemo(
-    () => [...new Set(devices.map(d => d.platform))].sort(),
-    [devices])
+  // Kept here, and not in the picker: a choice has to have its name when that is opened again.
+  const [known, setKnown] = useState<Record<number, Device>>({})
+  const roles = scope?.roles ?? []
+  const platforms = scope?.platforms ?? []
 
   const toggle = (key: 'roles' | 'platforms', value: string) => {
     const cur = (selector[key] ?? []) as string[]
@@ -564,10 +573,10 @@ function Scope({
     setSelector({ ...selector, device_ids: next.length ? next : undefined })
   }
 
-  // Matched by the selector but on a platform with no write support. Counted apart and
-  // said out loud rather than folded into the total.
-  const unwritable = devices.filter(d => matches(selector, d) && !pushable.has(d.platform))
-  const over = max > 0 && inScope.length > max
+  const max = scope?.max_devices ?? 0
+  const over = max > 0 && inScope !== null && inScope > max
+  const leftOut = inScope === null ? 0 : scope?.left_out ?? 0
+  const names = scope?.left_out_names ?? []
 
   return (
     <div className="field">
@@ -618,39 +627,119 @@ function Scope({
       </div>
 
       {picking && (
-        <div className="device-picker">
-          {devices
-            .filter(d => pushable.has(d.platform))
-            .map(d => (
-              <label key={d.id} className="field-check">
-                <input
-                  type="checkbox"
-                  checked={selector.device_ids?.includes(d.id) ?? false}
-                  onChange={() => toggleDevice(d.id)}
-                />
-                {d.hostname} <span className="muted">{d.platform}</span>
-              </label>
-            ))}
-        </div>
+        <DevicePicker
+          chosen={selector.device_ids ?? []}
+          pushable={pushable}
+          known={known}
+          onFound={list => setKnown(k => ({ ...k, ...Object.fromEntries(list.map(d => [d.id, d])) }))}
+          onToggle={toggleDevice}
+        />
       )}
 
       <p className={over ? 'banner banner-warn' : 'field-hint'}>
-        {inScope.length === 0
-          ? 'Nothing is in scope. Either no device matches, or none of the ones that do '
-            + 'are on a platform this build writes to.'
-          : `${inScope.length} device${inScope.length === 1 ? '' : 's'} will be written to`}
+        {inScope === null
+          ? 'Counting the devices this comes to…'
+          : inScope === 0
+            ? 'Nothing is in scope. Either no device matches, or none of the ones that do '
+              + 'are on a platform this build writes to.'
+            : `${inScope} device${inScope === 1 ? '' : 's'} will be written to`}
         {over && ` — the limit is ${max}, so the change will be refused.`}
+        {inScope === null && (
+          <> <button className="link-btn" onClick={onRetry}>Ask again</button></>
+        )}
       </p>
 
-      {unwritable.length > 0 && (
+      {leftOut > 0 && (
         <p className="field-hint low-confidence">
-          {unwritable.length} matching device{unwritable.length === 1 ? ' is' : 's are'} on
-          a platform this build does not write to and {unwritable.length === 1 ? 'is' : 'are'}{' '}
-          left out: {unwritable.slice(0, 6).map(d => d.hostname).join(', ')}
-          {unwritable.length > 6 ? ` and ${unwritable.length - 6} more` : ''}.
+          {leftOut} matching device{leftOut === 1 ? ' is' : 's are'} on
+          a platform this build does not write to and {leftOut === 1 ? 'is' : 'are'}{' '}
+          left out: {names.join(', ')}
+          {leftOut > names.length ? ` and ${leftOut - names.length} more` : ''}.
         </p>
       )}
     </div>
+  )
+}
+
+const PICKER_PAGE = 100
+
+/**
+ * Naming devices one by one, out of an inventory of any size: found by the server, a page at
+ * a time. What has been chosen stays on the list whatever is searched for next, because a
+ * choice that cannot be seen cannot be taken back.
+ */
+function DevicePicker({ chosen, pushable, known, onFound, onToggle }: {
+  chosen: number[]
+  pushable: Set<string>
+  known: Record<number, Device>
+  onFound: (list: Device[]) => void
+  onToggle: (id: number) => void
+}) {
+  const [query, setQuery] = useState('')
+  const [found, setFound] = useState<Device[]>([])
+  const [total, setTotal] = useState(0)
+  const [offset, setOffset] = useState(0)
+  const [error, setError] = useState('')
+  const report = useRef(onFound)
+  report.current = onFound
+
+  useEffect(() => {
+    let current = true
+    // A moment after the last key, not one search for each letter.
+    const t = setTimeout(() => void (async () => {
+      try {
+        const r = await api.devices({ q: query.trim(), limit: PICKER_PAGE, offset })
+        if (!current) return
+        const list = r.devices ?? []
+        setFound(list)
+        setTotal(r.total)
+        report.current(list)
+        setError('')
+      } catch (e) {
+        if (current) setError(String(e))
+      }
+    })(), 250)
+    return () => { current = false; clearTimeout(t) }
+  }, [query, offset])
+
+  const row = (id: number, d: Device | undefined) => (
+    <label key={id} className="field-check">
+      <input type="checkbox" checked={chosen.includes(id)} onChange={() => onToggle(id)} />
+      {d ? d.hostname : `device ${id}`} <span className="muted">{d?.platform}</span>
+    </label>
+  )
+
+  return (
+    <>
+      <input
+        type="search"
+        value={query}
+        placeholder="search by name or address"
+        aria-label="Search for a device"
+        onChange={e => { setQuery(e.target.value); setOffset(0) }}
+      />
+      {error && <Banner tone="error">{error}</Banner>}
+      <div className="device-picker">
+        {chosen.map(id => row(id, known[id]))}
+        {found.filter(d => pushable.has(d.platform) && !chosen.includes(d.id)).map(d => row(d.id, d))}
+      </div>
+      <div className="row">
+        <span className="field-hint">
+          {total === 0
+            ? 'No device matches.'
+            : `${offset + 1} to ${offset + found.length} of ${total}, without those on a platform `
+              + 'this build does not write to'}
+        </span>
+        {offset > 0 && (
+          <button className="btn btn-sm" onClick={() => setOffset(Math.max(0, offset - PICKER_PAGE))}>
+            Previous
+          </button>
+        )}
+        {offset + found.length < total && (
+          <button className="btn btn-sm" onClick={() => setOffset(offset + PICKER_PAGE)}>Next</button>
+        )}
+      </div>
+    </>
   )
 }
 
@@ -693,9 +782,10 @@ function OptionsEditor({
             />
             <p className="field-hint">
               Minutes. The device puts its own configuration back unless the product
-              reconnects, reads the configuration, finds what was intended, and
-              confirms. This is what makes it safe to change an access list on a device
-              you reach through that access list.
+              reconnects{options.verify
+                ? ', reads the configuration, finds what was intended, and confirms'
+                : ' and confirms'}. This is what makes it safe to change an access list on
+              a device you reach through that access list.
             </p>
           </div>
         ) : (
@@ -717,7 +807,8 @@ function OptionsEditor({
           <p className="field-hint low-confidence">
             Every device will be recorded as <em>unverified</em> rather than applied.
             Devices accept configuration and decline to apply it, and nothing but a
-            read-back catches that.
+            read-back catches that. The product only connects to the device once more: if
+            that works, the change is kept, and if not, the device counts as failed.
           </p>
         )}
 
@@ -727,7 +818,9 @@ function OptionsEditor({
             checked={options.save}
             onChange={e => set('save', e.target.checked)}
           />
-          Save it, after it verifies
+          {options.verify
+            ? 'Save it, after it verifies'
+            : 'Save it, once the device has answered a new connection'}
         </label>
         {!options.save && (
           <p className="field-hint low-confidence">
@@ -755,7 +848,8 @@ function OptionsEditor({
           />
           <p className="field-hint">
             Devices. The change stops there and waits for somebody to look at the network
-            before the rest go. Zero means it does not pause.
+            before the rest go. A device that took only part of the change counts too.
+            Zero means it does not pause.
           </p>
         </div>
 

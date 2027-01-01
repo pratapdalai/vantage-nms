@@ -271,7 +271,10 @@ func lookup(claims map[string]any, name string) any {
 	return at
 }
 
-func personFrom(p model.SSOProvider, claims map[string]any) (model.SSOPerson, error) {
+// personFrom reads the claims of a token that has been verified. Groups that cannot be read
+// are not an error of the sign-in: who the person is, is known, and what follows from it for an
+// administrator is for the store to say. See model.SSOPerson.GroupsErr.
+func personFrom(p model.SSOProvider, claims map[string]any) model.SSOPerson {
 	who := model.SSOPerson{}
 	who.Subject, _ = claims["sub"].(string)
 	who.Email, _ = lookup(claims, p.EmailClaim).(string)
@@ -292,11 +295,13 @@ func personFrom(p model.SSOProvider, claims map[string]any) (model.SSOPerson, er
 		}
 	}
 
+	unreadable := fmt.Errorf("%w: its claim %.80q is not a list of groups; if the list is inside of it, "+
+		"name both, as in realm_access.roles", ErrProvider, p.GroupsClaim)
 	switch v := lookup(claims, p.GroupsClaim).(type) {
 	case nil:
-		if names, ok := claims["_claim_names"].(map[string]any); ok && p.DecidesRoles() {
+		if names, ok := claims["_claim_names"].(map[string]any); ok {
 			if _, left := names[p.GroupsClaim]; left {
-				return who, ErrGroupsLeftOut
+				who.GroupsErr = ErrGroupsLeftOut
 			}
 		}
 	case string:
@@ -305,15 +310,25 @@ func personFrom(p model.SSOProvider, claims map[string]any) (model.SSOPerson, er
 			who.Groups = []string{v}
 		}
 	case []any:
+		names := 0
 		for _, g := range v {
-			if s, ok := g.(string); ok && s != "" {
-				who.Groups = append(who.Groups, s)
+			if s, ok := g.(string); ok {
+				names++
+				if s != "" {
+					who.Groups = append(who.Groups, s)
+				}
 			}
 		}
+		if len(v) > 0 && names == 0 {
+			who.GroupsErr = unreadable // Of objects, for example.
+		}
 	default:
-		return who, fmt.Errorf("%w: its claim %.80q is not a list of groups", ErrProvider, p.GroupsClaim)
+		who.GroupsErr = unreadable
 	}
-	return who, nil
+	if !p.DecidesRoles() {
+		who.GroupsErr = nil // Nothing depends on them.
+	}
+	return who
 }
 
 // Check asks a provider for everything that can be asked without anybody signing in, for the

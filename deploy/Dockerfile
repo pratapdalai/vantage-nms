@@ -11,7 +11,7 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 ENV CGO_ENABLED=0
 COPY go.mod go.sum ./
@@ -29,10 +29,13 @@ RUN apk add --no-cache ca-certificates tzdata \
  && mkdir -p /var/lib/vantage && chown vantage:vantage /var/lib/vantage
 COPY --from=build /out/vantaged /usr/local/bin/vantaged
 
-# ICMP needs a raw socket. This capability grants exactly that and nothing else —
-# running the collector as root to ping things is a deployment-friction problem,
-# and the poller degrades to SNMP-only reachability if the capability is absent.
-RUN setcap cap_net_raw+ep /usr/local/bin/vantaged || true
+# Pings need a raw socket. This capability on the file grants exactly that and nothing else, to
+# a process that is not root. Docker's default for containers includes it. Where it is taken
+# away (cap_drop: ALL, or the restricted profile of Kubernetes) the program could not be
+# started at all: leave these two lines out there, and pings go through the sysctl
+# net.ipv4.ping_group_range, which Docker sets by itself and Kubernetes lists as a safe one.
+RUN apk add --no-cache --virtual .setcap libcap-setcap \
+ && setcap cap_net_raw+ep /usr/local/bin/vantaged && apk del .setcap
 
 USER vantage
 VOLUME /var/lib/vantage

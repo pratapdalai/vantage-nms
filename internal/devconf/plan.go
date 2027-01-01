@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/drivers"
 	"github.com/pratapdalai/vantage-nms/internal/model"
@@ -417,8 +418,10 @@ func finish(p plan, d *drivers.Driver, dev DeviceContext, current Prepared,
 		disp.Notes = append(disp.Notes, model.NoteDerived)
 	}
 
-	if d.ConfirmSupported() && opts.Confirm {
+	if d.ConfirmSupported() && opts.Confirm && opts.Verify {
 		disp.Notes = append(disp.Notes, model.NoteConfirmArmed)
+	} else if d.ConfirmSupported() && opts.Confirm {
+		disp.Notes = append(disp.Notes, model.NoteConfirmUnread)
 	} else {
 		disp.Notes = append(disp.Notes, model.NoteNoConfirm)
 	}
@@ -450,6 +453,9 @@ func finish(p plan, d *drivers.Driver, dev DeviceContext, current Prepared,
 	}
 	if slices.ContainsFunc(p.body, func(l model.PushPlanLine) bool { return l.Op == model.PlanControl }) {
 		disp.Notes = append(disp.Notes, model.NoteLeaving)
+	}
+	if armsOnEntering(d, opts) && time.Duration(len(p.body))*timePerLine > time.Duration(opts.ConfirmMinutes)*time.Minute/2 {
+		disp.Notes = append(disp.Notes, model.NoteTimerShort)
 	}
 	if n := disp.Adds + disp.Removes; n >= model.LargePlanLines {
 		disp.Notes = append(disp.Notes, model.NoteLarge)
@@ -491,6 +497,16 @@ func finish(p plan, d *drivers.Driver, dev DeviceContext, current Prepared,
 	return out, nil
 }
 
+// timePerLine is a careful guess at how long a device takes over one line that is typed.
+const timePerLine = 100 * time.Millisecond
+
+// armsOnEntering says whether the revert timer runs while the lines are typed. Elsewhere it is
+// started when all of them are there.
+func armsOnEntering(d *drivers.Driver, opts model.PushOptions) bool {
+	p := d.Config.Push
+	return d.ConfirmSupported() && opts.Confirm && len(p.ConfirmEnter) > 0 && p.ConfirmBegin == ""
+}
+
 // scaffolding is the control sequence the executor will wrap the body in, rendered for
 // display with the placeholders already substituted.
 func scaffolding(d *drivers.Driver, opts model.PushOptions) (pre, post []model.PushPlanLine) {
@@ -514,18 +530,18 @@ func scaffolding(d *drivers.Driver, opts model.PushOptions) (pre, post []model.P
 	for _, c := range p.Exit {
 		post = append(post, model.PushPlanLine{Op: model.PlanControl, Text: c})
 	}
+	confirm := "sent only after the device is seen to still be reachable and the result verified"
+	save := "sent after it verifies, so that a change which turns out to be wrong is still undone by a power cycle"
+	if !opts.Verify {
+		confirm = "sent once the device has answered a new connection; nothing is read back"
+		save = "sent once the device has answered a new connection, without the change having been checked; " +
+			"after that a power cycle no longer undoes it"
+	}
 	if confirming {
-		post = append(post, model.PushPlanLine{
-			Op:   model.PlanControl,
-			Text: substitute(p.ConfirmCommit, opts, ""),
-			Why:  "sent only after the device is seen to still be reachable and the result verified",
-		})
+		post = append(post, model.PushPlanLine{Op: model.PlanControl, Text: substitute(p.ConfirmCommit, opts, ""), Why: confirm})
 	}
 	if p.Save != "" && opts.Save {
-		post = append(post, model.PushPlanLine{
-			Op: model.PlanControl, Text: p.Save,
-			Why: "sent after it verifies, so that a change which turns out to be wrong is still undone by a power cycle",
-		})
+		post = append(post, model.PushPlanLine{Op: model.PlanControl, Text: p.Save, Why: save})
 	}
 	return pre, post
 }

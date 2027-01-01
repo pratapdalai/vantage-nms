@@ -141,8 +141,21 @@ type Claims struct {
 	SessionVersion int `json:"sv"`
 	// Method is how the person signed in: MethodSSO, or empty for a password.
 	Method string `json:"m,omitempty"`
+	// Repair is set for somebody who may do nothing but correct the settings of a provider.
+	Repair *Repair `json:"repair,omitempty"`
 	jwt.RegisteredClaims
 }
+
+// Repair is what an administrator was let in for whom the settings of an identity provider
+// would have shut out: which provider, and what they need to know to put it right.
+type Repair struct {
+	ProviderID int64    `json:"provider_id"`
+	Why        string   `json:"why"`
+	Groups     []string `json:"groups"` // what the provider said, or the first of it
+}
+
+// RepairTTL is how long such a session lasts.
+const RepairTTL = time.Hour
 
 // SessionTTL is how long a session lasts before re-authentication is required.
 const SessionTTL = 12 * time.Hour
@@ -174,6 +187,18 @@ func (s *Signer) Issue(userID, tenantID int64, email, role string, sessionVersio
 func (s *Signer) IssueUntil(expires time.Time, method string, userID, tenantID int64, email, role string,
 	sessionVersion int) (string, time.Time, error) {
 
+	return s.issue(expires, method, nil, userID, tenantID, email, role, sessionVersion)
+}
+
+// IssueRepair mints a token for somebody who came through a provider and may only correct its
+// settings.
+func (s *Signer) IssueRepair(what Repair, userID, tenantID int64, email, role string, sessionVersion int) (string, time.Time, error) {
+	return s.issue(time.Now().Add(RepairTTL), MethodSSO, &what, userID, tenantID, email, role, sessionVersion)
+}
+
+func (s *Signer) issue(expires time.Time, method string, repair *Repair, userID, tenantID int64, email, role string,
+	sessionVersion int) (string, time.Time, error) {
+
 	claims := Claims{
 		UserID:         userID,
 		TenantID:       tenantID,
@@ -181,6 +206,7 @@ func (s *Signer) IssueUntil(expires time.Time, method string, userID, tenantID i
 		Role:           role,
 		SessionVersion: sessionVersion,
 		Method:         method,
+		Repair:         repair,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    "vantage",
 			Subject:   strconv.FormatInt(userID, 10),

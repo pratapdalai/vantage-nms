@@ -201,7 +201,16 @@ type NewPushJob struct {
 }
 
 // CreatePushJob writes a job in the planning state.
+//
+// That there is something to send is checked here and not by the table, which has to let a job
+// stay when the template or the configuration it was made from is deleted.
 func (s *Store) CreatePushJob(ctx context.Context, j NewPushJob) (int64, error) {
+	if j.Kind == model.PushRestore && j.SourceVersionID == nil {
+		return 0, Refusal("a restore needs a stored configuration to restore from")
+	}
+	if j.Kind == model.PushSnippet && j.TemplateID == nil && len(j.BodyEnc) == 0 {
+		return 0, Refusal("a snippet needs either a template or a body of configuration lines")
+	}
 	sel, err := json.Marshal(j.Selector)
 	if err != nil {
 		return 0, err
@@ -240,7 +249,8 @@ const pushJobCols = `id, tenant_id, name, kind, state, template_id, source_versi
     template_name, source_label, selector, options, variables_shown, requested_by,
     requested_at, planned_at, approved_by, approved_at, started_at, finished_at,
     risk, devices_total, devices_changed, devices_no_change, devices_failed,
-    devices_blocked, devices_skipped, error, redact_rev`
+    devices_blocked, devices_skipped, error, redact_rev,
+    state = 'applying' AND claimed_by IS NULL`
 
 // pushJobColsJ is the same list qualified for the UPDATE ... RETURNING in
 // ClaimPushJobs. Written out rather than derived from the one above by replacing "id,"
@@ -252,7 +262,8 @@ const pushJobColsJ = `j.id, j.tenant_id, j.name, j.kind, j.state, j.template_id,
     j.variables_shown, j.requested_by, j.requested_at, j.planned_at, j.approved_by,
     j.approved_at, j.started_at, j.finished_at, j.risk, j.devices_total,
     j.devices_changed, j.devices_no_change, j.devices_failed, j.devices_blocked,
-    j.devices_skipped, j.error, j.redact_rev`
+    j.devices_skipped, j.error, j.redact_rev,
+    j.state = 'applying' AND j.claimed_by IS NULL`
 
 func scanPushJob(row pgx.Row) (model.PushJob, error) {
 	var j model.PushJob
@@ -264,7 +275,7 @@ func scanPushJob(row pgx.Row) (model.PushJob, error) {
 		&j.RequestedBy, &j.RequestedAt, &j.PlannedAt, &j.ApprovedBy, &j.ApprovedAt,
 		&j.StartedAt, &j.FinishedAt, &risk, &j.DevicesTotal, &j.DevicesChanged,
 		&j.DevicesNoChange, &j.DevicesFailed, &j.DevicesBlocked, &j.DevicesSkipped,
-		&j.Error, &rev)
+		&j.Error, &rev, &j.Waiting)
 	if err != nil {
 		return j, err
 	}
@@ -355,10 +366,10 @@ func (s *Store) PushJobBody(ctx context.Context, tenantID, jobID int64, vlt *vau
 		return sec.Token, nil
 	}
 	if tmpl == nil {
-		// A snippet job with neither is refused by a CHECK at insert, so reaching here
-		// means the template was deleted between planning and applying. Reported as the
-		// absence it is rather than as an empty body, because an empty body would plan
-		// as "nothing to do" and the job would quietly succeed having done nothing.
+		// CreatePushJob writes no snippet with neither, so reaching here means that the
+		// template has been deleted since. Reported as the absence it is rather than as an
+		// empty body, because an empty body would plan as "nothing to do" and the job would
+		// quietly succeed having done nothing.
 		return "", fmt.Errorf("%w: the template this job was built from has been deleted", ErrNoConfigBody)
 	}
 	return s.PushTemplateBody(ctx, tenantID, *tmpl, vlt)
@@ -395,17 +406,16 @@ func orLost(ctx context.Context, tag pgconn.CommandTag, err error) error {
 	return err
 }
 
-// SetPushJobState moves a job, optionally recording an error. The devices in scope are
-// counted here because planning is what finds them, and the page asks somebody to confirm
-// "send this to N devices" before anything has finished.
+// SetPushJobState moves a job, optionally recording an error. Its devices are counted here
+// because planning is what finds out about them, and whoever decides about the change has to
+// see how many already match and how many are left out before anything has finished.
 func (s *Store) SetPushJobState(ctx context.Context, tenantID, id int64,
 	state model.PushJobState, errText string) error {
 
 	tag, err := s.pool.Exec(ctx, `
-        UPDATE config_push_jobs
+        UPDATE config_push_jobs j
            SET state = $3,
                error = CASE WHEN $4 <> '' THEN $4 ELSE error END,
-               devices_total = (SELECT count(*) FROM config_push_tasks WHERE job_id = $2),
                redact_seq = redact_seq + 1,
                redact_rev = CASE WHEN $4 <> '' THEN config_masking_rev(tenant_id, LEAST(redact_rev, $5), $6, $7) ELSE redact_rev END,
                planned_at  = CASE WHEN $3 = 'planned'  THEN now() ELSE planned_at END,
@@ -418,10 +428,11 @@ func (s *Store) SetPushJobState(ctx context.Context, tenantID, id int64,
                                   THEN NULL ELSE claimed_by END,
                claimed_at  = CASE WHEN $3 IN ('planned','paused','applied','partial',
                                               'failed','cancelled')
-                                  THEN NULL ELSE claimed_at END
-         WHERE tenant_id = $1 AND id = $2
+                                  THEN NULL ELSE claimed_at END, `+setPushTally+`
+          FROM `+pushTally+`
+         WHERE j.id = $1 AND tenant_id = $2
            AND ($8::text IS NULL OR (state = 'planning' AND claimed_by = $8))`,
-		tenantID, id, string(state), truncErr(errText),
+		id, tenantID, string(state), truncErr(errText),
 		model.RedactRev, s.masking.rules, s.masking.since, planner(ctx))
 	return orLost(ctx, tag, err)
 }
@@ -450,7 +461,7 @@ func (s *Store) SetPushJobRisk(ctx context.Context, tenantID, id int64, risk mod
 func (s *Store) ApprovePushJob(ctx context.Context, tenantID, id int64, who, worker string) error {
 	tag, err := s.pool.Exec(ctx, `
         UPDATE config_push_jobs
-           SET state = 'applying', approved_by = $3, approved_at = now(),
+           SET state = 'applying', approved_by = $3, approved_at = now(), worked_on = now(),
                started_at = COALESCE(started_at, now()),
                canary_passed = canary_passed OR state = 'paused',
                claimed_by = NULLIF($4, ''), claimed_at = CASE WHEN $4 <> '' THEN now() END
@@ -511,6 +522,11 @@ func (s *Store) PausePushJob(ctx context.Context, id int64, worker string) (paus
 		if state != model.PushJobApplying {
 			return ErrPushClaimLost
 		}
+		// Nothing is being sent while a job is paused. A device whose result was lost would
+		// else stay marked for as long as nobody looks, and no other change could have it.
+		if _, err := abandonPushTasks(ctx, tx, id, model.NoteResultLost); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `
             UPDATE config_push_jobs j
                SET state = 'paused', claimed_by = NULL, claimed_at = NULL, `+setPushTally+`
@@ -556,7 +572,7 @@ func (s *Store) CancelPushJob(ctx context.Context, tenantID, id int64) (model.Pu
 
 	// Of a job that has begun, somebody still has to say what became of its devices. That is
 	// the server applying it, or, if that is gone or there is none, whichever takes it up:
-	// one without an end is claimed by ClaimPushJobs.
+	// one without an end is claimed by ClaimPushEndings.
 	if _, err := tx.Exec(ctx, `
         UPDATE config_push_jobs
            SET state = 'cancelled',
@@ -573,20 +589,93 @@ func (s *Store) CancelPushJob(ctx context.Context, tenantID, id int64) (model.Pu
          WHERE job_id = $1 AND state IN ('pending','planned','planning')`, id); err != nil {
 		return "", err
 	}
+	if err := countPushTasks(ctx, tx, id); err != nil {
+		return "", err
+	}
 	return model.PushJobState(prev), tx.Commit(ctx)
 }
 
-// ClaimPushJobs takes jobs that need work, for this collector only.
-func (s *Store) ClaimPushJobs(ctx context.Context, limit int, worker string) ([]model.PushJob, error) {
+// pushWorkedOn is when somebody last did something about a job, called j: approved it, sent
+// something to a device or finished one. That a server has claimed it, or begun to read a
+// device, is not enough. One that gets no further, over and over, would keep an old approval
+// alive. The times of the devices are what there is for a job from before worked_on.
+const pushWorkedOn = `CASE WHEN j.worked_on IS NOT NULL THEN GREATEST(j.worked_on, j.approved_at)
+	ELSE GREATEST(j.requested_at, j.approved_at,
+	     (SELECT max(GREATEST(t.started_at, t.finished_at)) FROM config_push_tasks t WHERE t.job_id = j.id)) END`
+
+// workOnPushJob says whether the approval of a job has lapsed, see ClaimPushJobs. If it has not,
+// and renew is set, it holds for that long again from now on. It never comes back to life:
+// whatever a server finds out that stood still for a week is a week too late.
+//
+// It is asked before anything is written to the devices of the job, whose times it goes by where
+// nothing else is known.
+func workOnPushJob(ctx context.Context, tx pgx.Tx, job int64, lapse time.Duration, renew bool) error {
+	var lapsed bool
+	err := tx.QueryRow(ctx, `
+        UPDATE config_push_jobs j
+           SET worked_on = CASE WHEN $3 AND w.at >= clock_timestamp() - $2::interval THEN clock_timestamp() ELSE w.at END
+          FROM (SELECT j.id, `+pushWorkedOn+` AS at FROM config_push_jobs j WHERE j.id = $1) w
+         WHERE j.id = w.id
+        RETURNING w.at < clock_timestamp() - $2::interval`, job, lapse.String(), renew).Scan(&lapsed)
+	if err == nil && lapsed {
+		err = ErrPushLapsed
+	}
+	return err
+}
+
+// nobodyPushes says that no server applies changes. The wait is for one that is only being
+// restarted, and may come back without having said that it would.
+const nobodyPushes = `NOT EXISTS (SELECT 1 FROM cluster_nodes
+	WHERE 'push' = ANY(roles) AND last_seen_at >= now() - GREATEST(dead_after, interval '15 minutes'))`
+
+// ClaimPushJobs takes jobs to plan or to apply, for a server that writes to devices.
+//
+// lapse is how long an approval holds while nobody works on the job. What was approved for
+// tonight is not for next week, when the server that was switched off is started again.
+func (s *Store) ClaimPushJobs(ctx context.Context, limit int, worker string, lapse time.Duration) ([]model.PushJob, error) {
 	if limit <= 0 {
 		limit = 4
 	}
+	return s.claimPushJobs(ctx, limit, worker, `
+		j.state = 'planning' OR j.state = 'applying' AND `+pushWorkedOn+` >= now() - $3::interval`, lapse.String())
+}
+
+// ClaimWaitingPushJobs takes approved jobs that have been waiting for a server for more than half
+// the time that their approval holds. They are for a server that has no place free: what
+// somebody approved is not to come to nothing because other changes take long.
+func (s *Store) ClaimWaitingPushJobs(ctx context.Context, limit int, worker string, lapse time.Duration) ([]model.PushJob, error) {
+	return s.claimPushJobs(ctx, limit, worker, `
+		j.state = 'applying' AND `+pushWorkedOn+` >= now() - $3::interval
+			AND `+pushWorkedOn+` < now() - $3::interval / 2`, lapse.String())
+}
+
+// NobodyPushes says whether there is no server that applies changes.
+func (s *Store) NobodyPushes(ctx context.Context) (nobody bool, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT `+nobodyPushes).Scan(&nobody)
+	return nobody, err
+}
+
+// ClaimPushEndings takes jobs that nothing more is to be sent for and that have no end yet, so
+// that somebody says what became of their devices. Any server can do that.
+//
+// They are those that were cancelled when they had begun, and those that were approved and
+// that nobody has gone on with: for as long as lapse, or, where unserved is set, for a while in
+// which there was no server that applies changes at all.
+func (s *Store) ClaimPushEndings(ctx context.Context, limit int, worker string, lapse time.Duration, unserved bool) ([]model.PushJob, error) {
+	return s.claimPushJobs(ctx, limit, worker, `
+		j.state = 'cancelled' AND j.finished_at IS NULL
+		OR j.state = 'applying' AND (`+pushWorkedOn+` < now() - $3::interval
+			OR $4 AND `+pushWorkedOn+` < now() - interval '15 minutes' AND `+nobodyPushes+`)`, lapse.String(), unserved)
+}
+
+func (s *Store) claimPushJobs(ctx context.Context, limit int, worker, which string, args ...any) ([]model.PushJob, error) {
 	rows, err := s.pool.Query(ctx, `
         WITH due AS (
-            SELECT id FROM config_push_jobs
-             WHERE claimed_by IS NULL
-               AND (state IN ('planning', 'applying') OR (state = 'cancelled' AND finished_at IS NULL))
-             ORDER BY requested_at
+            SELECT id FROM config_push_jobs j
+             WHERE claimed_by IS NULL AND (`+which+`)
+             -- What has begun comes first and is concluded, then what was approved first, and a
+             -- plan that nobody waits for with half a network changed comes last.
+             ORDER BY (state = 'applying') DESC, started_at, requested_at
              LIMIT $1
              FOR UPDATE SKIP LOCKED
         )
@@ -594,7 +683,7 @@ func (s *Store) ClaimPushJobs(ctx context.Context, limit int, worker string) ([]
            SET claimed_by = $2, claimed_at = now()
           FROM due
          WHERE j.id = due.id
-        RETURNING `+pushJobColsJ, limit, worker)
+        RETURNING `+pushJobColsJ, append([]any{limit, worker}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -651,6 +740,13 @@ const (
                devices_skipped   = c.skipped`
 )
 
+// countPushTasks brings the counts on a job up to date, so that whoever looks at it while it is
+// under way sees how far it has got. The job is to be locked by then.
+func countPushTasks(ctx context.Context, tx pgx.Tx, job int64) error {
+	_, err := tx.Exec(ctx, `UPDATE config_push_jobs j SET `+setPushTally+` FROM `+pushTally+` WHERE j.id = $1`, job)
+	return err
+}
+
 // FinishPushJob writes the counts and the final state together, for a job that ends while it
 // is being planned. One that has begun to change devices is ended by SettlePushJob.
 func (s *Store) FinishPushJob(ctx context.Context, tenantID, id int64,
@@ -687,6 +783,9 @@ var ErrPushUnfinished = errors.New("there are devices left to change")
 type PushEnding struct {
 	// Skip is why the devices that were not begun on are left out. Without it there may be none.
 	Skip string
+	// Lost is what is said about devices that are still marked as being changed. Without it,
+	// that their results could not be recorded.
+	Lost string
 	// Error is why the job could not go on, if that is not a matter of one device.
 	Error string
 	// Name decides what the job is called, from what its devices did.
@@ -727,7 +826,10 @@ func (s *Store) SettlePushJob(ctx context.Context, id int64, worker string, e Pu
 		switch {
 		case out.Before && state.Terminal():
 		case mine && (state == model.PushJobApplying || state == model.PushJobCancelled):
-			if out.Lost, err = abandonPushTasks(ctx, tx, id, model.NoteResultLost); err != nil {
+			if e.Lost == "" {
+				e.Lost = model.NoteResultLost
+			}
+			if out.Lost, err = abandonPushTasks(ctx, tx, id, e.Lost); err != nil {
 				return err
 			}
 			if err := leaveOutPushTasks(ctx, tx, id, state, e.Skip); err != nil {
@@ -903,23 +1005,41 @@ func (s *Store) PushTaskPlanBody(ctx context.Context, taskID int64, vlt *vault.V
 	}
 	var lines []model.PushPlanLine
 	if err := json.Unmarshal([]byte(sec.Token), &lines); err != nil {
-		return nil, fmt.Errorf("the stored plan could not be read: %w", err)
+		return nil, fmt.Errorf("%w: the stored plan could not be read: %v", ErrNoConfigBody, err)
 	}
 	return lines, nil
 }
 
-// StartPushTask marks a device as being written to.
+// StartPushTask marks a device as being written to, and with that keeps every other change away
+// from it: ErrDeviceBusy says that another one has it. The device is only read after this, and
+// MaySendToPushTask is asked before anything is sent.
 //
 // It may be asked again when it is not known whether the first answer got lost, and so it takes a
 // device that is marked already. What another server had marked is ended by AbandonedPushTasks
 // before this one starts.
 //
-// It is also the last question before a device is touched: whether the job is still this
-// server's to apply. ErrPushClaimLost says that it is not, and nothing may be sent.
-func (s *Store) StartPushTask(ctx context.Context, taskID int64, worker string) error {
-	return s.ofOwnJob(ctx, taskID, worker, func(tx pgx.Tx, state model.PushJobState) error {
+// ErrPushClaimLost says that the job is not this server's to apply. ErrPushLapsed says that its
+// approval no longer holds: a server can also stand still with a job, on a computer that was
+// suspended, and go on days later as if nothing had happened. lapse is as for ClaimPushJobs.
+func (s *Store) StartPushTask(ctx context.Context, taskID int64, worker string, lapse time.Duration) error {
+	err := s.ofOwnJob(ctx, taskID, worker, func(tx pgx.Tx, job int64, state model.PushJobState) error {
 		if state != model.PushJobApplying {
 			return ErrPushClaimLost
+		}
+		if err := workOnPushJob(ctx, tx, job, lapse, false); err != nil {
+			return err
+		}
+		// Also while another one's revert timer runs. The command that confirms one of them
+		// confirms both, and the timer that undoes one undoes both.
+		var other int64
+		err := tx.QueryRow(ctx, `
+            SELECT o.job_id FROM config_push_tasks t JOIN config_push_tasks o ON o.device_id = t.device_id AND o.id <> t.id
+             WHERE t.id = $1 AND (o.state = 'applying' OR `+timerRuns("o")+`) LIMIT 1`, taskID).Scan(&other)
+		if err == nil {
+			return fmt.Errorf("%w: change %d", ErrDeviceBusy, other)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
 		}
 		tag, err := tx.Exec(ctx, `
             UPDATE config_push_tasks
@@ -930,25 +1050,67 @@ func (s *Store) StartPushTask(ctx context.Context, taskID int64, worker string) 
 		}
 		return err
 	})
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.ConstraintName == "config_push_tasks_one_change_idx" {
+		return ErrDeviceBusy // by one that was marked in the same moment
+	}
+	return err
 }
+
+// ErrDeviceBusy is returned for a device that another change is being made to.
+var ErrDeviceBusy = errors.New("another change is being made to this device")
+
+// MaySendToPushTask is the last question before something is sent to a device that was marked by
+// StartPushTask, whose errors it returns: reading the device takes long enough for the job to be
+// cancelled, to be taken over, or for the computer to be suspended.
+//
+// With a timer it is about the command that has the device start one of that length, and records
+// that it runs. That is done before the command, because a server that is lost right after it
+// leaves a device that is about to put its own configuration back.
+func (s *Store) MaySendToPushTask(ctx context.Context, taskID int64, worker string, lapse, timer time.Duration) error {
+	return s.ofOwnJob(ctx, taskID, worker, func(tx pgx.Tx, job int64, state model.PushJobState) error {
+		if state != model.PushJobApplying {
+			return ErrPushClaimLost
+		}
+		if err := workOnPushJob(ctx, tx, job, lapse, true); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
+            UPDATE config_push_tasks
+               SET confirm_armed_at = CASE WHEN $2 THEN clock_timestamp() END,
+                   confirm_until = CASE WHEN $2 THEN clock_timestamp() + $3::interval END, confirmed_at = NULL
+             WHERE id = $1 AND state = 'applying'`, taskID, timer > 0, timer.String())
+		if err == nil && tag.RowsAffected() == 0 {
+			err = ErrPushClaimLost
+		}
+		return err
+	})
+}
+
+// ErrPushLapsed is returned for a job that was approved too long ago to go on with.
+var ErrPushLapsed = errors.New("nobody has worked on this change for too long since it was approved")
 
 // LeavePushTask takes back that a device was marked as being written to, when nothing was done
 // to it after all. It is asked where it is not known whether the mark was made.
 func (s *Store) LeavePushTask(ctx context.Context, taskID int64, worker string) error {
-	return s.ofOwnJob(ctx, taskID, worker, func(tx pgx.Tx, state model.PushJobState) error {
+	return s.ofOwnJob(ctx, taskID, worker, func(tx pgx.Tx, job int64, state model.PushJobState) error {
 		to, finished := model.PushTaskPlanned, false
 		if state == model.PushJobCancelled {
 			to, finished = model.PushTaskCancelled, true
 		}
 		_, err := tx.Exec(ctx, `
-            UPDATE config_push_tasks SET state = $2, started_at = NULL, finished_at = CASE WHEN $3 THEN now() END
+            UPDATE config_push_tasks SET state = $2, started_at = NULL, finished_at = CASE WHEN $3 THEN now() END,
+                   confirm_armed_at = NULL, confirm_until = NULL
              WHERE id = $1 AND state = 'applying'`, taskID, string(to), finished)
-		return err
+		if err != nil {
+			return err
+		}
+		return countPushTasks(ctx, tx, job)
 	})
 }
 
 // ofOwnJob does something to a device while its job is this worker's, see ownPushJob.
-func (s *Store) ofOwnJob(ctx context.Context, taskID int64, worker string, do func(pgx.Tx, model.PushJobState) error) error {
+func (s *Store) ofOwnJob(ctx context.Context, taskID int64, worker string, do func(tx pgx.Tx, job int64, state model.PushJobState) error) error {
 	return s.InTx(ctx, func(tx pgx.Tx) error {
 		var job int64
 		err := tx.QueryRow(ctx, `SELECT job_id FROM config_push_tasks WHERE id = $1`, taskID).Scan(&job)
@@ -962,7 +1124,7 @@ func (s *Store) ofOwnJob(ctx context.Context, taskID int64, worker string, do fu
 		if err != nil {
 			return err
 		}
-		return do(tx, state)
+		return do(tx, job, state)
 	})
 }
 
@@ -978,12 +1140,16 @@ func (s *Store) AbandonedPushTasks(ctx context.Context, jobID int64, worker, rea
 		if _, err := ownPushJob(ctx, tx, jobID, worker); err != nil {
 			return err
 		}
-		n, err = abandonPushTasks(ctx, tx, jobID, reason)
-		return err
+		if n, err = abandonPushTasks(ctx, tx, jobID, reason); err != nil || n == 0 {
+			return err
+		}
+		return countPushTasks(ctx, tx, jobID)
 	})
 	return n, err
 }
 
+// abandonPushTasks leaves the times of a revert timer as they are: it runs on the device, whoever
+// has stopped looking at it.
 func abandonPushTasks(ctx context.Context, tx pgx.Tx, jobID int64, reason string) (int64, error) {
 	ver, err := json.Marshal(model.PushVerification{Reason: reason})
 	if err != nil {
@@ -1005,10 +1171,15 @@ type PushTaskResult struct {
 	Verification  model.PushVerification
 	Transcript    string
 	Rollback      *StoredPlan
-	ArmedAt       *time.Time
-	ConfirmedAt   *time.Time
-	Error         string
-	Reason        string
+	// Armed says that the device has started its revert timer, or may have. When was recorded
+	// by MaySendToPushTask.
+	Armed       bool
+	ConfirmedAt *time.Time
+	Error       string
+	Reason      string
+	// Lapse is as for ClaimPushJobs, for a device that a change was being made to. The work on
+	// it keeps the approval of the others, if it was done in time.
+	Lapse time.Duration
 }
 
 // FinishPushTask records the outcome.
@@ -1025,25 +1196,49 @@ func (s *Store) FinishPushTask(ctx context.Context, r PushTaskResult) error {
 	tr := storable(r.Transcript, model.MaxTranscriptBytes)
 
 	return s.InTx(ctx, func(tx pgx.Tx) error {
+		// The job before the device, as everybody else locks them. Two that do it the other way
+		// round wait for each other.
+		var job int64
+		err := tx.QueryRow(ctx, `
+        SELECT id FROM config_push_jobs WHERE id = (SELECT job_id FROM config_push_tasks WHERE id = $1) FOR NO KEY UPDATE`,
+			r.TaskID).Scan(&job)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrPushClaimLost
+		}
+		if err != nil {
+			return err
+		}
+		if r.Lapse > 0 {
+			// The result is recorded in any case: it says what was done to the device.
+			if err := workOnPushJob(ctx, tx, job, r.Lapse, true); err != nil && !errors.Is(err, ErrPushLapsed) {
+				return err
+			}
+		}
 		tag, err := tx.Exec(ctx, `
         UPDATE config_push_tasks t
            SET state = $2, finished_at = now(),
                pre_version_id = COALESCE($3, pre_version_id),
                post_version_id = COALESCE($4, post_version_id),
                verification = $5, transcript = $6,
-               confirm_armed_at = $7, confirmed_at = $8,
+               confirm_armed_at = CASE WHEN $7 THEN confirm_armed_at END,
+               confirm_until = CASE WHEN $7 THEN confirm_until END, confirmed_at = $8,
                error = $9, reason = $10, redact_seq = redact_seq + 1,
                redact_rev = config_masking_rev(tenant_id, LEAST(redact_rev, $13), $11, $12)
          WHERE id = $1 AND `+stillPlanned("$14")+`
            AND ($14::text IS NOT NULL OR t.state IN ('applying', 'unverified', $2))`,
 			r.TaskID, string(r.State), r.PreVersionID, r.PostVersionID, ver, tr,
-			r.ArmedAt, r.ConfirmedAt, truncErr(r.Error), storable(r.Reason, len(r.Reason)),
+			r.Armed, r.ConfirmedAt, truncErr(r.Error), storable(r.Reason, len(r.Reason)),
 			s.masking.rules, s.masking.since, model.RedactRev, planner(ctx))
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
 			return ErrPushClaimLost
+		}
+		if planner(ctx) == nil {
+			if err := countPushTasks(ctx, tx, job); err != nil {
+				return err
+			}
 		}
 		if r.Rollback == nil {
 			return nil
@@ -1067,9 +1262,10 @@ func (s *Store) FinishPushTask(ctx context.Context, r PushTaskResult) error {
 	})
 }
 
-const pushTaskCols = `id, job_id, tenant_id, device_id, hostname, platform, seq, state,
+var pushTaskCols = `id, job_id, tenant_id, device_id, hostname, platform, seq, state,
     strategy, confirm_mode, plan, plan_base_hash, rollback, pre_version_id,
-    post_version_id, verification, transcript, confirm_armed_at, confirmed_at,
+    post_version_id, verification, transcript, confirm_armed_at, confirm_until, confirmed_at,
+    COALESCE(` + timerRuns("config_push_tasks") + `, FALSE),
     started_at, finished_at, error, reason, redact_rev`
 
 func scanPushTask(row pgx.Row) (model.PushTask, error) {
@@ -1081,7 +1277,7 @@ func scanPushTask(row pgx.Row) (model.PushTask, error) {
 	err := row.Scan(&t.ID, &t.JobID, &t.TenantID, &devID, &t.Hostname, &t.Platform,
 		&t.Seq, &state, &t.Plan.Strategy, &t.ConfirmMode, &plan, &t.Plan.BaseHash,
 		&back, &t.PreVersionID, &t.PostVersionID, &ver, &t.Transcript,
-		&t.ConfirmArmedAt, &t.ConfirmedAt, &t.StartedAt, &t.FinishedAt,
+		&t.ConfirmArmedAt, &t.ConfirmUntil, &t.ConfirmedAt, &t.TimerRunning, &t.StartedAt, &t.FinishedAt,
 		&t.Error, &t.Reason, &rev)
 	if err != nil {
 		return t, err
@@ -1187,7 +1383,8 @@ func (s *Store) PushCanary(ctx context.Context, jobID int64) (changed int, passe
 	return changed, passed, err
 }
 
-// PushTaskStateCounts is a job's tally, for deciding its final state.
+// PushTaskStateCounts is a job's tally, for deciding its final state. A device that was not
+// read back because the job asked for that is counted under PushTaskUnchecked.
 func (s *Store) PushTaskStateCounts(ctx context.Context, jobID int64) (map[model.PushTaskState]int, error) {
 	return pushTaskStateCounts(ctx, s.pool, jobID)
 }
@@ -1196,7 +1393,8 @@ func pushTaskStateCounts(ctx context.Context, q interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }, jobID int64) (map[model.PushTaskState]int, error) {
 	rows, err := q.Query(ctx,
-		`SELECT state, count(*) FROM config_push_tasks WHERE job_id = $1 GROUP BY state`, jobID)
+		`SELECT CASE WHEN state = 'unverified' AND (verification->>'waived')::boolean THEN 'unchecked' ELSE state END, count(*)
+           FROM config_push_tasks WHERE job_id = $1 GROUP BY 1`, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -1213,6 +1411,14 @@ func pushTaskStateCounts(ctx context.Context, q interface {
 	return out, rows.Err()
 }
 
+// timerRuns holds for a task whose device is counting down to its old configuration. When the
+// time is up the device has put that back by itself, and nothing is about to happen any more.
+// The minute more is for a device that starts to count later, and that takes a while over it.
+func timerRuns(task string) string {
+	return `(` + task + `.confirm_armed_at IS NOT NULL AND ` + task + `.confirmed_at IS NULL
+	AND ` + task + `.confirm_until + interval '1 minute' > now())`
+}
+
 // ArmedPushTasks lists devices sitting with a revert timer running and no confirmation.
 //
 // This is the query behind the one banner in the product that reports on the product
@@ -1220,11 +1426,12 @@ func pushTaskStateCounts(ctx context.Context, q interface {
 // devices that are about to put their own configurations back, and no other screen
 // would ever mention it: the job looks like it is still applying, the devices look
 // fine, and in four minutes they change underneath everybody.
-// A tenant of 0 means all of them.
+// It includes the device that is being changed right now, for a moment. A tenant of 0 means all
+// of them.
 func (s *Store) ArmedPushTasks(ctx context.Context, tenantID int64) ([]model.PushTask, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT `+pushTaskCols+` FROM config_push_tasks
-          WHERE $1::bigint IN (0, tenant_id) AND confirm_armed_at IS NOT NULL AND confirmed_at IS NULL
+          WHERE $1::bigint IN (0, tenant_id) AND `+timerRuns("config_push_tasks")+`
           ORDER BY confirm_armed_at`, tenantID)
 	if err != nil {
 		return nil, err
@@ -1239,6 +1446,33 @@ func (s *Store) ArmedPushTasks(ctx context.Context, tenantID int64) ([]model.Pus
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// PushOverlap is another change that is being made, or is half made, to some of the same devices.
+type PushOverlap struct {
+	JobID   int64  `json:"job_id"`
+	Name    string `json:"name"`
+	Devices int    `json:"devices"`
+}
+
+// PushOverlaps lists them for the devices that a job is still to change.
+func (s *Store) PushOverlaps(ctx context.Context, tenantID, jobID int64) ([]PushOverlap, error) {
+	rows, err := s.pool.Query(ctx, `
+        SELECT j.id, j.name, count(*)
+          FROM config_push_tasks t
+          JOIN config_push_tasks o ON o.device_id = t.device_id AND o.job_id <> t.job_id
+          JOIN config_push_jobs j ON j.id = o.job_id
+         WHERE t.tenant_id = $1 AND t.job_id = $2 AND t.state IN ('planned', 'applying')
+           AND (j.state IN ('applying', 'paused') AND o.state IN ('planned', 'applying') OR `+timerRuns("o")+`)
+         GROUP BY j.id, j.name ORDER BY j.id`, tenantID, jobID)
+	if err != nil {
+		return nil, err
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowToStructByPos[PushOverlap])
+	if out == nil {
+		out = []PushOverlap{}
+	}
+	return out, err
 }
 
 // PushSummary is the estate-level position for the overview.
@@ -1261,8 +1495,7 @@ func (s *Store) PushOverview(ctx context.Context, tenantID int64) (PushSummary, 
             AND state IN ('planned','paused')),
           (SELECT count(*) FROM config_push_jobs WHERE tenant_id = $1
             AND state IN ('planning','applying')),
-          (SELECT count(*) FROM config_push_tasks WHERE tenant_id = $1
-            AND confirm_armed_at IS NOT NULL AND confirmed_at IS NULL),
+          (SELECT count(*) FROM config_push_tasks WHERE tenant_id = $1 AND `+timerRuns("config_push_tasks")+`),
           (SELECT count(*) FROM config_push_jobs WHERE tenant_id = $1
             AND requested_at > now() - interval '24 hours'),
           (SELECT count(*) FROM config_push_jobs WHERE tenant_id = $1

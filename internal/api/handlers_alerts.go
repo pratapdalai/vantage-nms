@@ -110,6 +110,7 @@ func (s *Server) handleCloseAlert(w http.ResponseWriter, r *http.Request) {
 		resolved.State = model.AlertResolved
 		now := time.Now().UTC()
 		resolved.ResolvedAt = &now
+		resolved.EndedBecause = "Closed by " + actorOf(r) + "."
 		s.d.Enqueuer.NotifyAlert(r.Context(), model.NotifyAlertResolve,
 			resolved, subj.Device, subj.Interface, subj.RuleName, actorOf(r))
 	}
@@ -525,16 +526,12 @@ func (s *Server) handleSaveRule(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Editing a rule also closes the alerts raised under it as it was, rather than leaving
+	// stale state that no longer matches any rule.
 	saved, err := s.d.Store.SaveAlertRule(r.Context(), rule)
 	if err != nil {
 		writeStoreError(w, err)
 		return
-	}
-
-	// Editing a rule invalidates alerts raised under the previous thresholds, so
-	// close them rather than leaving stale state that no longer matches any rule.
-	if rule.ID > 0 {
-		_ = s.d.Store.ResolveAlertsForRule(r.Context(), rule.ID)
 	}
 
 	_ = s.d.Store.Audit(r.Context(), store.AuditEntry{
@@ -551,7 +548,9 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid rule id")
 		return
 	}
-	if err := s.d.Store.DeleteAlertRule(r.Context(), tenantOf(r), id); err != nil {
+	last := s.d.Enqueuer.LastWord(r.Context(), tenantOf(r),
+		"This alert was closed because its rule was deleted. The fault itself may still be there.", actorOf(r))
+	if err := s.d.Store.DeleteAlertRule(r.Context(), tenantOf(r), id, last); err != nil {
 		writeStoreError(w, err)
 		return
 	}

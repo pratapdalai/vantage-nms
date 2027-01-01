@@ -367,14 +367,15 @@ eq "a task keeps the version from before and the version from after" 2 \
 tenant="$(sql "SELECT id FROM tenants ORDER BY id LIMIT 1")"
 
 # The shape of a job, which is the one thing no handler can be trusted to get right
-# forever. A restore with a template attached, or a snippet with neither a template nor
-# a body, is a job nothing could plan -- and it would sit in the queue looking approved.
-refuse_sql "a restore with no source version" \
-  "INSERT INTO config_push_jobs (tenant_id, name, kind, requested_by)
-   VALUES (${tenant}, '${MARK}-bad', 'restore', 'x')"
-refuse_sql "a snippet with neither a template nor a body" \
-  "INSERT INTO config_push_jobs (tenant_id, name, kind, requested_by)
-   VALUES (${tenant}, '${MARK}-bad', 'snippet', 'x')"
+# forever. A job that is a restore and a snippet at once says two different things about what
+# will be sent. One that names no source is refused when it is asked for, and not here: the
+# record of a change outlives the template or the configuration that it was made from.
+refuse_sql "a restore that carries lines of its own" \
+  "INSERT INTO config_push_jobs (tenant_id, name, kind, body_enc, requested_by)
+   VALUES (${tenant}, '${MARK}-bad', 'restore', '\\x00'::bytea, 'x')"
+refuse_sql "a snippet that names a stored configuration" \
+  "INSERT INTO config_push_jobs (tenant_id, name, kind, source_version_id, requested_by)
+   VALUES (${tenant}, '${MARK}-bad', 'snippet', 1, 'x')"
 refuse_sql "a job with no name" \
   "INSERT INTO config_push_jobs (tenant_id, name, kind, body_enc, requested_by)
    VALUES (${tenant}, '', 'snippet', '\\x00'::bytea, 'x')"

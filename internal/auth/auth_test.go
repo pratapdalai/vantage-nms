@@ -3,6 +3,7 @@ package auth
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPasswordRoundTrip(t *testing.T) {
@@ -83,6 +84,32 @@ func TestSessionRoundTrip(t *testing.T) {
 	// version 0 and the server would refuse every session it had just issued.
 	if claims.SessionVersion != 3 {
 		t.Fatalf("session version = %d, want 3", claims.SessionVersion)
+	}
+}
+
+// What a session is limited to has to survive the round trip, or it would be limited to nothing.
+func TestRepairRoundTrip(t *testing.T) {
+	s, err := NewSigner([]byte(strings.Repeat("s", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, expires, err := s.IssueRepair(Repair{ProviderID: 5, Why: "no role", Groups: []string{"staff"}}, 7, 1, "a@example.com", "admin", 3)
+	if err != nil || time.Until(expires) > RepairTTL {
+		t.Fatalf("until %s, %v", expires, err)
+	}
+	c, err := s.Verify(token)
+	if err != nil || c.UserID != 7 || c.SessionVersion != 3 || c.Method != MethodSSO {
+		t.Fatalf("got %+v, %v", c, err)
+	}
+	if c.Repair == nil || c.Repair.ProviderID != 5 || c.Repair.Why != "no role" || len(c.Repair.Groups) != 1 {
+		t.Fatalf("got %+v", c.Repair)
+	}
+	token, _, err = s.Issue(7, 1, "a@example.com", "admin", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err = s.Verify(token); err != nil || c.Repair != nil {
+		t.Fatalf("an ordinary session: %+v, %v", c, err)
 	}
 }
 

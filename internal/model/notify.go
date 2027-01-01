@@ -177,6 +177,8 @@ func (r NotifyRoute) WantsKind(kind NotifyKind) bool {
 	switch kind {
 	case NotifyAlertFire:
 		return r.OnFire
+	case NotifyAlertWithheld:
+		return r.OnFire && r.IncludeSuppressed
 	case NotifyAlertResolve:
 		return r.OnResolve
 	case NotifyAlertAck:
@@ -204,7 +206,12 @@ func (r NotifyRoute) WantsKind(kind NotifyKind) bool {
 type NotifyKind string
 
 const (
-	NotifyAlertFire       NotifyKind = "alert.fire"
+	NotifyAlertFire NotifyKind = "alert.fire"
+	// NotifyAlertWithheld says that the engine has held an alert back, and why. Only a route
+	// that asks for such alerts gets it. It is a kind of its own and not an alert.fire with a
+	// remark: the same alert may fire after all, and that has to arrive as news and not be taken
+	// for a repetition, by a reader, by a program behind a webhook, or by a paging vendor.
+	NotifyAlertWithheld   NotifyKind = "alert.withheld"
 	NotifyAlertResolve    NotifyKind = "alert.resolve"
 	NotifyAlertAck        NotifyKind = "alert.ack"
 	NotifyIncidentOpen    NotifyKind = "incident.open"
@@ -292,9 +299,9 @@ const (
 	// OutboxFailed is terminal: the attempt budget is spent, or the far end refused in
 	// a way that retrying cannot fix.
 	OutboxFailed OutboxState = "failed"
-	// OutboxDropped is terminal and is NOT a failure. The channel was disabled or
-	// deleted, or the subject was withdrawn, between the obligation being recorded and
-	// it coming due. Kept apart from failed because an operator reading "12 failed"
+	// OutboxDropped is terminal and is NOT a failure. The message was no longer wanted when
+	// it came due: the channel had been disabled, or an alert was over before word came that
+	// somebody looks after it. The row says which. Kept apart from failed because an operator reading "12 failed"
 	// will go looking for a broken endpoint, and finding that somebody turned a channel
 	// off is a different morning.
 	OutboxDropped OutboxState = "dropped"
@@ -332,6 +339,11 @@ type Notification struct {
 	SuppressedCount int `json:"suppressed_count,omitempty"`
 
 	RootCauseHostname string `json:"root_cause_hostname,omitempty"`
+
+	// SuppressReason is why the alert is withheld, on a message that says so. WasWithheld is
+	// set on what follows for the same alert: the route has been told that it was withheld.
+	SuppressReason SuppressReason `json:"suppress_reason,omitempty"`
+	WasWithheld    bool           `json:"was_withheld,omitempty"`
 
 	// Actor is who did it, on an acknowledgement.
 	Actor string `json:"actor,omitempty"`
@@ -418,8 +430,12 @@ type OutboxItem struct {
 	NextAttemptAt time.Time   `json:"next_attempt_at"`
 	LastError     string      `json:"last_error,omitempty"`
 
-	CreatedAt time.Time  `json:"created_at"`
-	SentAt    *time.Time `json:"sent_at,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	// SentAt is when somebody first had the message, or may have had it. It can be set while
+	// the message is still tried again, and also on one that failed in the end.
+	SentAt *time.Time `json:"sent_at,omitempty"`
+	// RetryTo are the mail recipients it is still owed to, where all the others have it.
+	RetryTo []string `json:"retry_to,omitempty"`
 
 	// ChannelName is joined in on read for the same reason Route.ChannelName is.
 	ChannelName string      `json:"channel_name,omitempty"`

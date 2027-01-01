@@ -60,7 +60,7 @@ export function ChannelHealthBadge({ channel }: { channel: Channel }) {
     return (
       <span
         className="badge badge-neutral"
-        title="Disabled. Anything routed here is dropped rather than queued, and nothing will be sent."
+        title="Disabled. Nothing is sent. When it is enabled again, it is told of recent alerts that are still firing, and of those it had announced that ended recently (notify.reconcile_window, two hours unless changed). Incidents at a paging service that ended earlier have to be closed there."
       >
         <span className="glyph" aria-hidden="true">⏸</span> off
       </span>
@@ -112,7 +112,7 @@ const OUTCOME: Record<DeliveryOutcome, { tone: string; glyph: string; title: str
   },
   dropped: {
     tone: 'neutral', glyph: '⊘',
-    title: 'Not a failure: the channel was turned off before this was delivered.',
+    title: 'Not a failure: there was nothing to send.',
   },
   blocked: {
     tone: 'serious', glyph: '⛔',
@@ -134,21 +134,26 @@ export function OutcomeBadge({ outcome }: { outcome: DeliveryOutcome }) {
 const STATE: Record<OutboxState, { tone: string; glyph: string; title: string }> = {
   pending: { tone: 'info', glyph: '◷', title: 'Still owed. Waiting for its grouping window or its next attempt.' },
   sent: { tone: 'good', glyph: '✓', title: 'Delivered.' },
-  failed: { tone: 'critical', glyph: '✕', title: 'Never delivered. The attempt budget is spent.' },
-  dropped: { tone: 'neutral', glyph: '⊘', title: 'The channel was disabled before this was delivered.' },
+  failed: { tone: 'critical', glyph: '✕', title: 'Given up. It was refused for good, or all attempts are used up.' },
+  dropped: { tone: 'neutral', glyph: '⊘', title: 'Not sent, because it was no longer wanted.' },
 }
 
-export function OutboxStateBadge({ state }: { state: OutboxState }) {
+/** The state of a message, and in words what the server has noted as the reason for it. */
+export function OutboxStateBadge({ state, reason }: { state: OutboxState; reason?: string }) {
   const s = STATE[state] ?? { tone: 'neutral', glyph: '•', title: state }
   return (
-    <span className={`badge badge-${s.tone}`} title={s.title}>
-      <span className="glyph" aria-hidden="true">{s.glyph}</span> {state}
-    </span>
+    <>
+      <span className={`badge badge-${s.tone}`} title={s.title}>
+        <span className="glyph" aria-hidden="true">{s.glyph}</span> {state}
+      </span>
+      {reason ? <div className="low-confidence">{reason}</div> : null}
+    </>
   )
 }
 
 const KIND_WORDS: Record<NotifyKind, string> = {
   'alert.fire': 'fired',
+  'alert.withheld': 'withheld',
   'alert.resolve': 'resolved',
   'alert.ack': 'acknowledged',
   'incident.open': 'incident opened',
@@ -223,7 +228,8 @@ export function windowLabel(nanos: number): string {
 }
 
 /**
- * One delivery attempt.
+ * One delivery attempt, or what is said together about several messages: that they were not
+ * tried because the endpoint had just turned out to be away, or that they were given up.
  *
  * batched is printed whenever it is above one, because it is the only place the
  * grouping is visible as a fact rather than a claim: "12 notifications in 1 message" is
@@ -243,7 +249,7 @@ export function DeliveryRow({ d }: { d: Delivery }) {
       <td><OutcomeBadge outcome={d.outcome} /></td>
       <td className="num">
         {d.batched > 1 ? (
-          <span title={`${d.batched} notifications were collapsed into this one message`}>
+          <span title={`${d.batched} notifications ${d.outcome === 'sent' ? 'were collapsed into this one message' : 'were waiting for this'}`}>
             {d.batched}
           </span>
         ) : (

@@ -43,6 +43,11 @@ type EventRuleGroup struct {
 	// LastClear is the newest clearing event over the lookback. Nil unless the rule
 	// clears on a match.
 	LastClear *time.Time
+	// Received is when the newest matching event arrived here, by our own clock.
+	Received time.Time
+	// Closed is when a person last closed an alert of the group. What had arrived by then does not
+	// count any more. Nil if nobody did lately.
+	Closed *time.Time
 }
 
 // Cleared reports whether a clearing event has arrived since the last matching one.
@@ -75,8 +80,9 @@ type EventRuleWindow struct {
 // cycle to keep asking is not worth the answer.
 const MaxEventLookback = 7 * 24 * time.Hour
 
-// EventWindowFor builds the span to evaluate a rule over, given the oldest alert it
-// still has open.
+// EventWindowFor builds the span to evaluate a rule over, given when the oldest alert was opened
+// that still has to be judged. The first of its events can have been sent a whole window before
+// that. They are what the alert is about, so they have to be found for as long as it is open.
 func EventWindowFor(rule model.AlertRule, now time.Time, oldestOpen *time.Time) EventRuleWindow {
 	w := EventRuleWindow{}
 	if rule.Event != nil {
@@ -87,9 +93,9 @@ func EventWindowFor(rule model.AlertRule, now time.Time, oldestOpen *time.Time) 
 	w.LookbackStart = w.WindowStart
 
 	// Only the modes that hold an alert open past its window need history.
-	if rule.Event != nil && rule.Event.Clear == model.ClearMatch && oldestOpen != nil {
-		if oldestOpen.Before(w.LookbackStart) {
-			w.LookbackStart = *oldestOpen
+	if rule.Event != nil && rule.Event.Clear != model.ClearWindow && oldestOpen != nil {
+		if first := oldestOpen.Add(-rule.Event.Window); first.Before(w.LookbackStart) {
+			w.LookbackStart = first
 		}
 	}
 	if floor := now.Add(-MaxEventLookback); w.LookbackStart.Before(floor) {
@@ -239,6 +245,12 @@ func eventKeySQL(b *sqlBuilder, rule model.AlertRule) string {
 // metric path works the same way, and for the same reason -- scope is decided against
 // the inventory the engine already holds in memory for the cycle, so a rule's scope
 // and an alert's enrichment cannot disagree about what a device is.
+//
+// Where an alert outlives its events, those that arrived before a person closed the last alert
+// of the group are not counted again. They would raise the same alert once more in the next
+// cycle, and page for it, for as long as they are in the window. Compared by when they arrived
+// and not by when they say they were sent. A rule that clears by its window goes on counting:
+// there, an alert that comes back says that the condition still holds.
 func (s *Store) EvaluateEventRule(ctx context.Context, tenantID int64, rule model.AlertRule, win EventRuleWindow) ([]EventRuleGroup, error) {
 	if rule.Kind != model.RuleEvent || rule.Event == nil {
 		return nil, errors.New("not an event rule")
@@ -255,14 +267,26 @@ func (s *Store) EvaluateEventRule(ctx context.Context, tenantID int64, rule mode
 		clearExpr = eventMatchSQL(b, *rule.Event.ClearMatch)
 	}
 	keyExpr := eventKeySQL(b, rule)
+	holds := b.arg(rule.Event.Clear == model.ClearMatch || rule.Event.Clear == model.ClearManual)
+	ruleArg := b.arg(rule.ID)
 
 	// FILTER rather than three queries. is_match and is_clear are computed once per
 	// row; the window count, the newest match and the newest clear are three
 	// aggregates over the same scan.
 	q := `
-		WITH scanned AS (
+		WITH closed AS (
+			-- What follows the rule and the device in a fingerprint is the key.
+			SELECT device_id, max(resolved_at) AS at,
+			       substr(fingerprint, length(format('r%s:d%s:k', rule_id, device_id)) + 1) AS gkey
+			  FROM alerts
+			 WHERE ` + holds + ` AND rule_id = ` + ruleArg + ` AND closed_by IS NOT NULL
+			   -- A sender whose clock is ahead keeps its events in the window for longer.
+			   AND resolved_at >= ` + lookbackArg + `::timestamptz - interval '7 days'
+			 GROUP BY device_id, 3
+		), seen AS (
 			SELECT
 				e.device_id,
+				e.received_at,
 				` + keyExpr + ` AS gkey,
 				e.time,
 				e.id,
@@ -275,6 +299,12 @@ func (s *Store) EvaluateEventRule(ctx context.Context, tenantID int64, rule mode
 			  -- An event nobody in inventory claims cannot name a device, and an
 			  -- alert must name one. See the note at the top of this file.
 			  AND e.device_id IS NOT NULL
+		), scanned AS (
+			SELECT s.device_id, s.gkey, s.time, s.id, s.text, s.is_clear, s.received_at, c.at AS closed,
+			       s.is_match AND (c.at IS NULL OR s.received_at > c.at) AS is_match
+			  FROM seen s
+			  LEFT JOIN closed c ON c.device_id = s.device_id AND c.gkey = COALESCE(s.gkey, '')
+			 WHERE s.is_match OR s.is_clear
 		)
 		SELECT
 			device_id,
@@ -284,10 +314,12 @@ func (s *Store) EvaluateEventRule(ctx context.Context, tenantID int64, rule mode
 			max(time) FILTER (WHERE is_match AND time >= ` + windowArg + `)     AS win_last,
 			max(time) FILTER (WHERE is_match)                                   AS last_match,
 			max(time) FILTER (WHERE is_clear)                                   AS last_clear,
-			(array_agg(id ORDER BY time DESC)
-				FILTER (WHERE is_match AND time >= ` + windowArg + `))[1]       AS sample_id,
-			(array_agg(text ORDER BY time DESC)
-				FILTER (WHERE is_match AND time >= ` + windowArg + `))[1]       AS sample_text
+			-- The newest, also if the window is empty by now: whether the key is masked
+			-- depends on the text, and an alert is found again by its key.
+			(array_agg(id ORDER BY time DESC) FILTER (WHERE is_match))[1]       AS sample_id,
+			(array_agg(text ORDER BY time DESC) FILTER (WHERE is_match))[1]     AS sample_text,
+			max(received_at) FILTER (WHERE is_match)                            AS received,
+			max(closed)                                                         AS closed
 		FROM scanned
 		WHERE is_match OR is_clear
 		GROUP BY device_id, COALESCE(gkey, '')`
@@ -301,12 +333,15 @@ func (s *Store) EvaluateEventRule(ctx context.Context, tenantID int64, rule mode
 	var out []EventRuleGroup
 	for rows.Next() {
 		var g EventRuleGroup
-		var first, last, lastMatch, lastClear *time.Time
+		var first, last, lastMatch, lastClear, received *time.Time
 		var sampleID *int64
 		var sampleText *string
 		if err := rows.Scan(&g.DeviceID, &g.Key, &g.Count, &first, &last,
-			&lastMatch, &lastClear, &sampleID, &sampleText); err != nil {
+			&lastMatch, &lastClear, &sampleID, &sampleText, &received, &g.Closed); err != nil {
 			return nil, err
+		}
+		if received != nil {
+			g.Received = *received
 		}
 		if first != nil {
 			g.First = *first
@@ -542,29 +577,16 @@ func (s *Store) eventRuleSamples(ctx context.Context, tenantID int64, rule model
 	return out, rows.Err()
 }
 
-// OldestOpenAlertFor returns when the oldest unresolved alert for a rule started, so
-// an evaluation knows how far back it has to look for a clearing event.
-func (s *Store) OldestOpenAlertFor(ctx context.Context, tenantID, ruleID int64) (*time.Time, error) {
-	var t *time.Time
-	err := s.pool.QueryRow(ctx, `
-		SELECT min(starts_at) FROM alerts
-		WHERE tenant_id=$1 AND rule_id=$2 AND state <> 'resolved'`,
-		tenantID, ruleID).Scan(&t)
-	if err != nil {
-		return nil, err
-	}
-	return t, nil
-}
-
 // OpenAlertsForRule lists a rule's unresolved alerts, keyed by fingerprint.
 //
-// The engine needs these for the clearing modes that hold an alert open past its
-// window: with no matching events left in the window there is no group to drive the
-// state machine from, so the open alerts themselves are the work list.
+// The engine reads them once for each rule and looks its targets up among them. That is one
+// query for a rule, where one for each target would be hundreds of thousands in a large
+// estate with nothing wrong. It also shows which of them no target led to any more: an event
+// whose window has emptied, an interface that has been shut, a device that is not watched.
 func (s *Store) OpenAlertsForRule(ctx context.Context, tenantID, ruleID int64) (map[string]model.Alert, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT `+alertCols+` FROM alerts a
-		 WHERE a.tenant_id=$1 AND a.rule_id=$2 AND a.state <> 'resolved'`,
+		 WHERE a.tenant_id=$1 AND a.rule_id=$2 AND a.resolved_at IS NULL`,
 		tenantID, ruleID)
 	if err != nil {
 		return nil, err
@@ -603,8 +625,12 @@ func (s *Store) CloseAlert(ctx context.Context, tenantID, id int64, who string) 
 			-- what the rule-quality report measures. Leaving it null would count a
 			-- rule whose alerts are all closed by hand as a rule nobody ever acts on,
 			-- and propose retiring it.
-			actioned    = COALESCE(actioned, TRUE)
-		WHERE tenant_id=$1 AND id=$2 AND state <> 'resolved'`, tenantID, id, who)
+			actioned    = COALESCE(actioned, TRUE),
+			-- Not to be told from acked_by, which stays when something else ends the alert.
+			-- EvaluateEventRule goes by it: what a person has closed is dealt with.
+			closed_by   = $3,
+			ended_because = 'Closed by ' || $3 || '.'
+		WHERE tenant_id=$1 AND id=$2 AND resolved_at IS NULL`, tenantID, id, who)
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
-import { api, ApiError, type User } from './lib/api'
+import { api, ApiError, REPAIR_ONLY, type User } from './lib/api'
 import { Shell } from './components/Shell'
 import { Spinner } from './components/Primitives'
 import { LoginPage } from './pages/Login'
@@ -58,6 +58,14 @@ export function App() {
       .finally(() => setChecking(false))
   }, [])
 
+  useEffect(() => {
+    const again = () => { api.me().then(setUser).catch(() => setUser(null)) }
+    window.addEventListener(REPAIR_ONLY, again)
+    return () => window.removeEventListener(REPAIR_ONLY, again)
+  }, [])
+  // Everything but the one page is refused to such a session, so nothing else is asked for.
+  const limited = Boolean(user?.repair)
+
   // The sidebar alert count is the one number that must stay live everywhere, so it
   // is polled at the shell level rather than by each page.
   //
@@ -66,7 +74,7 @@ export function App() {
   // suppression — the number next to the word "Alerts" has to mean "things asking
   // for you".
   const refreshAlertCount = useCallback(() => {
-    if (!user) return
+    if (!user || limited) return
     api.alerts({ state: 'open', suppressed: false, limit: 200 })
       .then((r) => {
         setOpenAlerts(r.total)
@@ -75,39 +83,39 @@ export function App() {
       .catch((e) => {
         if (e instanceof ApiError && e.status === 401) setUser(null)
       })
-  }, [user])
+  }, [user, limited])
 
   useEffect(() => {
-    if (!user) return
+    if (!user || limited) return
     refreshAlertCount()
     const t = setInterval(refreshAlertCount, 20_000)
     return () => clearInterval(t)
-  }, [user, refreshAlertCount])
+  }, [user, limited, refreshAlertCount])
 
   // The companion to the alert badge, and the reason it is safe for that badge to stay
   // low. Suppression moves work off the Alerts count; if nothing moved it onto a count
   // of its own, a quiet sidebar would be indistinguishable from a quiet network.
   useEffect(() => {
-    if (!user) return
+    if (!user || limited) return
     const poll = () => api.incidents('open')
       .then((r) => setOpenIncidents(r.total))
       .catch(() => {})
     poll()
     const t = setInterval(poll, 20_000)
     return () => clearInterval(t)
-  }, [user])
+  }, [user, limited])
 
   // What is wrong with the servers themselves has to be seen on whatever page is open: a
   // monitoring product that is limping looks like one that has nothing to report.
   useEffect(() => {
-    if (!user) return
+    if (!user || limited) return
     const poll = () => api.nodes()
       .then((r) => setTrouble(r.problems.filter((p) => p.level === 'error').map((p) => p.text)))
       .catch(() => {})
     poll()
     const t = setInterval(poll, 20_000)
     return () => clearInterval(t)
-  }, [user])
+  }, [user, limited])
 
   const logout = async () => {
     try {
@@ -123,6 +131,21 @@ export function App() {
 
   if (!user) {
     return <LoginPage onAuthenticated={setUser} />
+  }
+
+  if (limited) {
+    return (
+      <div className="main">
+        <header className="topbar">
+          <h1>Vantage</h1>
+          <div className="topbar-actions">
+            <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{user.email}</span>
+            <button className="btn btn-sm" onClick={logout}>Sign out</button>
+          </div>
+        </header>
+        <main className="content"><SignOnPage me={user} /></main>
+      </div>
+    )
   }
 
   return (

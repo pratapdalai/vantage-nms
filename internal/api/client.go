@@ -45,12 +45,15 @@ func (s *Server) findClient(next http.Handler) http.Handler {
 			if s.d.TrustedProxies.Trusted(c.Peer) {
 				s.d.Log.Warn("a trusted proxy does not say who sent a request in the header that is read",
 					"proxy", c.Peer.String(), "sent", c.Ignored,
-					"consequence", "the audit log has the address of the proxy for everybody who comes through it",
+					"consequence", "everybody who comes through it is recorded under its address and shares one limit on "+
+						"wrong passwords, so somebody else's wrong ones can make an administrator wait",
 					"fix", "have the proxy set X-Forwarded-For")
 			} else {
 				s.d.Log.Warn("a request came with a header that only a proxy should send, and its sender is not a trusted one",
 					"sender", c.Peer.String(), "header", c.Ignored,
-					"consequence", "the header is ignored, and requests are recorded under the address of whoever is connected",
+					"consequence", "the header is ignored: everybody who comes through this address is recorded under it and "+
+						"shares one limit on wrong passwords, so somebody else's wrong ones can make an administrator wait; "+
+						"and cookies are not marked Secure on its word, only if the public address is an https one",
 					"fix", "if this is your load balancer or reverse proxy, add its address to server.trusted_proxies "+
 						"(VANTAGE_SERVER_TRUSTED_PROXIES); if it is not, somebody is making up an address")
 			}

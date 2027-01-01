@@ -1,17 +1,22 @@
 package notify
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"mime"
 	"net"
 	"net/mail"
 	"net/smtp"
+	"net/textproto"
+	"os"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/model"
@@ -39,8 +44,22 @@ import (
 
 type emailSender struct {
 	guard   Guard
-	timeout time.Duration
+	timeout time.Duration // for one answer of the server
+	// For the conversation until the message has been handed over, and for the verdict on it
+	// after that. Zero is the usual.
+	talkFor, verdictFor time.Duration
 }
+
+// A server that answers each command just in time could otherwise go on for as long as it has
+// recipients. And one that looks into a message before it takes it, for viruses or spam, needs
+// longer for that answer than for any other, and may deliver the message although nobody waited
+// for it: then every attempt is another copy.
+const (
+	defaultTalkFor    = 5 * time.Minute
+	defaultVerdictFor = 5 * time.Minute
+)
+
+var errTooSlow = errors.New("the SMTP server was too slow; the whole conversation took longer than a message may take")
 
 func (emailSender) Kind() model.ChannelKind { return model.ChannelEmail }
 
@@ -109,15 +128,35 @@ func (s emailSender) Send(ctx context.Context, ch Target, ns []model.Notificatio
 
 	// The mail library knows nothing of contexts. Closing the connection is what ends a
 	// conversation that is to be over, and it is closed when this returns in any case.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	limit := time.AfterFunc(cmp.Or(s.talkFor, defaultTalkFor), func() { cancel(errTooSlow) })
+	defer limit.Stop()
+	// refused is what becomes of a message that the server did not take. If it may answer
+	// otherwise later, it is asked again. What it refuses for good is not: it would be the same
+	// answer each time, and to a filter it looks like somebody who does not listen.
+	refused := func(what string, err error) Result {
+		again := temporary(err)
+		if errors.Is(context.Cause(ctx), errTooSlow) {
+			err = errTooSlow // and not that the connection is closed, which was us
+		}
+		r := Result{Outcome: model.DeliveryFailed, StatusCode: smtpCode(err), Err: fmt.Errorf("%s: %w", what, scrubErr(err, ch.Secret))}
+		if again {
+			r.Outcome, r.Retryable = model.DeliveryRetrying, true
+		}
+		return r
+	}
 
-	client, err := s.dial(ctx, ch, addr)
+	client, conn, err := s.dial(ctx, ch, addr)
 	if err != nil {
 		if errors.Is(err, ErrBlocked) {
 			return Result{Outcome: model.DeliveryBlocked, Err: err, Retryable: false}
 		}
-		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true}
+		if errors.Is(context.Cause(ctx), errTooSlow) {
+			err = errTooSlow
+		}
+		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true,
+			StatusCode: smtpCode(err), Unreached: true}
 	}
 	defer client.Close()
 
@@ -132,72 +171,141 @@ func (s emailSender) Send(ctx context.Context, ch Target, ns []model.Notificatio
 		}
 		auth := smtp.PlainAuth("", c.SMTPUser, ch.Secret, c.SMTPHost)
 		if err := client.Auth(auth); err != nil {
+			if temporary(err) {
+				r := refused("the login to the SMTP server could not be completed", err)
+				r.Unreached = true
+				return r
+			}
 			// Bad credentials will be bad next time too. Retrying a rejected login
 			// every thirty minutes is also how an account gets locked out.
-			return Result{
-				Outcome:   model.DeliveryFailed,
-				Err:       fmt.Errorf("the SMTP server rejected the login: %w", scrubErr(err, ch.Secret)),
-				Retryable: false,
-			}
+			return refused("the SMTP server rejected the login", err)
 		}
 	}
 
 	from, _ := mail.ParseAddress(c.From)
 	if err := client.Mail(from.Address); err != nil {
-		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true,
-			StatusCode: smtpCode(err)}
+		return refused("the SMTP server did not accept the sender "+from.Address, err)
 	}
 	var accepted int
-	var refusals []string
+	var putOff, waiting, refusals []string
 	for _, to := range c.To {
 		a, err := mail.ParseAddress(to)
 		if err != nil {
 			continue
 		}
 		if err := client.Rcpt(a.Address); err != nil {
+			if hungUp(err) {
+				// Nobody is refused by that, and there is nobody left to ask about the others.
+				return refused("the SMTP server ended the conversation at the recipient "+a.Address, err)
+			}
+			why := fmt.Sprintf("%s: %v", a.Address, err)
+			if temporary(err) {
+				// Greylisting among other things, where a server turns away everything it has
+				// not seen before and takes it at the next attempt. Or a mailbox is full.
+				putOff, waiting = append(putOff, to), append(waiting, why)
+				continue
+			}
 			// One bad recipient must not stop the message reaching the others. A
 			// distribution list with a departed colleague on it is the normal case,
 			// and failing the whole delivery over it means nobody is told anything.
-			refusals = append(refusals, fmt.Sprintf("%s: %v", a.Address, err))
+			refusals = append(refusals, why)
 			continue
 		}
 		accepted++
+	}
+	if accepted == 0 && len(putOff) > 0 {
+		return Result{
+			Outcome:   model.DeliveryRetrying,
+			Err:       fmt.Errorf("the SMTP server accepts no recipient at the moment: %s", strings.Join(append(waiting, refusals...), "; ")),
+			Retryable: true,
+			Refused:   true,
+		}
 	}
 	if accepted == 0 {
 		return Result{
 			Outcome:   model.DeliveryFailed,
 			Err:       fmt.Errorf("every recipient was refused: %s", strings.Join(refusals, "; ")),
 			Retryable: false,
+			Refused:   true,
 		}
 	}
 
 	w, err := client.Data()
 	if err != nil {
-		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true}
+		return refused("the SMTP server did not accept the message", err)
 	}
 	if _, err := w.Write(msg); err != nil {
-		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true}
+		return refused("the SMTP server did not take the whole message", err)
 	}
+	// From the final dot on it is the server that has the message. It is waited for longer now,
+	// and no longer than that.
+	limit.Stop()
+	conn.timeout = max(s.timeout, cmp.Or(s.verdictFor, defaultVerdictFor))
 	if err := w.Close(); err != nil {
-		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true}
+		var reply *textproto.Error
+		if errors.As(err, &reply) {
+			return refused("the SMTP server did not accept the message", err)
+		}
+		r := refused("the SMTP server was given the message and did not say whether it accepts it", err)
+		r.MaybeDelivered = true
+		return r
 	}
+	conn.timeout = s.timeout
 	_ = client.Quit()
 
-	res := Result{Outcome: model.DeliverySent, StatusCode: 250}
-	if len(refusals) > 0 {
+	res := Result{Outcome: model.DeliverySent, StatusCode: 250, PutOff: putOff}
+	if len(waiting)+len(refusals) > 0 {
 		// Delivered, but not to everyone. Recorded on the successful attempt rather
 		// than swallowed, because "it was sent" and "it was sent to four of five
 		// people" are different answers to the question asked after an outage.
-		res.Response = truncate("accepted "+itoa(accepted)+" of "+itoa(len(c.To))+
-			" recipients; refused: "+strings.Join(refusals, "; "), 512)
+		res.Response = "accepted " + itoa(accepted) + " of " + itoa(len(c.To)) + " recipients"
+		if len(waiting) > 0 {
+			res.Response += "; not yet, and tried again: " + strings.Join(waiting, "; ")
+		}
+		if len(refusals) > 0 {
+			res.Response += "; refused: " + strings.Join(refusals, "; ")
+		}
+		res.Response = truncate(res.Response, 512)
 	}
 	return res
+}
+
+// address is the bare address of a recipient as it was configured.
+func address(who string) string {
+	if a, err := mail.ParseAddress(who); err == nil {
+		return a.Address
+	}
+	return who
+}
+
+// temporary reports whether a server may give another answer to the same thing later. A reply
+// that begins with 4 asks for that, and where the connection was lost there was no answer.
+// What the mail library itself refuses to do, such as a login in the clear, stays refused.
+func temporary(err error) bool {
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return reply.Code >= 400 && reply.Code < 500
+	}
+	return hungUp(err)
+}
+
+// hungUp reports whether a conversation is over: the connection is gone, the server has fallen
+// silent or says nothing that makes sense, or it has announced with a 421 that it leaves.
+func hungUp(err error) bool {
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return reply.Code == 421
+	}
+	var network net.Error
+	var nonsense textproto.ProtocolError
+	return errors.As(err, &network) || errors.As(err, &nonsense) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed)
 }
 
 // connect opens a connection that closes with ctx, and on which a server that falls silent is
 // given up after the timeout. Without that, a mail server that accepts the connection and
 // never says anything would hold up every notification there is, for ever.
-func (s emailSender) connect(ctx context.Context, dialer *net.Dialer, addr string) (net.Conn, error) {
+func (s emailSender) connect(ctx context.Context, dialer *net.Dialer, addr string) (*impatientConn, error) {
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
@@ -206,17 +314,27 @@ func (s emailSender) connect(ctx context.Context, dialer *net.Dialer, addr strin
 	return &impatientConn{Conn: raw, timeout: s.timeout}, nil
 }
 
-// impatientConn gives every read and every write its own time limit.
+// impatientConn gives every read and every write its own time limit. A server that has once let
+// one pass is not listened to again: the mail library goes on to say goodbye, and would wait
+// as long for the answer to that.
 type impatientConn struct {
 	net.Conn
 	timeout time.Duration
+	silent  error
 }
 
 func (c *impatientConn) Read(b []byte) (int, error) {
+	if c.silent != nil {
+		return 0, c.silent
+	}
 	if c.timeout > 0 {
 		_ = c.SetReadDeadline(time.Now().Add(c.timeout))
 	}
-	return c.Conn.Read(b)
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		c.silent = err
+	}
+	return n, err
 }
 
 func (c *impatientConn) Write(b []byte) (int, error) {
@@ -226,8 +344,25 @@ func (c *impatientConn) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
-// dial opens the connection in the configured TLS mode.
-func (s emailSender) dial(ctx context.Context, ch Target, addr string) (*smtp.Client, error) {
+// greet begins the conversation. Asked for an extension before that, the mail library says
+// hello itself and keeps to itself that it failed, and a server that hung up would pass for
+// one that has no logins.
+func greet(conn net.Conn, host string) (*smtp.Client, error) {
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if err := client.Hello("localhost"); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("the SMTP server did not return the greeting: %w", err)
+	}
+	return client, nil
+}
+
+// dial opens the connection in the configured TLS mode. The second result is what is below the
+// encryption, if there is any.
+func (s emailSender) dial(ctx context.Context, ch Target, addr string) (*smtp.Client, *impatientConn, error) {
 	c := ch.Config
 	mode := c.TLSMode
 	if mode == "" {
@@ -238,40 +373,40 @@ func (s emailSender) dial(ctx context.Context, ch Target, addr string) (*smtp.Cl
 	if mode == tlsImplicit {
 		raw, err := s.connect(ctx, dialer, addr)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		conn := tls.Client(raw, &tls.Config{ServerName: c.SMTPHost, MinVersion: tls.VersionTLS12})
 		if err := conn.HandshakeContext(ctx); err != nil {
 			raw.Close()
-			return nil, fmt.Errorf("the TLS handshake failed: %w", err)
+			return nil, nil, fmt.Errorf("the TLS handshake failed: %w", err)
 		}
-		return smtp.NewClient(conn, c.SMTPHost)
+		client, err := greet(conn, c.SMTPHost)
+		return client, raw, err
 	}
 
 	raw, err := s.connect(ctx, dialer, addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	client, err := smtp.NewClient(raw, c.SMTPHost)
+	client, err := greet(raw, c.SMTPHost)
 	if err != nil {
-		raw.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	if mode == tlsNone {
-		return client, nil
+		return client, raw, nil
 	}
 	if ok, _ := client.Extension("STARTTLS"); !ok {
 		client.Close()
 		// The decision this file exists to make. See the header.
-		return nil, errors.New("the server does not offer STARTTLS; refusing to continue " +
+		return nil, nil, errors.New("the server does not offer STARTTLS; refusing to continue " +
 			"in the clear because the login would cross the network unencrypted. Set tls_mode " +
 			"to none if that is genuinely intended")
 	}
 	if err := client.StartTLS(&tls.Config{ServerName: c.SMTPHost, MinVersion: tls.VersionTLS12}); err != nil {
 		client.Close()
-		return nil, fmt.Errorf("STARTTLS failed: %w", err)
+		return nil, nil, fmt.Errorf("STARTTLS failed: %w", err)
 	}
-	return client, nil
+	return client, raw, nil
 }
 
 // buildMessage assembles a multipart/alternative message: plain text for every client
@@ -319,7 +454,11 @@ func buildMessage(ch Target, ns []model.Notification) ([]byte, error) {
 	// it a resolve cannot be attached to the fire it closes, whatever References says.
 	// The domain is taken from the from address so the identifier belongs to a domain
 	// the operator actually configured.
-	writeHeader(&b, "Message-ID", messageID(from.Address))
+	id, err := messageID(ch, from.Address, ns)
+	if err != nil {
+		return nil, err
+	}
+	writeHeader(&b, "Message-ID", id)
 	writeHeader(&b, "MIME-Version", "1.0")
 	// Auto-Submitted stops a vacation responder replying to every alert, and stops a
 	// ticketing system opening a case per message. Both have happened to every
@@ -350,22 +489,26 @@ func buildMessage(ch Target, ns []model.Notification) ([]byte, error) {
 	return []byte(b.String()), nil
 }
 
-// messageID builds a globally unique identifier for one message.
+// messageID builds a globally unique identifier for one message, which is the same whenever the
+// same message is sent again.
 //
-// Uniqueness comes from the clock in nanoseconds plus a counter, because two messages
-// built in the same nanosecond on the same host would otherwise collide -- and a mail
-// client that sees a repeated Message-ID is entitled to treat the second as a duplicate
-// it has already shown, which is a notification silently not displayed.
-func messageID(fromAddr string) string {
+// A server may have delivered what it did not confirm, and a mail client that sees a repeated
+// Message-ID shows it once. For the same reason it is made from everything that the message
+// says, with its times, and from the channel: a second Vantage that sends from the same domain
+// numbers its alerts as well, and one that took another's identifier would silently not be
+// displayed.
+func messageID(ch Target, fromAddr string, ns []model.Notification) (string, error) {
 	domain := "vantage"
 	if at := strings.LastIndex(fromAddr, "@"); at >= 0 && at+1 < len(fromAddr) {
 		domain = fromAddr[at+1:]
 	}
-	n := atomic.AddUint64(&messageIDSeq, 1)
-	return fmt.Sprintf("<vantage.%x.%x@%s>", time.Now().UnixNano(), n, domain)
+	said, err := json.Marshal(ns)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(fmt.Appendf(said, "%d %s", ch.ID, fromAddr))
+	return fmt.Sprintf("<vantage.%x@%s>", sum[:16], domain), nil
 }
-
-var messageIDSeq uint64
 
 // flatten collapses a value that is meant to occupy one line.
 //
@@ -482,6 +625,10 @@ func scrubErr(err error, secret string) error {
 func smtpCode(err error) int {
 	if err == nil {
 		return 0
+	}
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return reply.Code
 	}
 	s := err.Error()
 	if len(s) >= 3 && s[0] >= '2' && s[0] <= '5' {

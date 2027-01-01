@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pratapdalai/vantage-nms/internal/model"
@@ -171,7 +173,11 @@ const userAgent = "Vantage-NMS/1.0 (+notification)"
 // sender so that the retry decision is made in one place.
 func doHTTP(ctx context.Context, g Guard, timeout time.Duration, req *http.Request, ch Target) Result {
 	client := g.HTTPClient(timeout, req.URL.Hostname())
-	resp, err := client.Do(req)
+	var connected, written atomic.Bool
+	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn:      func(httptrace.GotConnInfo) { connected.Store(true) },
+		WroteRequest: func(w httptrace.WroteRequestInfo) { written.Store(w.Err == nil) },
+	})))
 	if err != nil {
 		// A refusal by the guard is not a transport failure and must not be retried:
 		// the address will resolve the same way in thirty minutes, and the operator
@@ -183,7 +189,8 @@ func doHTTP(ctx context.Context, g Guard, timeout time.Duration, req *http.Reque
 				Retryable: false,
 			}
 		}
-		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true}
+		return Result{Outcome: model.DeliveryRetrying, Err: err, Retryable: true,
+			Unreached: !connected.Load(), MaybeDelivered: written.Load()}
 	}
 	defer resp.Body.Close()
 

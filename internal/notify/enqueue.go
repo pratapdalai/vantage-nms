@@ -18,8 +18,9 @@ import (
 // all; this adds the per-channel question -- does THIS team want to hear about THIS
 // device at THIS severity -- and then the one rule that is not configurable:
 //
-// A suppressed alert is not enqueued. Not filtered later, not enqueued and dropped:
-// never written. The reason is that a row which exists is a row some future code path
+// A suppressed alert is not enqueued, except for a route that asks to be told what is
+// withheld; see ReconcileWithheld. Not filtered later, not enqueued and dropped: never
+// written. The reason is that a row which exists is a row some future code path
 // can decide to send, and this is the rule whose failure is invisible in testing and
 // obvious in production. Nobody files a bug saying "I was not paged about a port whose
 // upstream switch was down". They file one, or cancel, when four hundred messages
@@ -49,6 +50,11 @@ func (e *Enqueuer) siteName(ctx context.Context, tenantID int64, siteID *int64) 
 	if siteID == nil {
 		return ""
 	}
+	return e.siteNames(ctx, tenantID)[*siteID]
+}
+
+// siteNames returns the names of all sites. The map is replaced and never changed.
+func (e *Enqueuer) siteNames(ctx context.Context, tenantID int64) map[int64]string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.sites == nil || e.sitesTenant != tenantID || time.Since(e.sitesAt) > 5*time.Minute {
@@ -57,11 +63,11 @@ func (e *Enqueuer) siteName(ctx context.Context, tenantID int64, siteID *int64) 
 			// A missing site name costs one line of a message. It is not worth
 			// failing an enqueue over, and failing one would mean an alert goes
 			// undelivered because a cosmetic lookup failed.
-			return ""
+			return nil
 		}
 		e.sites, e.sitesTenant, e.sitesAt = names, tenantID, time.Now()
 	}
-	return e.sites[*siteID]
+	return e.sites
 }
 
 // NotifyAlert records an alert transition against every route that wants it.
@@ -76,9 +82,7 @@ func (e *Enqueuer) NotifyAlert(ctx context.Context, kind model.NotifyKind, a mod
 
 	// The rule that is not configurable. See the type's doc comment.
 	if a.SuppressReason != model.SuppressNone && kind == model.NotifyAlertFire {
-		if !e.anyRouteWantsSuppressed(ctx, a.TenantID) {
-			return
-		}
+		return
 	}
 	// A pending alert has not met its sustain duration. There is nothing to tell
 	// anyone yet, and the engine will call again when there is.
@@ -156,26 +160,28 @@ func (e *Enqueuer) routeWants(r model.NotifyRoute, kind model.NotifyKind,
 	return true
 }
 
-// anyRouteWantsSuppressed answers whether writing a suppressed alert's row is worth it
-// at all. Asked once per suppressed transition rather than per route, because on a
-// large failure this is the hot path: one upstream device failing suppresses hundreds
-// of alerts, and the usual answer -- no route asked for them -- should cost one query.
-func (e *Enqueuer) anyRouteWantsSuppressed(ctx context.Context, tenantID int64) bool {
-	routes, err := e.st.ListRoutes(ctx, tenantID, true)
-	if err != nil {
-		return false
-	}
-	for _, r := range routes {
-		if r.IncludeSuppressed {
-			return true
-		}
-	}
-	return false
-}
-
-// insert writes one outbox row.
+// insert writes one outbox row, unless it would follow up on something that the route has not
+// told its channel about.
+//
+// Whoever calls knows the state of an alert and not who has heard of it. It may have been
+// firing for days before there was a route, it may have been acknowledged while it was
+// withheld, or its announcement may have failed. "Resolved" would then be the first word about
+// a fault, and read as if the product had hidden it. If the announcement is only being
+// recorded at this moment, store.UntoldEndings finds what is left out here.
 func (e *Enqueuer) insert(ctx context.Context, r model.NotifyRoute, n model.Notification,
 	tenantID int64, alertID, incidentID, deviceID *int64, sev model.Severity) {
+
+	if followsUp(r, n.Kind) {
+		told, err := e.st.Announced(ctx, r, alertID, incidentID)
+		if err != nil {
+			e.log.Error("cannot tell whether a route has announced what a notification follows up on",
+				"route", r.Name, "channel", r.ChannelName, "kind", n.Kind, "error", err)
+			return
+		}
+		if !told {
+			return
+		}
+	}
 
 	// The grouping window is expressed as a due time, so the retry path and the
 	// grouping path are the same mechanism. A paging channel's window is zero and its
@@ -205,6 +211,20 @@ func (e *Enqueuer) insert(ctx context.Context, r model.NotifyRoute, n model.Noti
 		e.log.Debug("notification queued",
 			"route", r.Name, "channel", r.ChannelName, "kind", n.Kind, "due", due)
 	}
+}
+
+// followsUp reports whether a message of this kind has to come after an announcement on a
+// route. One that asks only to hear how things end, or that somebody looks after them,
+// announces nothing and is told of that without.
+func followsUp(r model.NotifyRoute, k model.NotifyKind) bool {
+	switch k {
+	case model.NotifyAlertAck, model.NotifyAlertResolve:
+		// One that asks for incidents alone was not told of the alert either.
+		return r.OnFire || r.OnIncident
+	case model.NotifyIncidentResolve:
+		return r.OnIncident
+	}
+	return false
 }
 
 // EnqueueTest queues a test message to one channel, through a synthetic route.
@@ -380,7 +400,7 @@ func (e *Enqueuer) insertCounting(ctx context.Context, r model.NotifyRoute, n mo
 	}
 	var inserted bool
 	var err error
-	if n.Kind == model.NotifyAlertFire || n.Kind == model.NotifyIncidentOpen {
+	if n.Kind == model.NotifyAlertFire || n.Kind == model.NotifyAlertWithheld || n.Kind == model.NotifyIncidentOpen {
 		inserted, err = e.st.EnqueueWhileOpen(ctx, it)
 	} else {
 		_, inserted, err = e.st.Enqueue(ctx, it)

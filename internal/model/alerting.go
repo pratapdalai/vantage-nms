@@ -175,6 +175,10 @@ var ReachabilityMetrics = map[string]bool{
 	MetricSNMPReachable: true,
 }
 
+// EnrichmentBehind is the key in the enrichment of an alert under which it says how many devices
+// are reached through the one it is about. The engine writes it and the messages quote it.
+const EnrichmentBehind = "devices_behind_this_one"
+
 // Alert is one instance of a rule condition on one target.
 type Alert struct {
 	ID       int64  `json:"id"`
@@ -210,6 +214,9 @@ type Alert struct {
 	LastSeenAt time.Time  `json:"last_seen_at"`
 	FiredAt    *time.Time `json:"fired_at,omitempty"`
 	ResolvedAt *time.Time `json:"resolved_at,omitempty"`
+	// EndedBecause says why an alert ended although its condition was not seen to end: the
+	// port was shut, the device is not watched any more, somebody closed it.
+	EndedBecause string `json:"ended_because,omitempty"`
 
 	AckedBy *string    `json:"acked_by,omitempty"`
 	AckedAt *time.Time `json:"acked_at,omitempty"`

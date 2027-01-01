@@ -519,25 +519,25 @@ func Problems(nodes []store.ClusterNode, leases []store.LeaseView) []Problem {
 			add("warning", n.Name, "%s has left polling to the others for now: %s", n.Name, n.PollingOffReason)
 		}
 	}
-	if icmp := pingers(alive); icmp > 0 && icmp < does("poller") {
+	if can, cannot := pingers(alive); can && cannot {
 		add("warning", "", "Some servers can ping and some cannot. A device is judged differently depending on which one polls it.")
 	}
 	return out
 }
 
-func pingers(alive []store.ClusterNode) int {
-	c := 0
+func pingers(alive []store.ClusterNode) (can, cannot bool) {
 	for _, n := range alive {
 		var s struct {
 			Poller struct {
-				ICMP bool `json:"icmp_available"`
+				ICMP    bool `json:"icmp_available"`
+				Checked bool `json:"icmp_checked"`
 			} `json:"poller"`
 		}
-		if n.Has("poller") && json.Unmarshal(n.Status, &s) == nil && s.Poller.ICMP {
-			c++
+		if n.Has("poller") && json.Unmarshal(n.Status, &s) == nil && s.Poller.Checked {
+			can, cannot = can || s.Poller.ICMP, cannot || !s.Poller.ICMP
 		}
 	}
-	return c
+	return can, cannot
 }
 
 // words is a duration for a sentence.

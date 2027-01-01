@@ -62,21 +62,47 @@ func DefaultConfig() Config {
 	}
 }
 
-// storeKeys adapts the store to the HostKeys interface.
+// access is everything that getting into a device takes, read from the database beforehand.
 //
-// The interface exists rather than taking *store.Store directly so that the transport
-// can be exercised against a recorded key without a database -- the host-key behaviour
-// is the part of this package where being wrong is a security failure rather than an
-// inconvenience, so it has to be testable on its own.
-type storeKeys struct{ st *store.Store }
-
-func (k storeKeys) Lookup(ctx context.Context, deviceID int64) (string, bool, error) {
-	return k.st.HostKeyLookup(ctx, deviceID)
+// A change is confirmed in a session of its own, minutes before the device undoes it. Whether
+// that works must not depend on the database answering in just that moment.
+type access struct {
+	target   store.ConfigTarget
+	d        *drivers.Driver
+	username string
+	secret   vault.Secret
+	keys     heldKeys
+	key      []byte // that secrets are masked with
+	red      *Redactor
 }
 
-func (k storeKeys) Record(ctx context.Context, deviceID int64, fingerprint, keyType string) error {
-	return k.st.HostKeyRecord(ctx, deviceID, fingerprint, keyType)
+// heldKeys is the host key of the one device of an access. A key that was seen for the first time
+// is held to from then on, and is written down by Service.keepKey.
+type heldKeys struct {
+	fingerprint, keyType string
+	known, unwritten     bool
 }
+
+func (k *heldKeys) Lookup(context.Context, int64) (string, bool, error) {
+	return k.fingerprint, k.known, nil
+}
+
+func (k *heldKeys) Record(_ context.Context, _ int64, fingerprint, keyType string) error {
+	*k = heldKeys{fingerprint: fingerprint, keyType: keyType, known: true, unwritten: true}
+	return nil
+}
+
+// dial opens a session.
+func (l *access) dial(ctx context.Context, opts SSHOptions) (*Session, error) {
+	ctx, cancel := context.WithTimeout(ctx, opts.ConnectTimeout+10*time.Second)
+	defer cancel()
+	return Dial(ctx, l.target.MgmtIP, l.username, l.secret, l.target.DeviceID, &l.keys, opts)
+}
+
+// asker puts a question to the database, once or for as long as it takes.
+type asker func(ctx context.Context, question func(context.Context) error) error
+
+func askOnce(ctx context.Context, question func(context.Context) error) error { return question(ctx) }
 
 // Service captures configurations.
 type Service struct {
@@ -254,6 +280,13 @@ func (s *Service) changeTags() []string {
 // not to try: a device that was skipped and a device that was never looked at must not
 // look the same on the page.
 func (s *Service) Capture(ctx context.Context, t store.ConfigTarget) model.BackupOutcome {
+	run := s.begin(t)
+	outcome, err := s.capture(ctx, t, &run)
+	s.finish(ctx, t, run, outcome, err)
+	return outcome
+}
+
+func (s *Service) begin(t store.ConfigTarget) model.BackupRun {
 	run := model.BackupRun{
 		TenantID:  t.TenantID,
 		DeviceID:  t.DeviceID,
@@ -263,8 +296,13 @@ func (s *Service) Capture(ctx context.Context, t store.ConfigTarget) model.Backu
 	if run.Trigger == "" {
 		run.Trigger = model.TriggerSchedule
 	}
+	return run
+}
 
-	outcome, err := s.capture(ctx, t, &run)
+// finish records how a capture ended.
+func (s *Service) finish(ctx context.Context, t store.ConfigTarget, run model.BackupRun,
+	outcome model.BackupOutcome, err error) {
+
 	run.Outcome = outcome
 	run.FinishedAt = time.Now()
 	if err != nil {
@@ -291,62 +329,123 @@ func (s *Service) Capture(ctx context.Context, t store.ConfigTarget) model.Backu
 		s.log.Warn("configuration backup failed",
 			"device", t.Hostname, "error", SafeError(err))
 	}
-	return outcome
 }
 
 func (s *Service) capture(ctx context.Context, t store.ConfigTarget, run *model.BackupRun) (model.BackupOutcome, error) {
+	l, outcome, err := s.login(ctx, t, askOnce)
+	if err != nil {
+		return outcome, err
+	}
+	defer l.secret.Zero()
+	_, _, outcome, err = s.take(ctx, l, run, askOnce)
+	return outcome, err
+}
+
+// login reads what it takes to get into a device. The outcome goes with the error.
+func (s *Service) login(ctx context.Context, t store.ConfigTarget, ask asker) (*access, model.BackupOutcome, error) {
 	d := s.reg.Get(t.Platform)
 	if d == nil || !d.SupportsConfig() {
-		return model.BackupSkipped, fmt.Errorf(
+		return nil, model.BackupSkipped, fmt.Errorf(
 			"no configuration commands are defined for platform %q", t.Platform)
 	}
 	if t.CredentialID == nil {
-		return model.BackupSkipped, ErrNoCredential
+		return nil, model.BackupSkipped, ErrNoCredential
 	}
 
-	sealed, err := s.st.GetSealedCredential(ctx, t.TenantID, *t.CredentialID)
-	if err != nil {
-		return model.BackupFailed, fmt.Errorf("read credential: %w", err)
+	var sealed store.SealedCredential
+	if err := ask(ctx, func(c context.Context) (err error) {
+		sealed, err = s.st.GetSealedCredential(c, t.TenantID, *t.CredentialID)
+		return err
+	}); err != nil {
+		return nil, model.BackupFailed, fmt.Errorf("read credential: %w", err)
 	}
-	sec, err := s.vlt.Open(sealed.SecretEnc)
-	if err != nil {
-		return model.BackupFailed, fmt.Errorf("open credential: %w", err)
-	}
-	defer sec.Zero()
 	if sealed.Kind != "ssh" {
 		// An SNMP community cannot open a shell. Reported as skipped because the device
 		// is not broken -- it has the wrong sort of credential attached, which is a
 		// setup problem and reads as one.
-		return model.BackupSkipped, fmt.Errorf(
-			"the credential attached to this device is %q, and a configuration backup needs an ssh credential", sealed.Kind)
+		return nil, model.BackupSkipped, fmt.Errorf(
+			"the credential attached to this device is %q, and reading its configuration needs an ssh credential", sealed.Kind)
 	}
 
-	key, err := s.st.RedactionKey(ctx, t.TenantID, s.vlt)
+	var key []byte
+	if err := ask(ctx, func(c context.Context) (err error) {
+		key, err = s.st.RedactionKey(c, t.TenantID, s.vlt)
+		return err
+	}); err != nil {
+		return nil, model.BackupFailed, err
+	}
+	l := &access{target: t, d: d, username: sealed.Username, key: key, red: NewRedactor(key, d.Config.Redact)}
+	if err := ask(ctx, func(c context.Context) (err error) {
+		l.keys.fingerprint, l.keys.known, err = s.st.HostKeyLookup(c, t.DeviceID)
+		return err
+	}); err != nil {
+		return nil, model.BackupFailed, fmt.Errorf("look up host key: %w", err)
+	}
+	var err error
+	if l.secret, err = s.vlt.Open(sealed.SecretEnc); err != nil {
+		return nil, model.BackupFailed, fmt.Errorf("open credential: %w", err)
+	}
+	return l, "", nil
+}
+
+// reading is what a device said its configuration is.
+type reading struct {
+	running Prepared
+	startup *Prepared // nil if it has none, or none that can be read
+	at      time.Time
+}
+
+// take reads a device and stores what it says, and returns the version it is stored as.
+func (s *Service) take(ctx context.Context, l *access, run *model.BackupRun, ask asker) (reading, int64, model.BackupOutcome, error) {
+	rd, outcome, err := s.look(ctx, l)
+	// The key is proven by then, whatever became of the reading.
+	if kerr := s.keepKey(ctx, l, ask); kerr != nil && err == nil {
+		return rd, 0, model.BackupFailed, kerr
+	}
 	if err != nil {
-		return model.BackupFailed, err
+		return rd, 0, outcome, err
 	}
-	red := NewRedactor(key, d.Config.Redact)
+	id, outcome, err := s.keep(ctx, l, rd, run, ask)
+	return rd, id, outcome, err
+}
 
-	dialCtx, cancel := context.WithTimeout(ctx, s.cfg.SSH.ConnectTimeout+10*time.Second)
-	sess, err := Dial(dialCtx, t.MgmtIP, sealed.Username, sec, t.DeviceID, storeKeys{s.st}, s.cfg.SSH)
-	cancel()
+// keepKey writes down a host key that was seen for the first time.
+func (s *Service) keepKey(ctx context.Context, l *access, ask asker) error {
+	if !l.keys.unwritten {
+		return nil
+	}
+	if err := ask(ctx, func(c context.Context) error {
+		return s.st.HostKeyRecord(c, l.target.DeviceID, l.keys.fingerprint, l.keys.keyType)
+	}); err != nil {
+		return fmt.Errorf("record host key: %w", err)
+	}
+	l.keys.unwritten = false
+	return nil
+}
+
+// look reads the configuration of a device. It does not need the database.
+func (s *Service) look(ctx context.Context, l *access) (reading, model.BackupOutcome, error) {
+	t, d := l.target, l.d
+	sess, err := l.dial(ctx, s.cfg.SSH)
 	if err != nil {
 		if errors.Is(err, ErrHostKeyChanged) {
 			// Record what was offered without trusting it, so an operator can compare
 			// the two fingerprints and decide whether this was an RMA or an
 			// interception. The connection stays refused either way.
-			if rerr := s.st.HostKeyReject(ctx, t.DeviceID, ""); rerr != nil {
+			c, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if rerr := s.st.HostKeyReject(c, t.DeviceID, ""); rerr != nil {
 				s.log.Error("record a rejected host key", "device", t.Hostname, "error", rerr)
 			}
+			cancel()
 			s.log.Warn("refused to connect: the device's SSH host key has changed",
 				"device", t.Hostname,
 				"meaning", "the device was replaced or reimaged, or something is between the collector and it",
 				"fix", "compare the fingerprints on the device page, then clear the recorded key if the change was expected")
 		}
 		if errors.Is(err, ErrNoCredential) {
-			return model.BackupSkipped, err
+			return reading{}, model.BackupSkipped, err
 		}
-		return model.BackupFailed, err
+		return reading{}, model.BackupFailed, err
 	}
 	defer sess.Close()
 
@@ -356,21 +455,20 @@ func (s *Service) capture(ctx context.Context, t store.ConfigTarget, run *model.
 	for _, c := range d.Config.Setup {
 		sess.RunSetup(cmdCtx, c)
 	}
-	if err := sess.Enable(cmdCtx, sec.EnablePassword); err != nil {
-		return model.BackupFailed, fmt.Errorf("%s", sess.Err(err))
+	if err := sess.Enable(cmdCtx, l.secret.EnablePassword); err != nil {
+		return reading{}, model.BackupFailed, fmt.Errorf("%s", sess.Err(err))
 	}
 
-	running, err := s.fetch(cmdCtx, sess, d, red, d.Config.Running)
-	if err != nil {
-		return model.BackupFailed, fmt.Errorf("read the running configuration: %s", sess.Err(err))
+	rd := reading{at: time.Now()}
+	if rd.running, err = s.fetch(cmdCtx, sess, d, l.red, d.Config.Running); err != nil {
+		return reading{}, model.BackupFailed, fmt.Errorf("read the running configuration: %s", sess.Err(err))
 	}
 
-	var startup *Prepared
 	if d.HasStartupConfig() {
-		p, err := s.fetch(cmdCtx, sess, d, red, d.Config.Startup)
+		p, err := s.fetch(cmdCtx, sess, d, l.red, d.Config.Startup)
 		switch {
 		case err == nil:
-			startup = &p
+			rd.startup = &p
 		case errors.Is(err, ErrRefused), errors.Is(err, ErrTooShort):
 			// A device that has never been saved returns an error or an empty answer
 			// for its startup configuration. That is a finding about the device, not a
@@ -379,32 +477,45 @@ func (s *Service) capture(ctx context.Context, t store.ConfigTarget, run *model.
 			s.log.Debug("no readable startup configuration",
 				"device", t.Hostname, "reason", SafeError(err))
 		default:
-			return model.BackupFailed, fmt.Errorf("read the startup configuration: %s", sess.Err(err))
+			return reading{}, model.BackupFailed, fmt.Errorf("read the startup configuration: %s", sess.Err(err))
 		}
 	}
+	return rd, "", nil
+}
 
+// keep stores a reading, and returns the version that the running configuration is held as.
+func (s *Service) keep(ctx context.Context, l *access, rd reading, run *model.BackupRun, ask asker) (int64, model.BackupOutcome, error) {
 	// Unsaved work: the device is running something it will lose on reload. Only
 	// claimed where both configurations were read; on a platform with no startup
 	// configuration it stays nil, which the UI renders as "not applicable" rather than
 	// as saved.
-	if startup != nil {
-		unsaved := running.Hash != startup.Hash
+	if rd.startup != nil {
+		unsaved := rd.running.Hash != rd.startup.Hash
 		run.Unsaved = &unsaved
 	}
 
+	// Each is one question, and can be asked again: what was stored by then is found to be
+	// what is held.
+	put := func(kind model.ConfigKind, p Prepared) (id int64, changed bool, err error) {
+		err = ask(ctx, func(c context.Context) (err error) {
+			id, changed, err = s.storeIfChanged(c, l.target, l.d, kind, p, rd.at)
+			return err
+		})
+		return id, changed, err
+	}
 	storedAny := false
-	runningID, changed, err := s.storeIfChanged(ctx, t, d, model.ConfigRunning, running)
+	runningID, changed, err := put(model.ConfigRunning, rd.running)
 	if err != nil {
-		return model.BackupFailed, err
+		return 0, model.BackupFailed, err
 	}
 	if changed {
 		storedAny = true
 		run.RunningVersionID = &runningID
 	}
-	if startup != nil {
-		startupID, schanged, err := s.storeIfChanged(ctx, t, d, model.ConfigStartup, *startup)
+	if rd.startup != nil {
+		startupID, schanged, err := put(model.ConfigStartup, *rd.startup)
 		if err != nil {
-			return model.BackupFailed, err
+			return 0, model.BackupFailed, err
 		}
 		if schanged {
 			storedAny = true
@@ -416,9 +527,9 @@ func (s *Service) capture(ctx context.Context, t store.ConfigTarget, run *model.
 		if s.onStored != nil {
 			s.onStored()
 		}
-		return model.BackupStored, nil
+		return runningID, model.BackupStored, nil
 	}
-	return model.BackupUnchanged, nil
+	return runningID, model.BackupUnchanged, nil
 }
 
 func (s *Service) fetch(ctx context.Context, sess *Session, d *drivers.Driver,
@@ -438,7 +549,7 @@ func (s *Service) fetch(ctx context.Context, sess *Session, d *drivers.Driver,
 // identical configurations a year, and the change list -- the thing somebody actually
 // reads -- is 365,000 entries of nothing happening.
 func (s *Service) storeIfChanged(ctx context.Context, t store.ConfigTarget,
-	d *drivers.Driver, kind model.ConfigKind, p Prepared) (int64, bool, error) {
+	d *drivers.Driver, kind model.ConfigKind, p Prepared, at time.Time) (int64, bool, error) {
 
 	// The hash is of the masked text. One made under older masking rules differs from this
 	// capture's whether or not anything on the device has changed, and an upgrade would be
@@ -457,7 +568,7 @@ func (s *Service) storeIfChanged(ctx context.Context, t store.ConfigTarget,
 
 	sealed, keyID, err := s.vlt.Seal(vault.Secret{Token: p.Raw})
 	if err != nil {
-		return 0, false, fmt.Errorf("seal the configuration: %w", err)
+		return 0, false, store.Refusal("seal the configuration: " + err.Error())
 	}
 
 	nv := store.NewConfigVersion{
@@ -473,7 +584,7 @@ func (s *Service) storeIfChanged(ctx context.Context, t store.ConfigTarget,
 		Bytes:       len(p.Raw),
 		Secrets:     p.Secrets,
 		Volatile:    p.Volatile,
-		CapturedAt:  time.Now(),
+		CapturedAt:  at,
 	}
 
 	// Line counts against the previous version, computed once here so the change list

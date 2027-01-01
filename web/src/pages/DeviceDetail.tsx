@@ -24,6 +24,7 @@ export function DeviceDetailPage({ user }: { user: User }) {
   const [device, setDevice] = useState<Device | null>(null)
   const [dependency, setDependency] = useState<Dependency | null>(null)
   const [upstream, setUpstream] = useState<{ id: number; hostname: string; status: string } | null>(null)
+  const [rootCause, setRootCause] = useState<{ id: number; hostname: string } | null>(null)
   const [driver, setDriver] = useState<{ display_name: string; vendor: string } | null>(null)
   const [interfaces, setInterfaces] = useState<Interface[]>([])
   const [error, setError] = useState('')
@@ -43,6 +44,7 @@ export function DeviceDetailPage({ user }: { user: User }) {
         setDevice(r.device)
         setDependency(r.dependency ?? null)
         setUpstream(r.upstream ?? null)
+        setRootCause(r.root_cause ?? null)
         setDriver(r.driver ?? null)
       })
       .catch((e) => setError(e.message))
@@ -109,11 +111,11 @@ export function DeviceDetailPage({ user }: { user: User }) {
         </div>
       </div>
 
-      {device.status === 'unreachable' && upstream && (
+      {device.status === 'unreachable' && rootCause && (
         <Banner tone="warn">
-          This device is unreachable because <Link to={`/devices/${upstream.id}`}>{upstream.hostname}</Link>,
-          which sits upstream of it, is down. Its own alerts are being suppressed as symptoms —
-          fixing {upstream.hostname} should restore both.
+          This device is unreachable because <Link to={`/devices/${rootCause.id}`}>{rootCause.hostname}</Link> is
+          down. Its own alerts are being suppressed as symptoms — fixing {rootCause.hostname} should
+          restore both.
         </Banner>
       )}
 

@@ -107,11 +107,14 @@ func fromEnvironment(cfg *Config, environ []string) (warnings []string, err erro
 			key, known = shortNames[name], shortNames[name] != ""
 		}
 		if !known {
-			if !notASetting.MatchString(name) {
+			if !notASetting.MatchString(name) && !fromKubernetes.MatchString(set[name]) {
 				warnings = append(warnings, name+" is not a setting and does nothing; the name "+
 					"follows from the key in the file, as VANTAGE_POLLER_BATCH_SIZE does from "+
 					"poller.batch_size")
 			}
+			continue
+		}
+		if neverEmpty[key] && strings.TrimSpace(set[name]) == "" {
 			continue
 		}
 		wants, ok := assign(byKey[key], set[name])
@@ -129,16 +132,27 @@ func fromEnvironment(cfg *Config, environ []string) (warnings []string, err erro
 
 // notASetting are variables that begin like ours and are somebody else's: those of the
 // tests, and those that Kubernetes puts into every container when there is a service called
-// vantage.
-var notASetting = regexp.MustCompile(`^VANTAGE_TEST_|_SERVICE_(HOST|PORT)(_|$)|_PORT(_[0-9]+_(TCP|UDP|SCTP)(_|$)|$)`)
+// vantage. One of the latter ends in _PORT, as a mistyped setting may, and is told by its value.
+var (
+	notASetting    = regexp.MustCompile(`^VANTAGE_TEST_|_SERVICE_(HOST|PORT)(_|$)|_PORT_[0-9]+_(TCP|UDP|SCTP)(_|$)`)
+	fromKubernetes = regexp.MustCompile(`^(tcp|udp|sctp)://`)
+)
+
+// neverEmpty are the texts that an empty variable leaves as they are, because empty is no
+// value for them. For host_key_policy it would mean the default, and so take back a stricter
+// one from the file. For the others, base_url among them, it is a way to switch something off.
+var neverEmpty = map[string]bool{
+	"backup.ssh.host_key_policy": true, "database_url": true, "listen": true, "key_file": true,
+	"log_level": true, "log_format": true,
+}
 
 var durationType = reflect.TypeFor[time.Duration]()
 
 // assign puts the text of a variable into a setting. If it cannot, it says what would have
 // been right; or nothing, if no variable can hold such a setting.
 //
-// An empty variable leaves everything but texts and lists as it is. Compose files pass on
-// variables that are not set as empty ones.
+// An empty variable leaves everything but texts and lists as it is, and see neverEmpty.
+// Compose files pass on variables that are not set as empty ones.
 func assign(dst reflect.Value, text string) (wants string, ok bool) {
 	trimmed := strings.TrimSpace(text)
 	switch {

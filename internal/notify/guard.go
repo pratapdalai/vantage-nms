@@ -32,7 +32,7 @@ import (
 // Two tiers, and the difference between them is whether an operator could ever have a
 // legitimate reason:
 //
-//   - Always refused, with no setting to turn it off: loopback, link-local, the
+//   - Refused unless the host is named in allow_hosts, whatever else is set: loopback, link-local, the
 //     unspecified address, multicast and broadcast, and the IPv6 transition ranges
 //     that embed one of those inside an address that does not look like one. Nothing
 //     an operator wants to be notified by lives there. 169.254.169.254 in particular is

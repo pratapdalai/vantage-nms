@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -131,11 +133,12 @@ func (s *Server) handlePushOverview(w http.ResponseWriter, r *http.Request) {
 		JobID    int64  `json:"job_id"`
 		Hostname string `json:"hostname"`
 		Since    any    `json:"since"`
+		Until    any    `json:"until"`
 	}
 	list := make([]armedDevice, 0, len(armed))
 	for _, t := range armed {
 		list = append(list, armedDevice{
-			TaskID: t.ID, JobID: t.JobID, Hostname: t.Hostname, Since: t.ConfirmArmedAt,
+			TaskID: t.ID, JobID: t.JobID, Hostname: t.Hostname, Since: t.ConfirmArmedAt, Until: t.ConfirmUntil,
 		})
 	}
 	servers := s.servers(r)
@@ -398,11 +401,12 @@ func (s *Server) handleCreatePushJob(w http.ResponseWriter, r *http.Request) {
 	// mean a job approved against twelve devices applying to the fourteen that match by
 	// the time somebody presses the button, and the two extra would never have been
 	// reviewed.
-	devices, err := s.pushScope(r, tenantID, req.Selector)
+	scope, err := s.pushScope(r, tenantID, req.Selector)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	devices := scope.devices
 	if len(devices) == 0 {
 		writeError(w, http.StatusBadRequest,
 			"no monitored device matches that scope")
@@ -557,6 +561,42 @@ func (s *Server) handleCreatePushJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, job)
 }
 
+// handlePushScope says what a selector comes to, without making a job of it.
+//
+// The page that asks for a change shows this number as what will be written to. It is not left
+// to count for itself: it is given the inventory a thousand devices at a time, and what is
+// beyond that would be written to all the same.
+func (s *Server) handlePushScope(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Selector model.Selector `json:"selector"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "malformed request body")
+		return
+	}
+	scope, err := s.pushScope(r, tenantOf(r), req.Selector)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	names := make([]string, 0, maxLeftOutNames)
+	for _, d := range scope.leftOut[:min(maxLeftOutNames, len(scope.leftOut))] {
+		names = append(names, d.Hostname)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"devices":        len(scope.devices),
+		"left_out":       len(scope.leftOut),
+		"left_out_names": names,
+		"max_devices":    s.servers(r).pushRules().MaxDevices,
+		// What there is to choose from, in the whole inventory.
+		"roles":     slices.Sorted(maps.Keys(scope.roles)),
+		"platforms": slices.Sorted(maps.Keys(scope.platforms)),
+	})
+}
+
+// maxLeftOutNames is how many devices that cannot be written to are named.
+const maxLeftOutNames = 10
+
 // sealVariables seals the values given for a job's placeholders and replaces them with
 // their rendering. body is what was pasted in, "" when the job uses a template.
 func (s *Server) sealVariables(ctx context.Context, tenantID int64, nj *store.NewPushJob, body string) error {
@@ -624,9 +664,19 @@ func (s *Server) handleGetPushJob(w http.ResponseWriter, r *http.Request) {
 	for i := range tasks {
 		tasks[i].Transcript = ""
 	}
+	// Two changes to one device are made one after the other, and the second is refused where
+	// the first has changed something. Whoever decides about either wants to know that before.
+	overlaps := []store.PushOverlap{}
+	if job.Pending() || job.State == model.PushJobApplying {
+		if overlaps, err = s.d.Store.PushOverlaps(r.Context(), tenantID, id); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"job":       job,
 		"tasks":     tasks,
+		"overlaps":  overlaps,
 		"can_apply": job.Pending(),
 		"four_eyes": s.servers(r).pushRules().FourEyes,
 	})
@@ -645,7 +695,7 @@ func (s *Server) handleGetPushTask(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"task":     t,
-		"describe": t.State.Describe(),
+		"describe": t.Describe(),
 	})
 }
 
@@ -675,12 +725,31 @@ func (s *Server) handleApplyPushJob(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	// Masked again on the way, as they are for the page.
+	tasks, err := s.pushTasks(r.Context(), tenantID, id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	toSend, refused, unseen := 0, 0, 0
+	for _, t := range tasks {
+		switch {
+		case t.State == model.PushTaskPlanned:
+			toSend++
+			if t.Withheld {
+				unseen++
+			}
+		case t.State == model.PushTaskBlocked && t.Plan.Risk == model.RiskRefused:
+			refused++
+		}
+	}
 	// The refused check comes FIRST, before the state check, and the order is the
 	// point. A job whose every device was blocked at plan time never reaches 'planned'
 	// -- it rests at 'failed' -- so checking the state first answers "this job is
 	// failed", which is true and tells the operator nothing. What they need is the
 	// reason it failed, which is that somebody asked the product to reload a router.
-	if job.Risk == model.RiskRefused {
+	// One such device among others is left out, and is no reason to refuse the others.
+	if toSend == 0 && refused > 0 && (job.Pending() || job.State == model.PushJobFailed) {
 		writeError(w, http.StatusBadRequest,
 			"every device in this job was blocked because its plan contains commands this "+
 				"product will not send. Open a device to see which line.")
@@ -689,6 +758,15 @@ func (s *Server) handleApplyPushJob(w http.ResponseWriter, r *http.Request) {
 	if !job.Pending() {
 		writeError(w, http.StatusConflict, fmt.Sprintf(
 			"this job is %s, and only a job waiting to be applied can be applied", job.State))
+		return
+	}
+	if unseen > 0 {
+		// The commands are sealed and could be sent. But this approval is the review, and what
+		// cannot be shown has not been reviewed.
+		writeError(w, http.StatusConflict, fmt.Sprintf(
+			"the plans of %d of the %d devices to be changed cannot be shown by this server, so nobody can have reviewed them. "+
+				"They were stored under older masking rules and could not be masked again; the server log says why.",
+			unseen, toSend))
 		return
 	}
 
@@ -722,7 +800,7 @@ func (s *Server) handleApplyPushJob(w http.ResponseWriter, r *http.Request) {
 		ObjectKind: "push_job", ObjectID: strconv.FormatInt(id, 10),
 		Detail: map[string]any{
 			"name": job.Name, "kind": string(job.Kind), "risk": string(job.Risk),
-			"devices": job.DevicesTotal, "requested_by": job.RequestedBy,
+			"devices": toSend, "in_scope": job.DevicesTotal, "requested_by": job.RequestedBy,
 			"resumed": job.State == model.PushJobPaused,
 			"confirm": job.Options.Confirm, "verify": job.Options.Verify,
 			"save": job.Options.Save,
@@ -730,7 +808,7 @@ func (s *Server) handleApplyPushJob(w http.ResponseWriter, r *http.Request) {
 		SourceIP: clientIP(r),
 	})
 
-	job.State = model.PushJobApplying
+	job.State, job.Waiting = model.PushJobApplying, !here
 	job.ApprovedBy = actor
 	if here {
 		go s.d.Push.Apply(contextWithoutCancel(r), job)
@@ -820,6 +898,14 @@ func pathID(w http.ResponseWriter, r *http.Request, msg string) (int64, bool) {
 	return id, true
 }
 
+// pushTarget is what a selector comes to.
+type pushTarget struct {
+	devices []model.Device // in hostname order
+	leftOut []model.Device // that match and that this build does not write to
+	// roles and platforms are those of all devices, whatever was selected.
+	roles, platforms map[string]bool
+}
+
 // pushScope resolves a selector to the devices a job will act on, keeping only the ones
 // this build can write to.
 //
@@ -828,22 +914,31 @@ func pathID(w http.ResponseWriter, r *http.Request, msg string) (int64, bool) {
 // product does not write to is a change to thirty-four devices, and telling somebody
 // "forty" and then quietly blocking six is how a product loses an argument about what it
 // did.
-func (s *Server) pushScope(r *http.Request, tenantID int64, sel model.Selector) ([]model.Device, error) {
-	var out []model.Device
+func (s *Server) pushScope(r *http.Request, tenantID int64, sel model.Selector) (pushTarget, error) {
+	out := pushTarget{roles: map[string]bool{}, platforms: map[string]bool{}}
 	err := s.d.Store.EachDevice(r.Context(), tenantID, func(d model.Device) error {
+		if d.Role != "" {
+			out.roles[string(d.Role)] = true
+		}
+		if d.Platform != "" {
+			out.platforms[d.Platform] = true
+		}
 		if !sel.IsEmpty() && !sel.Matches(d) {
 			return nil
 		}
 		if drv := s.d.Drivers.Get(d.Platform); drv == nil || !drv.SupportsPush() {
+			out.leftOut = append(out.leftOut, d)
 			return nil
 		}
-		out = append(out, d)
+		out.devices = append(out.devices, d)
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return pushTarget{}, err
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
+	for _, list := range [][]model.Device{out.devices, out.leftOut} {
+		sort.Slice(list, func(i, j int) bool { return list[i].Hostname < list[j].Hostname })
+	}
 	return out, nil
 }
 

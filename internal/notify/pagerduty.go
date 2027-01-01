@@ -145,10 +145,28 @@ func (s pagerDutySender) sendOne(ctx context.Context, ch Target, n model.Notific
 		action = "acknowledge"
 	}
 
+	res := s.sendEvent(ctx, ch, n, action, pagerDutyDedupKey(n))
+	if n.WasWithheld && res.Outcome == model.DeliverySent {
+		// The message that this alert was withheld opened an incident of its own. It is over
+		// once the alert fires, and otherwise shares its fate. After the event above, which is
+		// the one that matters; if this fails, both are sent again, and repeating the first
+		// changes nothing.
+		if action == "trigger" {
+			action = "resolve"
+		}
+		withheld := n
+		withheld.Kind = model.NotifyAlertWithheld
+		res = s.sendEvent(ctx, ch, n, action, pagerDutyDedupKey(withheld))
+	}
+	return res
+}
+
+// sendEvent sends one event about the incident of this key.
+func (s pagerDutySender) sendEvent(ctx context.Context, ch Target, n model.Notification, action, key string) Result {
 	ev := pdEvent{
 		RoutingKey:  ch.Secret,
 		EventAction: action,
-		DedupKey:    pagerDutyDedupKey(n),
+		DedupKey:    key,
 	}
 
 	// A resolve or acknowledge carries only the key. PagerDuty ignores a payload on
@@ -241,11 +259,16 @@ func (s pagerDutySender) sendOne(ctx context.Context, ch Target, n model.Notific
 // previously resolved -- so keying on the fingerprint would make the second fault
 // re-open a conversation about the first. Keying on the alert id keeps one incident per
 // alert, which is the same unit the rest of the product counts in.
+//
+// Except for the message that an alert is withheld. PagerDuty adds a trigger whose key it has
+// open to that incident and pages nobody, so if the alert then fired nobody would hear of it.
 func pagerDutyDedupKey(n model.Notification) string {
 	var key string
 	switch {
 	case n.IncidentID > 0:
 		key = fmt.Sprintf("vantage-incident-%d", n.IncidentID)
+	case n.AlertID > 0 && n.Kind == model.NotifyAlertWithheld:
+		key = fmt.Sprintf("vantage-alert-%d-withheld", n.AlertID) // store.KeepClaims knows this form
 	case n.AlertID > 0:
 		key = fmt.Sprintf("vantage-alert-%d", n.AlertID)
 	default:

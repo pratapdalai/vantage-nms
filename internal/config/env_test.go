@@ -216,6 +216,16 @@ func TestTheWordsForYesAndNo(t *testing.T) {
 // TestAnEmptyVariableIsNotAZero: a compose file with ${SOMETHING:-} passes on an empty one.
 func TestAnEmptyVariableIsNotAZero(t *testing.T) {
 	cfg := Default()
+	cfg.Backup.SSH.HostKeyPolicy = "strict"
+	cfg.WebRoot = "somewhere"
+	if _, err := fromEnvironment(&cfg, []string{"VANTAGE_BACKUP_SSH_HOST_KEY_POLICY=", "VANTAGE_WEB_ROOT="}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Backup.SSH.HostKeyPolicy != "strict" || cfg.WebRoot != "" {
+		t.Errorf("the policy is %q, and the directory %q", cfg.Backup.SSH.HostKeyPolicy, cfg.WebRoot)
+	}
+
+	cfg = Default()
 	if _, err := fromEnvironment(&cfg, []string{
 		"VANTAGE_POLLER_WORKERS=", "VANTAGE_POLLER_INTERVAL=", "VANTAGE_POLLER_ENABLED=",
 		"VANTAGE_INGEST_PER_SOURCE_RATE= "}); err != nil {
@@ -235,6 +245,7 @@ func TestWhatDoesNothingIsSaid(t *testing.T) {
 		"PATH=/bin",
 		"VANTAGE_POLER_WORKERS=hunter2",
 		"VANTAGE_TRAP_V3_USERS=hunter2",
+		"VANTAGE_SSH_PORT=2222",
 		"VANTAGE_SERVICE_HOST=10.0.0.1",
 		"VANTAGE_SERVICE_PORT_HTTP=8080",
 		"VANTAGE_PORT=tcp://10.0.0.1:8080",
@@ -245,7 +256,7 @@ func TestWhatDoesNothingIsSaid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(warnings) != 2 ||
+	if len(warnings) != 3 || !slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "VANTAGE_SSH_PORT") }) ||
 		!slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "VANTAGE_POLER_WORKERS") }) ||
 		!slices.ContainsFunc(warnings, func(w string) bool {
 			return strings.Contains(w, "VANTAGE_TRAP_V3_USERS") && strings.Contains(w, "configuration file")
@@ -257,6 +268,53 @@ func TestWhatDoesNothingIsSaid(t *testing.T) {
 	}
 	if cfg.Backup.SSH.Port != 2022 {
 		t.Error("a setting that ends like a variable of Kubernetes was passed over")
+	}
+}
+
+func load(t *testing.T, body string) (Config, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "vantage.yaml")
+	if err := os.WriteFile(path, []byte("database_url: postgres://localhost/test\n"+body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(path)
+}
+
+// TestAFileThatIsNotThereIsRefused: the defaults would delete what the file says to keep.
+func TestAFileThatIsNotThereIsRefused(t *testing.T) {
+	t.Setenv("VANTAGE_DATABASE_URL", "postgres://localhost/test")
+	if _, err := Load(filepath.Join(t.TempDir(), "vantage.yml")); err == nil || !strings.Contains(err.Error(), "vantage.yml") {
+		t.Errorf("got %v", err)
+	}
+}
+
+// TestAWrongFileDoesNotGiveItsSecretsAway: the message goes to the log.
+func TestAWrongFileDoesNotGiveItsSecretsAway(t *testing.T) {
+	for _, value := range []string{"s3cr3tRO", "a-much-longer-one", "'with`one'"} {
+		_, err := load(t, "trap:\n  communities: "+value+"\n")
+		if err == nil || !strings.Contains(err.Error(), "line 3") || !strings.Contains(err.Error(), "[]string") {
+			t.Fatalf("the message does not say what is wrong: %v", err)
+		}
+		if strings.Contains(err.Error(), "s3c") || strings.Contains(err.Error(), "a-m") || strings.Contains(err.Error(), "with") {
+			t.Errorf("the message repeats the value: %v", err)
+		}
+	}
+}
+
+// TestNothingIsNoInterval: a ticker of zero ends the process, and a batch of zero polls no
+// device without a word.
+func TestNothingIsNoInterval(t *testing.T) {
+	for _, c := range []struct{ block, setting string }{
+		{"poller", "interval: 0s"}, {"poller", "timeout: 0s"}, {"poller", "batch_size: 0"}, {"poller", "interval: -5s"},
+		{"alerting", "interval: 0s"}, {"alerting", "data_window: 0s"}, {"notify", "tick: 0s"},
+	} {
+		key, _, _ := strings.Cut(c.setting, ":")
+		if _, err := load(t, c.block+":\n  enabled: true\n  "+c.setting+"\n"); err == nil || !strings.Contains(err.Error(), c.block+"."+key) {
+			t.Errorf("%s, %s: %v", c.block, c.setting, err)
+		}
+		if _, err := load(t, c.block+":\n  enabled: false\n  "+c.setting+"\n"); err != nil {
+			t.Errorf("%s is off, and %s keeps the server from starting: %v", c.block, c.setting, err)
+		}
 	}
 }
 

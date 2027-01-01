@@ -17,7 +17,8 @@ configurations are backed up, diffed and searched, an alert worth sending reache
 webhook, Slack, a mailbox or a paging vendor, availability, capacity and inventory are
 reported over a period and exportable, and held against a service level with an error
 budget, a configuration can be written back — planned against the live device, reviewed
-command by command, applied by a second person, and proved by reading the device again
+command by command, applied by an administrator who can be required to be a second person,
+and proved by reading the device again
 afterwards — and every stored configuration can be checked against a policy, with a
 report that says how much of the estate it could not read. People sign in with a company
 account, and several servers on one database share the work and take over from each other.
@@ -28,12 +29,12 @@ across IOS-XE, NX-OS, classic IOS, EOS, Junos and FortiOS.
 
 | | |
 |---|---|
-| Backend | Go, ~99,000 lines across 234 files |
-| Schema | PostgreSQL, 20 migrations |
+| Backend | Go, ~126,000 lines across 305 files |
+| Schema | PostgreSQL, 22 migrations |
 | Device support | 7 declarative YAML drivers |
-| Frontend | React + TypeScript, 27 pages |
-| Tests | 73 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
-| Verification | 1,782 checks across fifteen harnesses — 245 configuration compliance, 189 configuration backup, 169 configuration push, 159 notification delivery, 141 traffic analysis, 127 event rules, 126 service levels, 112 reporting, 91 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 57 against live SNMP agents, 48 API |
+| Frontend | React + TypeScript, 29 pages |
+| Tests | 114 test files; `go test ./...` passes; `go vet ./...` and `gofmt -l .` clean |
+| Verification | 1,877 checks across seventeen harnesses — 245 configuration compliance, 189 configuration backup, 169 configuration push, 159 notification delivery, 141 traffic analysis, 127 event rules, 126 service levels, 112 reporting, 94 audit trail, 85 rule editor, 84 push ingestion, 77 accounts, 72 correlation and suppression, 59 single sign-on, 57 against live SNMP agents, 48 API, 33 several servers |
 
 **Verified end to end against PostgreSQL 18**, including the behaviour the product
 exists for: nine devices, one broken core, **one alert instead of nine**, every
@@ -48,6 +49,7 @@ go build -o bin/vantaged ./cmd/vantaged
 
 # Run
 export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmode=disable"
+export VANTAGE_BOOTSTRAP_EMAIL="you@example.com"
 export VANTAGE_BOOTSTRAP_PASSWORD="choose-something"
 ./bin/vantaged
 ```
@@ -69,7 +71,7 @@ export VANTAGE_DATABASE_URL="postgres://vantage:...@localhost:5432/vantage?sslmo
 scripts/verify-e2e.sh          # 48 checks: schema, auth, every endpoint, the UI bundle
 PSQL=psql scripts/verify-suppression.sh   # 72 checks: the suppression claims themselves
 PSQL=psql scripts/verify-devices.sh       # 57 checks: the pipeline against live SNMP agents
-PSQL=psql scripts/verify-audit.sh         # 91 checks: the trail, and who may read it
+PSQL=psql scripts/verify-audit.sh         # 94 checks: the trail, and who may read it
 PSQL=psql scripts/verify-accounts.sh      # 77 checks: accounts, roles and session invalidation
 PSQL=psql scripts/verify-rules.sh         # 85 checks: the rule editor, and what it refuses
 PSQL=psql scripts/verify-events.sh        # 84 checks: syslog and traps, and what the listeners refuse
@@ -92,7 +94,7 @@ into an empty `users` table, so after the first run pass the account it made:
 `ADMIN_EMAIL=... ADMIN_PASSWORD=... scripts/verify-suppression.sh`.
 
 `verify-e2e.sh` proves the plumbing: migrations apply, unauthenticated and
-wrong-password requests are refused, all twenty-one read endpoints answer, a stored SNMP
+wrong-password requests are refused, every read endpoint it knows of answers, a stored SNMP
 community **cannot be read back out of the API**, a mistyped `/8` is refused at
 submission, and the embedded SPA deep-links.
 
@@ -570,7 +572,7 @@ attempt and withholds everything the suppression engine withheld (`verify-notify
 evidence rather than recomputed, exportable, and honest about what they do not know
 (`verify-reports.sh`, 112 checks); a configuration can now be written back as well as
 read — planned against the live device, rendered command by command with its risk
-stated, refused outright where it would reload or erase, applied by a second person,
+stated, refused outright where it would reload or erase, applied by a second person if so set,
 armed with a revert timer the device itself enforces, and proved by reading the device
 again over a new connection (`verify-push.sh`, 169 checks); availability is held
 against an objective with an error budget (`verify-sla.sh`, 126 checks); every stored

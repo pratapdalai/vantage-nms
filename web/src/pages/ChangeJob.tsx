@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
 import {
-  api, type PushCapabilities, type PushJob, type PushTask, type User,
+  api, type PushCapabilities, type PushJob, type PushOverlap, type PushTask, type User,
 } from '../lib/api'
 import { Banner, Card, Spinner, Stat } from '../components/Primitives'
 import {
@@ -20,10 +20,11 @@ import {
  * The APPLY BUTTON IS NOT THE FIRST THING. The plans are. A reviewer who has not
  * scrolled has not reviewed, and the commands are the only thing worth reviewing.
  *
- * REFUSALS AND BLOCKS ARE NOT WARNINGS. A plan containing a refused command cannot be
- * applied at all, and the page says that where the button would be rather than next to
- * it, because a disabled button with a tooltip is how an operator concludes the product
- * is broken.
+ * REFUSALS AND BLOCKS ARE NOT WARNINGS. A device whose plan contains a refused command is
+ * never sent anything, and the page names it beside the button, so that nobody approves the
+ * change in the belief that it is included. Where nothing is left to send, the page says that
+ * in the place of the button, because a disabled button with a tooltip is how an operator
+ * concludes the product is broken.
  *
  * AFTERWARDS, THE PAGE IS EVIDENCE. The verification, the residual lines and the
  * transcript stay on it for as long as the job is kept, because "we pushed that in
@@ -39,6 +40,7 @@ export function ChangeJobPage({ user }: { user: User }) {
 
   const [job, setJob] = useState<PushJob | null>(null)
   const [tasks, setTasks] = useState<PushTask[]>([])
+  const [overlaps, setOverlaps] = useState<PushOverlap[]>([])
   // can_apply says the JOB is in a state that can be applied; caps.enabled says this
   // NODE will send anything at all. They are different refusals and a reviewer is owed
   // whichever one is true, so both are fetched.
@@ -55,6 +57,7 @@ export function ChangeJobPage({ user }: { user: User }) {
       const r = await api.pushJob(jobID)
       setJob(r.job)
       setTasks(r.tasks ?? [])
+      setOverlaps(r.overlaps ?? [])
       setCanApply(r.can_apply)
       setFourEyes(r.four_eyes)
       setError('')
@@ -84,7 +87,10 @@ export function ChangeJobPage({ user }: { user: User }) {
   // see what the collector is doing to the network, so it refreshes itself. Four
   // seconds: a device takes a few to answer, and a slower poll makes a working push
   // look stalled.
-  const live = job ? ['planning', 'applying'].includes(job.state) : false
+  // One that was cancelled while it was running is still being concluded.
+  const live = job
+    ? ['planning', 'applying'].includes(job.state) || (job.state === 'cancelled' && !job.finished_at)
+    : false
   useEffect(() => {
     if (!live) return
     const t = setInterval(() => void load(), 4000)
@@ -96,19 +102,17 @@ export function ChangeJobPage({ user }: { user: User }) {
     // The count in the question is the number of devices that would actually be
     // written to, not the number in scope. "Apply to 40 devices?" when 37 of them
     // already match is a question that trains people to click through it.
-    const changing = tasks.filter(
-      t => t.state === 'planned' && (t.plan?.lines?.length ?? 0) > 0)
-    const n = changing.length
-    const ok = n === 0
-      ? window.confirm(
-        `Every device in "${job.name}" already matches, so this will send nothing. `
-        + 'Run it anyway to record that?')
-      : window.confirm(
+    // The state says which those are, and not the lines of the plan: those can be missing
+    // because this server may not show them, and are sent all the same.
+    const n = tasks.filter(t => t.state === 'planned').length
+    const ok = window.confirm(
       `Apply "${job.name}" to ${n} device${n === 1 ? '' : 's'}?\n\n`
       + 'This sends configuration to the network. '
       + (job.options.confirm
         ? `Each device that supports it will hold a ${job.options.confirm_minutes}-minute `
-          + 'revert timer until the change has been read back and confirmed.'
+          + (job.options.verify
+            ? 'revert timer until the change has been read back and confirmed.'
+            : 'revert timer until it has answered a new connection. Nothing is read back.')
         : 'No revert timer was requested, so a change that cuts this collector off from '
           + 'a device cannot be undone from here.'),
       )
@@ -162,10 +166,10 @@ export function ChangeJobPage({ user }: { user: User }) {
     )
   }
 
-  const refused = tasks.filter(t => t.plan?.risk === 'refused')
-  const blocked = tasks.filter(t => t.state === 'blocked')
-  const armed = tasks.filter(t => t.confirm_armed_at && !t.confirmed_at
-    && ['applying', 'unverified'].includes(t.state))
+  const planned = tasks.filter(t => t.state === 'planned')
+  const refused = tasks.filter(t => t.state === 'blocked' && t.plan?.risk === 'refused')
+  const blocked = tasks.filter(t => t.state === 'blocked' && t.plan?.risk !== 'refused')
+  const armed = tasks.filter(t => t.timer_running)
   const worst = job.risk
 
   return (
@@ -183,7 +187,7 @@ export function ChangeJobPage({ user }: { user: User }) {
           </p>
         </div>
         <div className="row">
-          <JobStateBadge state={job.state} />
+          <JobStateBadge state={job.state} waiting={job.waiting} />
           <RiskBadge risk={worst} />
         </div>
       </div>
@@ -197,10 +201,10 @@ export function ChangeJobPage({ user }: { user: User }) {
             {armed.length} device{armed.length === 1 ? '' : 's'} holding an unconfirmed
             change.
           </strong>{' '}
-          The revert timer is running. If this collector cannot reconnect and read the
-          configuration back, {armed.length === 1 ? 'the device' : 'each device'} will put
-          its own configuration back on its own — which is the intended behaviour, not a
-          fault.
+          The revert timer is running. Unless {armed.length === 1 ? 'the device is' : 'they are'}{' '}
+          reached again and told to keep the change before it runs out,{' '}
+          {armed.length === 1 ? 'the device' : 'each device'} puts its own configuration
+          back on its own — which is the intended behaviour, not a fault.
         </Banner>
       )}
 
@@ -215,7 +219,25 @@ export function ChangeJobPage({ user }: { user: User }) {
 
       {job.error && <Banner tone="error">{job.error}</Banner>}
 
-      <JobStats job={job} />
+      {overlaps.length > 0 && (
+        <Banner tone="warn">
+          Another change still has to do with some of the same devices:{' '}
+          {overlaps.map((o, i) => (
+            <span key={o.job_id}>
+              {i > 0 ? ', ' : ''}
+              <Link to={`/changes/${o.job_id}`}>{o.name}</Link>{' '}
+              ({o.devices} device{o.devices === 1 ? '' : 's'})
+            </span>
+          ))}
+          . Neither change waits for the other as a whole. Whichever comes to a device first
+          changes it. The other then finds that the device is not what its plan was made from,
+          sends nothing to it, and stops there if it is set to stop at the first failure. Only a
+          device that is being changed at that moment, or whose revert timer is running, is
+          waited for.
+        </Banner>
+      )}
+
+      <JobStats job={job} tasks={tasks} />
 
       <Apply
         job={job}
@@ -224,7 +246,9 @@ export function ChangeJobPage({ user }: { user: User }) {
         isAdmin={isAdmin}
         fourEyes={fourEyes}
         pushEnabled={pushEnabled}
-        refused={refused.length}
+        planned={planned.length}
+        unseen={planned.filter(t => t.withheld).length}
+        refused={refused.map(t => t.hostname)}
         blocked={blocked.length}
         armed={armed.length}
         busy={busy}
@@ -247,7 +271,12 @@ export function ChangeJobPage({ user }: { user: User }) {
   )
 }
 
-function JobStats({ job }: { job: PushJob }) {
+function JobStats({ job, tasks }: { job: PushJob; tasks: PushTask[] }) {
+  // Counted from the devices. The job's own tally puts one that was changed under changed,
+  // however that went.
+  const attention = tasks.filter(t =>
+    ['failed', 'stale', 'blocked', 'drifted', 'reverted'].includes(t.state)
+    || (t.state === 'unverified' && !t.verification?.waived)).length
   return (
     <div className="grid grid-4">
       <Stat label="In scope" value={job.devices_total} sub="devices this change covers" />
@@ -255,7 +284,7 @@ function JobStats({ job }: { job: PushJob }) {
         label="Changed"
         value={job.devices_changed}
         tone={job.devices_changed > 0 ? 'good' : 'neutral'}
-        sub="applied and read back"
+        sub="written to; how it went is on each device"
       />
       <Stat
         label="Already matched"
@@ -264,11 +293,11 @@ function JobStats({ job }: { job: PushJob }) {
       />
       <Stat
         label="Needing attention"
-        value={job.devices_failed + job.devices_blocked}
-        tone={job.devices_failed + job.devices_blocked > 0 ? 'serious' : 'neutral'}
+        value={attention}
+        tone={attention > 0 ? 'serious' : 'neutral'}
         sub={job.devices_blocked > 0
-          ? `${job.devices_blocked} refused at plan time`
-          : 'failed or unverified'}
+          ? `${job.devices_blocked} of them refused before anything was sent`
+          : 'not as intended, or nobody can say'}
       />
     </div>
   )
@@ -282,7 +311,7 @@ function JobStats({ job }: { job: PushJob }) {
  * place rather than sitting beside it greyed out.
  */
 function Apply({
-  job, canApply, canWrite, isAdmin, fourEyes, pushEnabled, refused, blocked, armed,
+  job, canApply, canWrite, isAdmin, fourEyes, pushEnabled, planned, unseen, refused, blocked, armed,
   busy, onApply, onCancel, onDelete, who,
 }: {
   job: PushJob
@@ -291,7 +320,9 @@ function Apply({
   canWrite: boolean
   isAdmin: boolean
   fourEyes: boolean
-  refused: number
+  planned: number
+  unseen: number
+  refused: string[]
   blocked: number
   armed: number
   busy: string
@@ -316,11 +347,20 @@ function Apply({
     reasons.push('This node requires two people: you asked for this change, so somebody '
       + 'else has to apply it.')
   }
-  if (refused > 0) {
-    reasons.push(`${refused} device plan${refused === 1 ? ' contains a command' : 's contain commands'} `
-      + 'this product refuses to send — a reload, an erase, a reformat or a change of '
-      + 'boot image. Those cannot be diffed, read back, or undone by a revert timer, so '
-      + 'they are refused however they were typed.')
+  const never = 'this product refuses to send — a reload, an erase, a reformat or a change of '
+    + 'boot image. Those cannot be diffed, read back, or undone by a revert timer, so '
+    + 'they are refused however they were typed.'
+  const named = refused.slice(0, 6).join(', ')
+    + (refused.length > 6 ? ` and ${refused.length - 6} more` : '')
+  const nothingLeft = refused.length > 0 && planned === 0
+    && ['planned', 'failed'].includes(job.state)
+  if (nothingLeft) {
+    reasons.push(`The plan for ${named} contains commands ${never} Nothing is left to send.`)
+  }
+  if (unseen > 0) {
+    reasons.push(`The plans of ${unseen} of the ${planned} devices to be changed cannot be shown `
+      + 'by this server, so nobody can have reviewed them. They were stored under older '
+      + 'masking rules and could not be masked again; the server log says why.')
   }
   if (!pushEnabled) {
     reasons.push('No running server applies configuration changes, so this one can be read '
@@ -340,15 +380,23 @@ function Apply({
     >
       <div className="stack-sm">
         {reasons.map((r, i) => (
-          <Banner key={i} tone={refused > 0 && i === reasons.length - 1 ? 'error' : 'warn'}>
+          <Banner key={i} tone={nothingLeft && r.includes(never) ? 'error' : 'warn'}>
             {r}
           </Banner>
         ))}
 
-        {blocked > 0 && refused === 0 && (
+        {refused.length > 0 && !nothingLeft && (
+          <Banner tone="error">
+            Not included: {named}. The plan for {refused.length === 1 ? 'it' : 'each of them'}{' '}
+            contains commands {never} Nothing is sent to{' '}
+            {refused.length === 1 ? 'that device' : 'those devices'}.
+          </Banner>
+        )}
+
+        {blocked > 0 && (
           <Banner tone="warn">
-            {blocked} device{blocked === 1 ? ' was' : 's were'} blocked at plan time and
-            will be skipped. The rest can still go.
+            {blocked} {refused.length > 0 ? 'other ' : ''}device{blocked === 1 ? ' was' : 's were'}{' '}
+            blocked at plan time and {blocked === 1 ? 'is' : 'are'} left out.
           </Banner>
         )}
 
@@ -362,8 +410,8 @@ function Apply({
               {busy === 'apply'
                 ? 'Sending…'
                 : job.state === 'paused'
-                  ? 'Send to the remaining devices'
-                  : `Send this to ${job.devices_total} device${job.devices_total === 1 ? '' : 's'}`}
+                  ? `Send to the remaining ${planned} device${planned === 1 ? '' : 's'}`
+                  : `Send this to ${planned} device${planned === 1 ? '' : 's'}`}
             </button>
           )}
 
@@ -378,7 +426,26 @@ function Apply({
           )}
         </div>
 
-        {job.state === 'applying' && (
+        {job.state === 'applying' && job.waiting && (
+          <Banner tone="warn">
+            {pushEnabled
+              ? 'Approved; waiting for a server that applies changes to take it up. They work '
+                + 'on a few changes at a time (push.jobs).'
+              : 'Approved, but no running server applies changes: set push.enabled on at '
+                + 'least one.'}{' '}
+            Nothing is being sent. If none takes it up in time, the change is ended and has
+            to be asked for again.
+          </Banner>
+        )}
+
+        {job.state === 'cancelled' && !job.finished_at && (
+          <p className="field-hint">
+            Cancelled. Nothing more is begun on. If a device was being changed at that moment,
+            what became of it is still to be recorded.
+          </p>
+        )}
+
+        {job.state === 'applying' && !job.waiting && (
           <p className="field-hint">
             In progress. {job.options.concurrency === 1
               ? 'One device at a time.'
@@ -391,7 +458,7 @@ function Apply({
 
         {armed > 0 && (
           <p className="field-hint">
-            Cancelling now would leave the armed devices to revert by themselves, which
+            Cancelling now leaves a device whose timer runs to be concluded, or to revert by itself, which
             is the safe direction and is why stopping needs no administrator.
           </p>
         )}
@@ -428,7 +495,9 @@ function Options({ job }: { job: PushJob }) {
             {o.confirm
               ? `armed for ${o.confirm_minutes} minute${o.confirm_minutes === 1 ? '' : 's'} `
                 + 'on every platform that has one, and confirmed only after the '
-                + 'configuration has been read back over a fresh connection'
+                + (o.verify
+                  ? 'configuration has been read back over a fresh connection'
+                  : 'device has answered a fresh connection')
               : <span className="low-confidence">
                   not armed — nothing here can undo a change that cuts the collector off
                 </span>}
@@ -444,8 +513,10 @@ function Options({ job }: { job: PushJob }) {
           <dt>Saved</dt>
           <dd>
             {o.save
-              ? 'yes, after it verifies — never before, because saving a wrong change '
-                + 'removes the last remedy'
+              ? (o.verify
+                ? 'yes, after it verifies — never before, because saving a wrong change '
+                  + 'removes the last remedy'
+                : 'yes, once the device has answered a new connection')
               : <span className="low-confidence">no — lost at the next reload</span>}
           </dd>
           <dt>On the first failure</dt>
@@ -488,7 +559,6 @@ function TaskCard({ task, job }: { task: PushTask; job: PushJob }) {
 
   const plan = task.plan
   const hasPlan = (plan?.lines?.length ?? 0) > 0
-  const armed = Boolean(task.confirm_armed_at) && !task.confirmed_at
 
   return (
     <section className={`card push-task push-task-${task.state}`}>
@@ -520,11 +590,17 @@ function TaskCard({ task, job }: { task: PushTask; job: PushJob }) {
         {task.reason && <p className="field-hint">{task.reason}</p>}
         {task.error && <Banner tone="error">{task.error}</Banner>}
 
-        {armed && (
+        {task.timer_running ? (
           <Banner tone="warn">
-            Armed {since(task.confirm_armed_at)} and not yet confirmed. The device will
-            put its own configuration back when the timer expires.
+            Its revert timer was started {since(task.confirm_armed_at)}. Unless the device is
+            told to keep the change, it puts its own configuration back when the timer runs
+            out, {shortTime(task.confirm_until)}.
           </Banner>
+        ) : task.confirm_armed_at && !task.confirmed_at && (
+          <p className="field-hint">
+            Its revert timer was started {shortTime(task.confirm_armed_at)} and was not
+            confirmed. It has run out since.
+          </p>
         )}
 
         {task.state === 'stale' && (
@@ -612,12 +688,15 @@ function TaskCard({ task, job }: { task: PushTask; job: PushJob }) {
 
         {task.confirmed_at && (
           <p className="field-hint">
-            Confirmed {shortTime(task.confirmed_at)}, after the configuration was read
-            back and matched. Until then the device was holding its own way out.
+            Confirmed {shortTime(task.confirmed_at)}, after {job.options.verify
+              ? 'the configuration was read back and matched'
+              : 'the device had answered a new connection'}. Until then the device was
+            holding its own way out.
           </p>
         )}
 
-        {task.state === 'applied' && !job.options.save && (
+        {(task.state === 'applied' || (task.state === 'unverified' && task.verification?.waived))
+          && !job.options.save && (
           <p className="field-hint low-confidence">
             Not saved, as asked. This device loses the change at its next reload.
           </p>

@@ -219,8 +219,10 @@ func usableAdmin(a string) string {
 // sureAdmin is usableAdmin without those whom the settings of their provider turn away: who
 // was refused the last time, or whose address is outside of the mail domains it is limited to.
 //
-// It is what the others have to be for one administrator to be let go. Two whom the same
-// mistake in the settings shuts out would otherwise each be refused because of the other.
+// It is what the others have to be for one administrator to be removed or demoted by hand. Two
+// whom the same mistake in the settings shuts out would otherwise each be removable because of
+// the other. It does not ask whether anybody has signed in lately, since somebody is there who
+// decides. Where nobody is, at a sign-in, more is asked: see SignInSSO.
 func sureAdmin(a string) string {
 	return `(` + a + `.role = 'admin' AND NOT ` + a + `.disabled AND (` + a + `.password_hash IS NOT NULL
 		OR EXISTS (SELECT 1 FROM user_identities ui JOIN sso_providers sp ON sp.id = ui.provider_id

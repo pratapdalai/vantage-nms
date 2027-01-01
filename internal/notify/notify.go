@@ -87,6 +87,20 @@ type Result struct {
 	// going to be retried every thirty minutes until somebody notices, so each channel
 	// is required to decide it rather than defaulting.
 	Retryable bool
+	// Unreached goes with Retryable, and says that the endpoint never saw the message: there
+	// was no connection, or it turned this server away first. The other messages that wait for
+	// it would fare no better, so they are not tried one by one. An endpoint that took the
+	// message and did not answer is not meant, because that may be due to the message.
+	Unreached bool
+	// MaybeDelivered goes with an outcome other than sent, and says that the endpoint was given
+	// the whole message and the connection ended without an answer. Many deliver it all the
+	// same. It is tried again, and yet whoever may have it is told when it is over.
+	MaybeDelivered bool
+	// PutOff goes with sent, and are the recipients that a mail server asked to try again later.
+	PutOff []string
+	// Refused goes with an outcome other than sent, and says that a mail server did all that was
+	// asked of it, but would not take the message for any of the recipients.
+	Refused bool
 }
 
 // Sender delivers one or more notifications to one channel.

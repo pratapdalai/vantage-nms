@@ -236,10 +236,16 @@ type FailedUpstream struct {
 	RootHostname    string
 	// Hops is the distance from the device to Root.
 	Hops int
+	// Failed are all of the failed ancestors, also those that explain nothing, and Since is when the
+	// last of those failed that do, as far as that is known. Only DependencyTree.FailedAncestor says so.
+	Failed []int64
+	Since  time.Time
 }
 
 // FailedAncestor walks from a device toward the topology root and reports the failed
-// ancestors above it.
+// ancestors above it that explain why it cannot be reached. That excludes one after whose failure
+// the device, or something between the two, has answered; see DependencyTree.FailedAncestor, which
+// has to come to the same result.
 //
 // This single query is the heart of dependency-aware suppression: if it reports a
 // chain, the alert under evaluation is a symptom, not a cause.
@@ -248,13 +254,19 @@ func (s *Store) FailedAncestor(ctx context.Context, deviceID int64) (FailedUpstr
 
 	rows, err := s.pool.Query(ctx, `
 		WITH RECURSIVE chain AS (
-			SELECT dd.device_id, dd.parent_device_id, 0 AS hops
+			-- before is until when something below the device has answered, answered the same
+			-- with the device itself.
+			SELECT dd.device_id, dd.parent_device_id, 0 AS hops,
+			       '-infinity'::timestamptz AS before, `+answeredSQL("d")+` AS answered
 			FROM device_dependencies dd
+			JOIN devices d ON d.id = dd.device_id
 			WHERE dd.device_id = $1
 		UNION ALL
-			SELECT dd.device_id, dd.parent_device_id, chain.hops + 1
+			SELECT dd.device_id, dd.parent_device_id, chain.hops + 1,
+			       chain.answered, GREATEST(chain.answered, `+answeredSQL("d")+`)
 			FROM device_dependencies dd
 			JOIN chain ON dd.device_id = chain.parent_device_id
+			JOIN devices d ON d.id = dd.device_id
 			-- Guard against a cycle introduced by bad topology data.
 			WHERE chain.hops < 64
 		)
@@ -263,6 +275,7 @@ func (s *Store) FailedAncestor(ctx context.Context, deviceID int64) (FailedUpstr
 		JOIN devices d ON d.id = chain.device_id
 		WHERE chain.hops > 0
 		  AND d.status IN ('down', 'unreachable')
+		  AND (d.last_changed IS NULL OR chain.before <= d.last_changed)
 		ORDER BY chain.hops`, deviceID)
 	if err != nil {
 		return up, false, err

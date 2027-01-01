@@ -636,8 +636,11 @@ function ChannelEditor({
               Enabled
             </label>
             <div className="field-hint">
-              A disabled channel drops anything routed to it rather than queueing it, and
-              the drop is recorded as a drop rather than a failure.
+              Nothing is sent while a channel is disabled. Messages about alerts and incidents
+              that were waiting are discarded, and others are recorded as dropped. When it is
+              enabled again, it is told of recent alerts that are still firing, and of those it
+              had announced that ended recently (notify.reconcile_window, two hours unless
+              changed). Incidents at a paging service that ended earlier have to be closed there.
             </div>
           </div>
         </div>
@@ -993,8 +996,13 @@ function RouteEditor({
                   Off for a reason. A suppressed alert was withheld by a mechanism that
                   records why — a dependency being down, a maintenance window, a flapping
                   port. Turning this on is legitimate while you satisfy yourself the
-                  suppression is right, and it restores exactly the volume the suppression
-                  removed. It is recorded in the audit trail.
+                  suppression is right, and it brings back the volume the suppression
+                  removed: on a paging channel, one page for every alert. Each message is
+                  marked as withheld and says why, and an alert that fires after all is
+                  sent again as a real one. The end is sent only if "Alerts when they resolve"
+                  is ticked; without it, an incident at a paging vendor stays open until
+                  somebody closes it there. It has no effect unless "Alerts when they fire"
+                  is ticked too. It is recorded in the audit trail.
                 </span>
               </label>
             </div>
@@ -1105,7 +1113,7 @@ function ActivityView({ reloadKey }: { reloadKey: number }) {
                     <td className="notify-detail">{it.payload?.title}</td>
                     <td className="num">{it.attempts || ''}</td>
                     <td className="mono">{ago(it.next_attempt_at)}</td>
-                    <td><OutboxStateBadge state={it.state} /></td>
+                    <td><OutboxStateBadge state={it.state} reason={it.last_error} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -1122,7 +1130,9 @@ function ActivityView({ reloadKey }: { reloadKey: number }) {
             times and succeeds on the fifth produces one delivered message and five rows
             here, and the four failures are the interesting ones — they are the evidence
             for "the webhook was down last night", which is the first thing asked after an
-            outage nobody heard about.
+            outage nobody heard about. Messages that were not tried, because the endpoint
+            had just turned out to be away, share a row. So do messages that were given up,
+            except on a paging channel, where each has its own.
           </>
         }
         bodyless
@@ -1152,7 +1162,7 @@ function ActivityView({ reloadKey }: { reloadKey: number }) {
                   <th>When</th>
                   <th>Channel</th>
                   <th>Outcome</th>
-                  <th title="How many notifications were collapsed into this one message">Batched</th>
+                  <th title="How many notifications the row is about. For a message that was sent, how many were collapsed into it">Batched</th>
                   <th>Attempt</th>
                   <th>Status</th>
                   <th>Took</th>

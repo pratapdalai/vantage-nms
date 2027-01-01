@@ -1,10 +1,12 @@
 package devconf
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +30,10 @@ type pushLab struct {
 	devs []*sshsim.Device
 	ids  []int64
 	told *pushTold
+	// sends is what a change sends, and only are the devices it is for, by their place from 0.
+	// Without them it is one harmless line to all of them.
+	sends string
+	only  []int
 }
 
 // pushTold records what was announced.
@@ -57,6 +63,10 @@ const sentLine = "snmp-server location sent-by-a-test"
 
 // newPushLab starts devices that behave as they are told, all on one port, as real ones are.
 func newPushLab(t *testing.T, behave ...sshsim.Behaviour) *pushLab {
+	return newPushLabOf(t, "cisco_iosxe", behave...)
+}
+
+func newPushLabOf(t *testing.T, platform string, behave ...sshsim.Behaviour) *pushLab {
 	l := &pushLab{maskLab: newMaskLab(t), told: &pushTold{}}
 	l.told.real = notify.NewEnqueuer(l.st, notify.Config{}, quietLog())
 	sealed, keyID, err := l.vlt.Seal(vault.Secret{Password: "a-long-enough-password", EnablePassword: "an-enable-password"})
@@ -67,8 +77,9 @@ func newPushLab(t *testing.T, behave ...sshsim.Behaviour) *pushLab {
 		VALUES ($1, 'push', 'ssh', 'svc-vantage', $2, $3) RETURNING id`, l.tenant, sealed, keyID)
 	port := 0
 	for i, b := range behave {
-		b.RequireEnable = true
+		b.RequireEnable = platform == "cisco_iosxe"
 		dev := iosSim(fmt.Sprintf("push%d", i+1), b)
+		dev.Platform = platform
 		host := fmt.Sprintf("127.0.0.%d", i+1)
 		srv, err := sshsim.Listen(fmt.Sprintf("%s:%d", host, port), dev, nil)
 		if err != nil {
@@ -78,7 +89,7 @@ func newPushLab(t *testing.T, behave ...sshsim.Behaviour) *pushLab {
 		port = srv.Addr().(*net.TCPAddr).Port
 		l.devs = append(l.devs, dev)
 		l.ids = append(l.ids, l.id(`INSERT INTO devices (tenant_id, hostname, mgmt_ip, platform, credential_id)
-			VALUES ($1, $2, $3::inet, 'cisco_iosxe', $4) RETURNING id`, l.tenant, dev.Hostname, host, cred))
+			VALUES ($1, $2, $3::inet, $4, $5) RETURNING id`, l.tenant, dev.Hostname, host, platform, cred))
 	}
 	l.opts = testOpts(port)
 	return l
@@ -124,13 +135,16 @@ func (l *pushLab) planned(s *PushService, change func(*model.PushOptions)) model
 		change(&o)
 	}
 	id, err := l.st.CreatePushJob(ctx, store.NewPushJob{TenantID: l.tenant, Name: "a change", Kind: model.PushSnippet,
-		BodyEnc: l.seal(sentLine), BodyKeyID: "k", Options: o, RequestedBy: "asha", ClaimedBy: s.Who()})
+		BodyEnc: l.seal(cmp.Or(l.sends, sentLine)), BodyKeyID: "k", Options: o, RequestedBy: "asha", ClaimedBy: s.Who()})
 	if err != nil {
 		l.t.Fatal(err)
 	}
 	var tasks []store.NewPushTask
 	for i, dev := range l.ids {
-		tasks = append(tasks, store.NewPushTask{JobID: id, TenantID: l.tenant, DeviceID: dev, Hostname: l.devs[i].Hostname, Platform: "cisco_iosxe", Seq: i + 1})
+		if l.only != nil && !slices.Contains(l.only, i) {
+			continue
+		}
+		tasks = append(tasks, store.NewPushTask{JobID: id, TenantID: l.tenant, DeviceID: dev, Hostname: l.devs[i].Hostname, Platform: l.devs[i].Platform, Seq: i + 1})
 	}
 	if err := l.st.CreatePushTasks(ctx, tasks); err != nil {
 		l.t.Fatal(err)
@@ -193,13 +207,16 @@ var (
 
 func carryOn(o *model.PushOptions) { o.StopOnError = false }
 
+// recording is a piece of the first statement with which the result of a device is recorded.
+const recording = "WHERE id = (SELECT job_id FROM config_push_tasks"
+
 func TestADatabaseErrorIsNoReasonToEndAChange(t *testing.T) {
 	l := newPushLab(t, well, well)
 	a, db := l.server("a/1")
 	j := l.approved(a, nil)
 	first := l.text(`SELECT min(id)::text FROM config_push_tasks WHERE job_id = $1`, j.ID)
 	l.exec(`UPDATE config_push_tasks SET state = 'applied' WHERE id = $1::bigint`, first)
-	for _, read := range []string{"state = 'planned' ORDER BY seq", "GROUP BY state", "FOR NO KEY UPDATE"} {
+	for _, read := range []string{"state = 'planned' ORDER BY seq", "THEN 'unchecked'", "FOR NO KEY UPDATE"} {
 		db.Clear()
 		db.Fail(read, 2) // once, and then again
 		l.exec(`UPDATE config_push_jobs SET state = 'applying', claimed_by = 'a/1', finished_at = NULL WHERE id = $1`, j.ID)
@@ -354,12 +371,8 @@ func TestACanaryWhoseResultWasLostCounts(t *testing.T) {
 	a.patience = 100 * time.Millisecond
 	db.Fail("post_version_id = COALESCE", -1)
 	a.Apply(context.Background(), j)
-	if n := l.devs[1].Applied(); n != 0 {
-		t.Errorf("%d lines went to the second device before anybody looked at the first", n)
-	}
-	if s := l.read(j.ID).State; s != model.PushJobPaused {
-		t.Errorf("it is %s", s)
-	}
+	// Left marked as being changed, no other change could have it until this one goes on.
+	l.is("the result was lost", j, model.PushJobPaused, "unverified planned", 1, 1, 0)
 }
 
 func TestADeletedJobIsNotADeadDatabase(t *testing.T) {
@@ -424,7 +437,7 @@ func TestTheServerThatWasTakenForGoneComesBack(t *testing.T) {
 			a, db := l.server("a/1")
 			b, _ := l.server("b/1")
 			j := l.approved(a, func(o *model.PushOptions) { o.StopOnError = stopOnError })
-			db.Before("post_version_id = COALESCE", func() {
+			db.Before(recording, func() {
 				l.handOver(j, "b/1")
 				b.Apply(context.Background(), j)
 				if stopOnError {
@@ -460,6 +473,7 @@ func TestAnAnswerThatIsLost(t *testing.T) {
 	for _, sql := range []string{
 		"SET state = 'unverified', finished_at", // looking for what was left behind
 		"SET started_at = CASE",                 // beginning on a device
+		"SET confirm_armed_at = CASE",           // the last question before sending to it
 		"post_version_id = COALESCE",            // its result
 		"finished_at = COALESCE",                // the end
 	} {
@@ -555,6 +569,8 @@ func TestOutcome(t *testing.T) {
 		{"failed", "failed"}, {"failed applied", "partial"}, {"unverified", "partial"}, {"reverted skipped", "partial"},
 		{"cancelled", "cancelled"}, {"cancelled no_change", "cancelled"}, {"cancelled applied", "partial"},
 		{"skipped applied", "partial"}, {"skipped no_change", "failed"}, {"failed skipped", "failed"},
+		{"unchecked", "applied"}, {"unchecked no_change blocked", "applied"}, {"unchecked skipped", "partial"},
+		{"unchecked failed", "partial"}, {"unchecked unverified", "partial"}, {"unchecked cancelled", "partial"},
 	} {
 		counts := map[model.PushTaskState]int{}
 		for _, s := range strings.Fields(c.counts) {

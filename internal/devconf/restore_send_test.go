@@ -472,13 +472,14 @@ func TestTheTextOfABannerIsOnlySentToADeviceThatAsksForIt(t *testing.T) {
 		con  *console
 		is   error
 		says string
+		live bool // it may have taken something all the same
 	}{
-		{"it refuses", &console{says: answers("banner login #", "ECHO"+refusal)}, ErrCommandRefused, "Invalid input"},
-		{"after a while", &console{says: answers("banner login #", after(1.8, "ECHO", refusal)...)}, ErrCommandRefused, "Invalid input"},
-		{"in the middle of something else", &console{says: answers("banner login #", after(1.8, linkUp+"BEFORE", "ECHO"+refusal)...)}, ErrCommandRefused, "Invalid input"},
-		{"without repeating it", &console{mute: true, says: answers("banner login #", refusal)}, ErrCommandRefused, "Invalid input"},
-		{"it takes it for a whole command", &console{says: answers("banner login #", "ECHOPROMPT")}, ErrCommandRefused, "did not ask"},
-		{"it says nothing", &console{says: answers("banner login #", "ECHO")}, nil, "timed out"},
+		{"it refuses", &console{says: answers("banner login #", "ECHO"+refusal)}, ErrCommandRefused, "Invalid input", false},
+		{"after a while", &console{says: answers("banner login #", after(1.8, "ECHO", refusal)...)}, ErrCommandRefused, "Invalid input", false},
+		{"in the middle of something else", &console{says: answers("banner login #", after(1.8, linkUp+"BEFORE", "ECHO"+refusal)...)}, ErrCommandRefused, "Invalid input", false},
+		{"without repeating it", &console{mute: true, says: answers("banner login #", refusal)}, ErrCommandRefused, "Invalid input", false},
+		{"it takes it for a whole command", &console{says: answers("banner login #", "ECHOPROMPT")}, ErrCommandRefused, "did not ask", true},
+		{"it says nothing", &console{says: answers("banner login #", "ECHO")}, nil, "timed out", true},
 	} {
 		for _, planned := range []bool{true, false} {
 			con := c.con
@@ -495,7 +496,7 @@ func TestTheTextOfABannerIsOnlySentToADeviceThatAsksForIt(t *testing.T) {
 					from, to = "", body
 				}
 				got, res, err := con.restore(t, "cisco_iosxe", from, to, false)
-				if err == nil || c.is != nil && !errors.Is(err, c.is) || !strings.Contains(err.Error(), c.says) || !res.Dirty {
+				if err == nil || c.is != nil && !errors.Is(err, c.is) || !strings.Contains(err.Error(), c.says) || res.Dirty != c.live {
 					t.Errorf("%v %v", err, res.Dirty)
 				}
 				if got != "> configure terminal\nconfig> banner login #" {

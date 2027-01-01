@@ -102,8 +102,8 @@ func (sel Selector) MatchesInterface(iface Interface) bool {
 // MatchesPushedInterface applies a selector to an interface that an event named, as
 // opposed to one the collector sampled.
 //
-// It differs from MatchesInterface in one place, and the difference is a hole this
-// product had: the test above excludes anything whose admin status is not known to be
+// It differs from MatchesInterface in what it does about things that are not known, and the
+// difference is a hole this product had: the test above excludes anything whose admin status is not known to be
 // up. For a metric rule that is right -- the sample arrived by polling, so the status
 // was polled alongside it, and "not up" means somebody shut the port.
 //
@@ -116,8 +116,11 @@ func (sel Selector) MatchesInterface(iface Interface) bool {
 // one it knows nothing about, and nothing anywhere said so.
 //
 // So only a known admin-down excludes. Unknown is not a decision anybody made.
+//
+// The same goes for the type. 0 is no type that exists: it says that the device was not asked
+// yet, or that this part of its answer was lost, and not that the port is a logical one.
 func (sel Selector) MatchesPushedInterface(iface Interface) bool {
-	if sel.PhysicalOnly && !iface.IsPhysical() {
+	if sel.PhysicalOnly && iface.IfType != 0 && !iface.IsPhysical() {
 		return false
 	}
 	if !iface.Monitored {

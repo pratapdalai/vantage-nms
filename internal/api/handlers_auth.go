@@ -113,7 +113,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// The difference between somebody who mistyped and somebody who guessed it.
 		detail = map[string]any{"failed_before": p.failedBefore}
 	}
-	_ = s.d.Store.Audit(r.Context(), store.AuditEntry{
+	s.auditSignIn(r, store.AuditEntry{
 		TenantID: tenantID,
 		Actor:    user.Email,
 		Action:   action,
@@ -127,6 +127,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: expires,
 		User:      viewOf(user),
 	})
+}
+
+// auditSignIn records that somebody got in, whether or not they still wait for the answer: half
+// a connection closed at the right moment would otherwise be a way in without a trace.
+func (s *Server) auditSignIn(r *http.Request, e store.AuditEntry) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer cancel()
+	if err := s.d.Store.Audit(ctx, e); err != nil {
+		s.d.Log.Error("cannot record a sign-in", "who", e.Actor, "action", e.Action, "error", err)
+	}
 }
 
 // checkedPassword is the outcome of a try. The turn is still held, so that whoever goes on to
@@ -249,5 +259,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, viewOf(me))
+	v := viewOf(me)
+	v.Repair = c.Repair
+	writeJSON(w, http.StatusOK, v)
 }

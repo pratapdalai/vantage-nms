@@ -121,6 +121,9 @@ config:
       - "Unknown command"
       - "Command rejected"
       - "(?i)authorization failed"
+      # What "write memory" says when it has not written anything.
+      - "^%{1,2} ?Error opening "
+      - "startup-config file open failed"
       # "%VLAN #20 and #10 have an identical name", which has no blank after the sign.
       - "^%VLAN #"
     # These begin like a refusal and come with a command that was carried out.
